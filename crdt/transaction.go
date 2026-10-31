@@ -95,6 +95,9 @@ type Transaction struct {
 	// parkedItems are the structs this transaction parked; a failed apply's
 	// landed update carries the ones still parked, as the update it was handed does.
 	parkedItems []*Item
+	// parkedDeletes are the delete ranges this transaction parked, waiting for
+	// the structs they delete; a failed apply's landed update carries them too.
+	parkedDeletes DeleteSet
 }
 
 // changedStore reports whether t changed the store, parking included, which
@@ -108,6 +111,15 @@ func (t *Transaction) changedStore() bool {
 // store, so it holds inside the transaction as well as at commit, in O(1).
 func (t *Transaction) changesDoc() bool {
 	return len(t.deleteSet.clients) > 0 || t.doc.store.appended != t.appendedBefore
+}
+
+// noteParkedDeletes records ds, which this transaction parked.
+func (t *Transaction) noteParkedDeletes(ds DeleteSet) {
+	t.parked = true
+	if t.parkedDeletes.clients == nil {
+		t.parkedDeletes = newDeleteSet()
+	}
+	t.parkedDeletes.Merge(ds)
 }
 
 // Ctx returns the context associated with this transaction. Transactions

@@ -864,7 +864,7 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 	}
 	if unresolvableDs := ds.applyToPartial(txn); len(unresolvableDs.clients) > 0 {
 		txn.doc.store.parkDeletes(unresolvableDs)
-		txn.parked = true
+		txn.noteParkedDeletes(unresolvableDs)
 	}
 
 	return nil
