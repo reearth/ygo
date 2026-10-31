@@ -74,7 +74,8 @@ type Inbound struct {
 type Sink interface {
 	// Inject applies a remote change to the local room. For KindSync the data
 	// is applied to the room's crdt.Doc with the relay sentinel origin and
-	// rebroadcast to local peers, unless the room already held all of it; for
+	// rebroadcast to local peers, unless the room already held all of it; an
+	// update that fails partway rebroadcasts only what it left in the room. For
 	// KindAwareness it is merged into the room's awareness.Awareness with the
 	// relay sentinel origin.
 	//
