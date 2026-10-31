@@ -34,13 +34,15 @@ func landedEqualsOnUpdate(t *testing.T, gc bool) {
 			nested.Set(txn, "e"+strconv.Itoa(i), i) // parks: the room lacks nested
 		}
 	})
-	overflowing := EncodeStateAsUpdateV1(editor, before)
+	// Cut short in its delete set, so its structs integrate before it fails.
+	cut := EncodeStateAsUpdateV1(editor, before)
+	cut = cut[:len(cut)-1]
 
-	room := New(WithClientID(100), WithMaxPendingItems(2), WithGC(gc))
+	room := New(WithClientID(100), WithGC(gc))
 	room.GetMap("k")
 	var published [][]byte
 	room.OnUpdate(func(u []byte, _ any) { published = append(published, u) })
-	landed, err := ApplyUpdateV1Landed(room, overflowing, nil)
+	landed, err := ApplyUpdateV1Landed(room, cut, nil)
 	require.ErrorIs(t, err, ErrInvalidUpdate)
 	v, _ = room.GetMap("k").Get("a")
 	require.Equal(t, "second", v, "the overwrite integrated")

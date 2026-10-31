@@ -132,9 +132,9 @@ func WithCollectionID(id string) DocOption {
 const defaultMaxPendingItems = 100_000
 
 // WithMaxPendingItems caps the per-doc pending queue depth — items parked
-// waiting for out-of-order dependencies. Once the cap is reached, further
-// items that would be parked cause ApplyUpdate to return ErrInvalidUpdate.
-// Zero or negative uses the default (100,000).
+// waiting for out-of-order dependencies, refusing with ErrInvalidUpdate, before
+// any change, an update that would park past it (zero or negative uses the
+// default, 100,000).
 //
 // This is a defence against a malicious peer crafting an update full of
 // far-future-clock items, which would otherwise grow the pending queue
@@ -582,10 +582,14 @@ func (d *Doc) GetText(name string) *YText {
 // The closure takes the update collectAndEncodeLocked returned; OnUpdate
 // observers run only when it is not nil.
 //
-// Returns nil only if there is nothing to fire (no observers of any kind).
+// Returns nil only if there is nothing to fire: no observers of any kind, or
+// a refused update.
 // A type whose event cannot be built is skipped, and the last such panic is
 // returned for the caller to re-raise once the other observers have fired.
 func buildPhase2(d *Doc, txn *Transaction) (phase2 func(update []byte), panicked any) {
+	if txn.refused {
+		return nil, nil
+	}
 	// Snapshot per-type observer closures and deep-observer chains while the
 	// write lock is held. prepareFire copies each type's observer slice and
 	// builds the event struct, so concurrent Observe/Unobserve calls (which also

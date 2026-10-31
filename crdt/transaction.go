@@ -84,6 +84,9 @@ type Transaction struct {
 	// appendedBefore is the store's appended count when the transaction
 	// began.
 	appendedBefore uint64
+	// refused marks a remote apply that failed before integrating, so the
+	// commit fires nothing.
+	refused bool
 }
 
 // changesDoc reports whether t deleted something or added structs, the
