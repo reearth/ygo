@@ -92,6 +92,9 @@ type Transaction struct {
 	refused bool
 	// parked is set once the transaction parks a struct or a delete range.
 	parked bool
+	// parkedItems are the structs this transaction parked; a failed apply's
+	// landed update carries the ones still parked, as the update it was handed does.
+	parkedItems []*Item
 }
 
 // changedStore reports whether t changed the store, parking included, which
