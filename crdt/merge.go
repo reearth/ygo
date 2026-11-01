@@ -450,9 +450,3 @@ func EncodeStateVectorFromUpdate(update []byte) ([]byte, error) {
 		}
 	}), nil
 }
-
-// isGCOrphan reports whether item is a GC struct: no parent, origins or parent
-// ID. An item whose parent is only unresolved keeps an origin or parent ID.
-func (item *Item) isGCOrphan() bool {
-	return item.Parent == nil && item.Origin == nil && item.OriginRight == nil && item.parentID == nil
-}
