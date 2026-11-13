@@ -422,9 +422,8 @@ func BenchmarkTwoPeerConvergence(b *testing.B) {
 // path in Item.integrate (issue #54-C). N peers each insert one element at
 // position 0 of an empty doc, so every item shares Origin=nil and OriginRight=nil
 // — the maximal-contention case. Converging all N updates into one doc forces
-// integrate to walk a conflict group that grows toward N, which is exactly where
-// the `conflicting` / `beforeOrigin` maps (item.go) are allocated and reset.
-// Measure this before deciding whether pooling those maps is worthwhile.
+// integrate to walk a conflict group that grows toward N, which is where the
+// conflict scan marks the items it passes (item.go).
 func BenchmarkConcurrentSamePositionInsert(b *testing.B) {
 	for _, peers := range []int{20, 100, 400} {
 		b.Run(fmt.Sprintf("peers=%d", peers), func(b *testing.B) {
@@ -1218,6 +1217,31 @@ func BenchmarkYText_InsertEmbedFormatted(b *testing.B) {
 					at++
 				}
 			})
+		}
+	}
+}
+
+// BenchmarkApplyUpdateV1_ConflictScan applies 200 items that each name the
+// first item of a 2,000-item list as their left origin and no right origin, so
+// each item's conflict scan passes the whole list.
+func BenchmarkApplyUpdateV1_ConflictScan(b *testing.B) { benchConflictScan(b, 2_000, 200) }
+
+// benchConflictScan applies originAtTheStart(n) to a fresh copy of
+// chainedList(l) on each iteration; loading the copy is not timed.
+func benchConflictScan(b *testing.B, l, n int) {
+	state := EncodeStateAsUpdateV1(chainedList(b, l), nil)
+	update := originAtTheStart(n)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		b.StopTimer()
+		doc := New()
+		if err := ApplyUpdateV1(doc, state, nil); err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+		if err := ApplyUpdateV1(doc, update, nil); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

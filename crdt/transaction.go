@@ -61,6 +61,10 @@ type Transaction struct {
 	// TransactContext. Exposed via the Ctx() method so fn can poll for
 	// cancellation.
 	ctx context.Context
+	// scanMarks holds the marks this transaction's conflict scans leave on
+	// the items they pass (Item.integrate), and scanSerial numbers the scans.
+	scanMarks  map[*Item]scanMark
+	scanSerial uint32
 	// cleanup is a remote transaction's format cleanup decision, which
 	// afterRemoteObservers reads once the observers have fired;
 	// cleanupAfterTypeObservers defers it until the type observers
@@ -481,4 +485,16 @@ func mergeClientStructs(txn *Transaction, client ClientID) {
 	w += copy(structs[w:], structs[next:])
 	clear(structs[w:])
 	store.clients[client] = structs[:w]
+}
+
+// scanMark is a conflict scan's mark on an item it passed: which scan of the
+// transaction, and at which step of it (Item.integrate).
+type scanMark struct{ scan, step uint32 }
+
+// scanMarkMap returns the transaction's scan marks, made on first use.
+func (txn *Transaction) scanMarkMap() map[*Item]scanMark {
+	if txn.scanMarks == nil {
+		txn.scanMarks = make(map[*Item]scanMark)
+	}
+	return txn.scanMarks
 }
