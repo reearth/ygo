@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"context"
+	"math"
 	"slices"
 	"sort"
 )
@@ -25,6 +26,8 @@ type Transaction struct {
 	// commit the check is best-effort. It sits beside Local so the two share
 	// a word.
 	done        bool
+	scanBounded bool // this remote apply's conflict scans may pass only scanLeft more items (WithIntegrateScanBudget)
+	scanLeft    uint32
 	deleteSet   DeleteSet
 	beforeState StateVector
 	afterState  StateVector
@@ -534,4 +537,12 @@ func (txn *Transaction) scanMarkMap() map[*Item]scanMark {
 		txn.scanMarks = make(map[*Item]scanMark)
 	}
 	return txn.scanMarks
+}
+
+// boundScans lets txn's conflict scans pass at most n more items, when n is
+// positive.
+func (txn *Transaction) boundScans(n int) {
+	if n > 0 {
+		txn.scanBounded, txn.scanLeft = true, uint32(min(uint64(n), math.MaxUint32))
+	}
 }
