@@ -653,6 +653,10 @@ type room struct {
 	doc       *crdt.Doc
 	awareness *awareness.Awareness
 	peers     map[*peer]struct{}
+	// storeWaiters holds, under Server.AnswerOnceStored, the peer answer
+	// each committed update waits on, by the update's first byte
+	// (armStoreWait, noteStored).
+	storeWaiters sync.Map
 
 	// persistLocalOnly is Server.PersistLocalOnly as it stood when the room
 	// loaded, set before ready closes. Under it, Inject puts what a relayed
@@ -1039,6 +1043,23 @@ type Server struct {
 	// PeerUpdateHook.
 	OnPeerUpdate PeerUpdateHook
 
+	// AnswerOnceStored, when true on a server with persistence, holds the
+	// SyncStatus a peer is answered for an update until the room's
+	// persistence has stored the commit that update made, and answers 0 when
+	// it was not stored: the adapter call that took it failed, or a
+	// PersistenceAdapterStored adapter says it dropped it. So a client that
+	// keeps an edit until it is answered applied keeps it until it is stored,
+	// and sends it again after a store that failed. Only the answer waits:
+	// the update is relayed to the room's other peers as soon as it
+	// integrates, as without the option, and an update whose apply changed
+	// nothing is answered as soon as every answer before it is. Each peer's
+	// answers still go out in the order its frames arrived, and the close of
+	// a peer whose update the OnPeerUpdate hook refused, or that ClosePeer
+	// closes, goes out after the answers before it. The answer to a coalesced
+	// write (PersistCoalesceWindow) waits for the write that stores its batch.
+	// It is off by default: a peer is answered as soon as the room applies
+	// its update.
+	AnswerOnceStored bool
 	// OnTokenAuth, if non-nil, validates the token from a Hocuspocus in-band
 	// Auth message (tag 2). A nil error accepts the connection and replies
 	// Authenticated (scope from the returned ConnectionConfig.ReadOnly); a
@@ -2161,6 +2182,9 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 			if r.persistLocalOnly && r.onlyRelayed(update, origin) {
 				return // the server the content arrived on stores it
 			}
+			// A peer's commit is the update its answer waits on
+			// (AnswerOnceStored), from before the worker can store it.
+			s.armStoreWait(r, update, origin)
 			// #229 — handing the update to persistCh is only safe while the
 			// worker is still reading it. The worker publishes its retirement
 			// by closing persistRetire BEFORE its final drain, which gives this
