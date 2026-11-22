@@ -290,6 +290,10 @@ func (r *room) writeUpdate(update []byte) {
 // It does not cancel that load or a running callback.
 // Once fn commits, persistence and broadcast complete even if ctx is cancelled.
 //
+// When Apply creates the room, an adapter that implements
+// PersistenceAdapterLoadContext loads it with ctx, and can stop that load
+// when ctx is done.
+//
 // IMPORTANT: if fn calls doc.Transact directly (bypassing the supplied
 // transact helper), the delta is NOT captured and Apply returns
 // ErrNoChanges even though the doc has been mutated. This is a

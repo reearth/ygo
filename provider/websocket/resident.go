@@ -9,12 +9,13 @@ import (
 // ResidentAdapter is an optional extension to PersistenceAdapter for adapters
 // that must know which room INSTANCE a call belongs to, not only which room
 // name. When the adapter implements it, the server calls LoadResident instead
-// of LoadDoc, StoreResident instead of StoreUpdate and StoreUpdateContext, and
-// CompactResident instead of CompactableAdapter's Compact, on every path: the
-// load, the coalesced and strict flushes, a retained batch's retry, the final
-// flush on eviction, CloseRoom and Shutdown, a commit made after the room's
-// worker retired, and compaction. The methods it replaces are then never
-// called by the server. VersionableAdapter is unaffected.
+// of LoadDoc and LoadDocContext, StoreResident instead of StoreUpdate and
+// StoreUpdateContext, and CompactResident instead of CompactableAdapter's
+// Compact, on every path: the load, the coalesced and strict flushes, a
+// retained batch's retry, the final flush on eviction, CloseRoom and Shutdown,
+// a commit made after the room's worker retired, and compaction. The methods
+// it replaces are then never called by the server. VersionableAdapter is
+// unaffected.
 //
 // doc identifies the instance: it is the pointer OnLoadDocument and
 // OnRetainedBatch receive for the same instance, it never changes while the
@@ -67,10 +68,14 @@ type ResidentAdapter interface {
 
 // loadStored reads the stored state of the room instance doc.
 func (s *Server) loadStored(ctx context.Context, room string, doc *crdt.Doc) ([]byte, error) {
-	if ra, ok := s.persistence.(ResidentAdapter); ok {
-		return ra.LoadResident(ctx, room, doc)
+	switch a := s.persistence.(type) {
+	case ResidentAdapter:
+		return a.LoadResident(ctx, room, doc)
+	case PersistenceAdapterLoadContext:
+		return a.LoadDocContext(ctx, room)
+	default:
+		return s.persistence.LoadDoc(room)
 	}
-	return s.persistence.LoadDoc(room)
 }
 
 // storeUpdate stores one update of the room instance doc.

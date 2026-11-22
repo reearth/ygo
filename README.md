@@ -445,6 +445,8 @@ By default (v1.36.0) these writes are coalesced: the worker debounces bursts of 
 
 A room's pending coalesced batch is flushed durably before the room unloads (v1.37.0), so a peer that reconnects during a quick refresh reuses the live document instead of racing a stale reload from the backing store. Adapters that also want to bound stored-version growth can implement `CompactableAdapter` (`Compact(ctx, room) error`); the server invokes it on room unload and, when `Server.CompactEvery > 0`, after every N persistence flushes. `persistence.LegacyAdapter` implements this via its `KeepVersions` field.
 
+An adapter whose load should see the context of the call that opened the room (its deadline, cancellation and values) can implement `PersistenceAdapterLoadContext` (`LoadDocContext(ctx, room)`); the server then loads with it instead of `LoadDoc`.
+
 A room name can have two in-memory instances at once: the older one may still be storing or compacting when a reconnect has already loaded a new one. An adapter that must tell them apart, for instance to refuse a write of an instance whose ownership it has lost, can implement `ResidentAdapter`:
 
 ```go
@@ -455,7 +457,7 @@ type ResidentAdapter interface {
 }
 ```
 
-The server then calls these instead of `LoadDoc`, `StoreUpdate`/`StoreUpdateContext` and `Compact` on every path, the final flush and late commits included. `doc` is the instance's document, the same pointer `OnLoadDocument` and `OnRetainedBatch` receive. Use it as an identity and do not change it: a change made in `LoadResident` fails the load under `StoredAck`, and without it is accepted but never stored. No hook marks the end of an instance, so key state weakly by `doc`; see [docs/PERSISTENCE.md](docs/PERSISTENCE.md#adapters-that-name-the-room-instance-residentadapter). An adapter without the interface is called as before.
+The server then calls these instead of `LoadDoc`/`LoadDocContext`, `StoreUpdate`/`StoreUpdateContext` and `Compact` on every path, the final flush and late commits included. `doc` is the instance's document, the same pointer `OnLoadDocument` and `OnRetainedBatch` receive. Use it as an identity and do not change it: a change made in `LoadResident` fails the load under `StoredAck`, and without it is accepted but never stored. No hook marks the end of an instance, so key state weakly by `doc`; see [docs/PERSISTENCE.md](docs/PERSISTENCE.md#adapters-that-name-the-room-instance-residentadapter). An adapter without the interface is called as before.
 
 `Server.RoomIdleTimeout` (v1.39.0) goes a step further: instead of unloading a room the instant its last peer disconnects, it keeps the room resident — the durable flush above still runs immediately, but the worker and in-memory doc stay warm — so a peer that reconnects within the timeout reuses the live doc with no `LoadDoc` at all. `Server.MaxResidentRooms` puts an LRU bound on how many idle rooms stay warm at once. Both default to zero, which is the original eager-evict-on-last-peer behaviour; see [Resource limits](#resource-limits) below for the field details.
 
