@@ -121,14 +121,15 @@ func (d *Doc) Item(id ID) (ItemView, bool) {
 }
 
 // IndexOf returns the rendered index of id within its parent type. It reports
-// false when id is unknown, deleted, not countable or moved away. The walk
+// false when id is unknown, deleted, not countable, moved away or a keyed
+// entry (a map value or XML attribute). The walk
 // stops at the nearest search marker to the left, O(n) in the worst case.
 // Must not be called from inside a Transact callback.
 func (d *Doc) IndexOf(id ID) (int, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	item := d.store.Find(id)
-	if item == nil || item.Parent == nil {
+	if item == nil || item.Parent == nil || item.ParentSub != nil {
 		return 0, false
 	}
 	t := item.Parent
@@ -139,7 +140,8 @@ func (d *Doc) IndexOf(id ID) (int, bool) {
 }
 
 // indexOfItem returns the rendered start of item: the rendered length of
-// everything before it.
+// everything before it. Keyed items share the list with sequence items (XML
+// attributes sit beside children) but take no rendered position.
 func (t *abstractType) indexOfItem(item *Item) int {
 	if countable, _, _ := t.renderedStep(item); countable {
 		if i, ok := t.markerIndex(item); ok {
@@ -148,6 +150,9 @@ func (t *abstractType) indexOfItem(item *Item) int {
 	}
 	idx := 0
 	for p := item.Left; p != nil; p = p.Left {
+		if p.ParentSub != nil {
+			continue
+		}
 		countable, n, _ := t.renderedStep(p)
 		if !countable {
 			continue
