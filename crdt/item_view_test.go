@@ -189,3 +189,27 @@ func TestUnit_ItemsFromUpdateV1_NestedOriginChain(t *testing.T) {
 	assert.Equal(t, 3, chars)
 	assert.Equal(t, 1, values)
 }
+
+func TestUnit_Doc_IndexOf_XmlAttributes(t *testing.T) {
+	d := New(WithClientID(1))
+	f := d.GetXmlFragment("x")
+	el := NewYXmlElement("p")
+	d.Transact(func(tx *Transaction) { f.InsertElement(tx, 0, el) })
+	first, second := NewYXmlElement("a"), NewYXmlElement("b")
+	d.Transact(func(tx *Transaction) { el.InsertElement(tx, 0, first) })
+	d.Transact(func(tx *Transaction) { el.SetAttribute(tx, "k", "v") })
+	d.Transact(func(tx *Transaction) { el.InsertElement(tx, 1, second) })
+	d.Transact(func(tx *Transaction) { el.SetAttribute(tx, "j", "w") })
+
+	idx, ok := d.IndexOf(first.baseType().item.ID)
+	require.True(t, ok)
+	assert.Equal(t, 0, idx)
+	idx, ok = d.IndexOf(second.baseType().item.ID)
+	require.True(t, ok)
+	assert.Equal(t, 1, idx)
+
+	attr := el.baseType().itemMap["k"]
+	require.NotNil(t, attr)
+	_, ok = d.IndexOf(attr.ID)
+	assert.False(t, ok)
+}
