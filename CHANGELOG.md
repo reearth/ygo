@@ -323,6 +323,14 @@ reproduction (#413).
   store. The removal walked the client's whole item slice. It now starts at
   the first squashed item, which the transaction created and so lies at the
   end of the slice, as Yjs's transaction cleanup does.
+## [Unreleased]
+
+### Added
+
+- **`crdt`: inspect items read-only.** `ItemsFromUpdateV1` decodes an update's
+  items and delete set without applying it. `Doc.Item` returns a copy of the
+  integrated item containing an ID, and `Doc.IndexOf` returns an ID's rendered
+  index in its parent type, walking left only to the nearest search marker.
 
 ## [1.57.1] — 2026-11-18
 
