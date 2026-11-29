@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.58.0] - 2026-11-29
+
+### Added
+
+- **`crdt`: inspect items read-only.** `ItemsFromUpdateV1` decodes an update's
+  items and delete set without applying it. `Doc.Item` returns a copy of the
+  integrated item containing an ID, with the IDs now on either side of it, and
+  `Doc.IndexOf` returns an ID's rendered index in its parent type, walking left
+  only to the nearest search marker.
+
 ## [1.57.1] — 2026-11-18
 
 ### Fixed

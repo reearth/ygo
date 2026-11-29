@@ -1,3 +1,14 @@
+## v1.58.0
+
+**Who is affected: anyone that needs to inspect items without applying an
+update or walking the document. Nothing existing changes.**
+
+- **`ItemsFromUpdateV1`** decodes an update's items and delete set without
+  applying it.
+- **`Doc.Item`** returns a copy of the integrated item containing an ID,
+  with the IDs now on either side of it.
+- **`Doc.IndexOf`** returns an ID's rendered index in its parent type.
+
 ## v1.57.1
 
 **Who is affected: anyone storing binary or composite values in text
