@@ -152,3 +152,40 @@ func TestUnit_Doc_ItemIndexOf_Race(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestUnit_ItemsFromUpdateV1_NestedOriginChain(t *testing.T) {
+	d := New(WithClientID(1))
+	a := d.GetArray("a")
+	d.Transact(func(tx *Transaction) {
+		a.PushType(tx, NewTextPrelim())
+		a.PushType(tx, NewMapPrelim())
+	})
+	txt := a.Get(0).(*YText)
+	m := a.Get(1).(*YMap)
+	d.Transact(func(tx *Transaction) { txt.Insert(tx, 0, "ab", nil) })
+	d.Transact(func(tx *Transaction) { txt.Insert(tx, 1, "X", nil) })
+	d.Transact(func(tx *Transaction) { m.Set(tx, "k", 1) })
+	d.Transact(func(tx *Transaction) { m.Set(tx, "k", 2) })
+
+	views, _, err := ItemsFromUpdateV1(d.EncodeStateAsUpdate())
+	require.NoError(t, err)
+	textID := &ID{Client: 1, Clock: 0}
+	mapID := &ID{Client: 1, Clock: 1}
+	var chars, values int
+	for _, v := range views {
+		switch v.Content.(type) {
+		case *ContentString:
+			chars += int(v.Length)
+			assert.Equal(t, textID, v.ParentID, "item %v", v.ID)
+			assert.Empty(t, v.ParentName)
+		case *ContentAny:
+			values++
+			assert.NotNil(t, v.Origin, "replacement value inherits its parent")
+			assert.Equal(t, mapID, v.ParentID, "item %v", v.ID)
+			require.NotNil(t, v.ParentSub, "item %v", v.ID)
+			assert.Equal(t, "k", *v.ParentSub)
+		}
+	}
+	assert.Equal(t, 3, chars)
+	assert.Equal(t, 1, values)
+}
