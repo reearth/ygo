@@ -8,6 +8,13 @@ type ItemView struct {
 	Length      uint64
 	Origin      *ID
 	OriginRight *ID
+	// Left is the last ID of the item now on the left, Right the first ID of
+	// the item now on the right; nil at the edges and for items not
+	// integrated into a doc (from [ItemsFromUpdateV1]). Keyed entries share
+	// the parent's list, so a neighbour can be a map value or XML attribute
+	// even when the item itself is a sequence element, and vice versa.
+	Left  *ID
+	Right *ID
 	// ParentName is the root type name, empty for a nested or unknown parent.
 	ParentName string
 	// ParentID is the container item of a nested parent.
@@ -31,6 +38,14 @@ func newItemView(item *Item, content Content) ItemView {
 	if item.OriginRight != nil {
 		id := *item.OriginRight
 		v.OriginRight = &id
+	}
+	if l := item.Left; l != nil {
+		id := ID{Client: l.ID.Client, Clock: l.ID.Clock + uint64(l.Content.Len()) - 1}
+		v.Left = &id
+	}
+	if r := item.Right; r != nil {
+		id := r.ID
+		v.Right = &id
 	}
 	if item.ParentSub != nil {
 		s := *item.ParentSub

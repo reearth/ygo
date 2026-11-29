@@ -5,7 +5,8 @@ update or walking the document. Nothing existing changes.**
 
 - **`ItemsFromUpdateV1`** decodes an update's items and delete set without
   applying it.
-- **`Doc.Item`** returns a copy of the integrated item containing an ID.
+- **`Doc.Item`** returns a copy of the integrated item containing an ID,
+  with the IDs now on either side of it.
 - **`Doc.IndexOf`** returns an ID's rendered index in its parent type.
 
 ## v1.57.1
