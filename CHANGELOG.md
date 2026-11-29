@@ -323,7 +323,7 @@ reproduction (#413).
   store. The removal walked the client's whole item slice. It now starts at
   the first squashed item, which the transaction created and so lies at the
   end of the slice, as Yjs's transaction cleanup does.
-## [Unreleased]
+## [1.58.0-fork.1] - 2026-11-29
 
 ### Added
 

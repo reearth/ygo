@@ -473,6 +473,16 @@ the value, as `Set` on a map in a document does.
 
 No API or wire format changes.
 
+## v1.58.0-fork.1
+
+**Who is affected: anyone that needs to inspect items without applying an
+update or walking the document. Nothing existing changes.**
+
+- **`ItemsFromUpdateV1`** decodes an update's items and delete set without
+  applying it.
+- **`Doc.Item`** returns a copy of the integrated item containing an ID.
+- **`Doc.IndexOf`** returns an ID's rendered index in its parent type.
+
 ## v1.57.1
 
 **Who is affected: anyone storing binary or composite values in text
