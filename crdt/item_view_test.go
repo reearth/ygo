@@ -1,0 +1,154 @@
+package crdt
+
+import (
+	"math/rand"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func itemViewDoc(t *testing.T) *Doc {
+	t.Helper()
+	d := New(WithClientID(1))
+	txt := d.GetText("t")
+	a := d.GetArray("a")
+	d.Transact(func(tx *Transaction) {
+		txt.Insert(tx, 0, "hello", nil)
+		a.PushType(tx, NewTextPrelim())
+	})
+	nested := a.Get(0).(*YText)
+	d.Transact(func(tx *Transaction) {
+		nested.Insert(tx, 0, "x", nil)
+		txt.Delete(tx, 1, 2)
+	})
+	return d
+}
+
+func TestUnit_ItemsFromUpdateV1(t *testing.T) {
+	d := itemViewDoc(t)
+	views, ds, err := ItemsFromUpdateV1(d.EncodeStateAsUpdate())
+	require.NoError(t, err)
+	byClock := map[uint64]ItemView{}
+	for _, v := range views {
+		byClock[v.ID.Clock] = v
+	}
+
+	assert.Equal(t, "t", byClock[0].ParentName)
+	assert.Equal(t, "h", byClock[0].Content.(*ContentString).Str)
+	assert.Equal(t, uint64(2), byClock[1].Length)
+	assert.Equal(t, &ID{Client: 1, Clock: 2}, byClock[3].Origin)
+	assert.Equal(t, "t", byClock[3].ParentName)
+	assert.Equal(t, "a", byClock[5].ParentName)
+	assert.IsType(t, &ContentType{}, byClock[5].Content)
+	assert.Equal(t, &ID{Client: 1, Clock: 5}, byClock[6].ParentID)
+	assert.Empty(t, byClock[6].ParentName)
+	assert.True(t, ds.IsDeleted(ID{Client: 1, Clock: 2}))
+	assert.False(t, ds.IsDeleted(ID{Client: 1, Clock: 3}))
+
+	_, _, err = ItemsFromUpdateV1([]byte{0xff})
+	assert.Error(t, err)
+}
+
+func TestUnit_Doc_Item(t *testing.T) {
+	d := itemViewDoc(t)
+
+	v, ok := d.Item(ID{Client: 1, Clock: 4})
+	require.True(t, ok)
+	assert.Equal(t, ID{Client: 1, Clock: 3}, v.ID)
+	assert.Equal(t, uint64(2), v.Length)
+	assert.Equal(t, "t", v.ParentName)
+	assert.Equal(t, "lo", v.Content.(*ContentString).Str)
+	assert.False(t, v.Deleted)
+
+	v.Origin.Clock = 99
+	v.Content.Splice(1)
+	again, _ := d.Item(ID{Client: 1, Clock: 3})
+	assert.Equal(t, &ID{Client: 1, Clock: 2}, again.Origin)
+	assert.Equal(t, "lo", d.GetText("t").ToString()[1:])
+
+	del, ok := d.Item(ID{Client: 1, Clock: 1})
+	require.True(t, ok)
+	assert.True(t, del.Deleted)
+
+	nested, ok := d.Item(ID{Client: 1, Clock: 6})
+	require.True(t, ok)
+	assert.Equal(t, &ID{Client: 1, Clock: 5}, nested.ParentID)
+
+	_, ok = d.Item(ID{Client: 2, Clock: 0})
+	assert.False(t, ok)
+}
+
+func TestUnit_Doc_IndexOf_Text(t *testing.T) {
+	d := New(WithClientID(1))
+	txt := d.GetText("t")
+	r := rand.New(rand.NewSource(1))
+	for i := 0; i < 2000; i++ {
+		d.Transact(func(tx *Transaction) {
+			n := txt.Len()
+			if n > 0 && r.Intn(4) == 0 {
+				txt.Delete(tx, r.Intn(n), 1)
+				return
+			}
+			txt.Insert(tx, r.Intn(n+1), "ab", nil)
+		})
+	}
+	at := txt.baseType()
+	require.NotEmpty(t, at.markers)
+
+	want := 0
+	for item := at.start; item != nil; item = item.Right {
+		for off := 0; off < item.Content.Len(); off++ {
+			idx, ok := d.IndexOf(ID{Client: item.ID.Client, Clock: item.ID.Clock + uint64(off)})
+			if item.Deleted {
+				assert.False(t, ok)
+				continue
+			}
+			require.True(t, ok)
+			require.Equal(t, want, idx)
+			want++
+		}
+	}
+	_, ok := d.IndexOf(ID{Client: 2, Clock: 0})
+	assert.False(t, ok)
+}
+
+func TestUnit_Doc_IndexOf_Move(t *testing.T) {
+	d := New(WithClientID(1))
+	a := d.GetArray("a")
+	d.Transact(func(tx *Transaction) { a.Push(tx, []any{0, 1, 2, 3}) })
+	d.Transact(func(tx *Transaction) { a.Move(tx, 0, 3) })
+
+	for pos, v := range a.ToSlice() {
+		idx, ok := d.IndexOf(ID{Client: 1, Clock: uint64(v.(int64))})
+		if v.(int64) == 0 {
+			assert.False(t, ok, "moved item")
+			continue
+		}
+		require.True(t, ok)
+		assert.Equal(t, pos, idx)
+	}
+}
+
+func TestUnit_Doc_ItemIndexOf_Race(t *testing.T) {
+	d := New(WithClientID(1))
+	txt := d.GetText("t")
+	d.Transact(func(tx *Transaction) { txt.Insert(tx, 0, "seed", nil) })
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			d.Transact(func(tx *Transaction) { txt.Insert(tx, i%3, "z", nil) })
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			d.Item(ID{Client: 1, Clock: uint64(i)})
+			d.IndexOf(ID{Client: 1, Clock: uint64(i)})
+		}
+	}()
+	wg.Wait()
+}
