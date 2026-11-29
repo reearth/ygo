@@ -213,3 +213,28 @@ func TestUnit_Doc_IndexOf_XmlAttributes(t *testing.T) {
 	_, ok = d.IndexOf(attr.ID)
 	assert.False(t, ok)
 }
+
+func TestUnit_Doc_Item_Neighbours(t *testing.T) {
+	d := New(WithClientID(1))
+	txt := d.GetText("t")
+	d.Transact(func(tx *Transaction) { txt.Insert(tx, 0, "hello", nil) })
+	d.Transact(func(tx *Transaction) { txt.Insert(tx, 2, "X", nil) })
+
+	x, ok := d.Item(ID{Client: 1, Clock: 5})
+	require.True(t, ok)
+	assert.Equal(t, &ID{Client: 1, Clock: 1}, x.Left, "last ID of \"he\"")
+	assert.Equal(t, &ID{Client: 1, Clock: 2}, x.Right, "first ID of \"llo\"")
+
+	head, _ := d.Item(ID{Client: 1, Clock: 0})
+	assert.Nil(t, head.Left)
+	assert.Equal(t, &ID{Client: 1, Clock: 5}, head.Right)
+	tail, _ := d.Item(ID{Client: 1, Clock: 4})
+	assert.Nil(t, tail.Right)
+
+	views, _, err := ItemsFromUpdateV1(d.EncodeStateAsUpdate())
+	require.NoError(t, err)
+	for _, v := range views {
+		assert.Nil(t, v.Left)
+		assert.Nil(t, v.Right)
+	}
+}
