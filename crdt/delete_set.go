@@ -158,6 +158,10 @@ func retryPendingDs(txn *Transaction) {
 // This is the pending-aware variant of applyTo, used by applyV1Txn
 // and applyV2Txn to defer deletes that target not-yet-integrated items.
 //
+// A live item is split at the range's ends before it is deleted, so content
+// outside the range stays live. A deleted item is left whole and not deleted
+// again, as in Yjs readAndApplyDeleteSet: deleting it would delete nothing.
+//
 // invariant: store.clients[client] is contiguous from clock 0.
 // If a future change relaxes contiguity, the applied-prefix math
 // may under-park ranges spanning a gap.
@@ -182,19 +186,10 @@ func (ds *DeleteSet) applyToPartial(txn *Transaction) DeleteSet {
 			if r.Len == 0 {
 				continue
 			}
-			// Split at the range boundaries so each overlapping item lies
-			// entirely inside [r.Clock, r.Clock+r.Len). Pre-#72 we deleted
-			// overlapping items whole, which wiped content outside the range
-			// when the item was a locally-squashed run that the sender saw as
-			// shorter. getItemCleanStart is a no-op when no item contains the
-			// target clock (boundary already clean or past the store).
-			//
-			// Mirrors Yjs JS iterateDeletedStructs and yrs Update::integrate
-			// which both pre-split at boundaries before tombstoning.
-			if r.Len > 0 {
-				txn.doc.store.getItemCleanStart(txn, ID{Client: client, Clock: r.Clock})
-				txn.doc.store.getItemCleanStart(txn, ID{Client: client, Clock: r.Clock + r.Len})
-				// Splits may have inserted new items; refresh the slice.
+			// Split a live item at the range start so content before it stays
+			// live; a deleted item stays whole, as in Yjs readAndApplyDeleteSet.
+			if it := txn.doc.store.Find(ID{Client: client, Clock: r.Clock}); it != nil && !it.Deleted && it.ID.Clock < r.Clock {
+				splitItem(txn, it, int(r.Clock-it.ID.Clock))
 				items = txn.doc.store.clients[client]
 			}
 
@@ -208,27 +203,31 @@ func (ds *DeleteSet) applyToPartial(txn *Transaction) DeleteSet {
 				if item.ID.Clock >= r.Clock+r.Len {
 					break
 				}
-				// After our boundary splits, item is entirely inside the range.
-				end := r.Clock + r.Len
+				rangeEnd := r.Clock + r.Len
 				itemEnd := item.ID.Clock + uint64(item.Content.Len())
-				if itemEnd < end {
-					end = itemEnd
+				if !item.Deleted {
+					// Split at the range end only on reaching the item, as Yjs
+					// does, since deleting an earlier item can cascade into it.
+					if itemEnd > rangeEnd {
+						splitItem(txn, item, int(rangeEnd-item.ID.Clock))
+						items = txn.doc.store.clients[client]
+					}
+					item.delete(txn)
+					// Search-marker invalidation for the remote delete-apply path
+					// (the v1.31.6 stale-cache class, #181). item.delete clears only
+					// when !txn.Local, and Local is a caller-writable field, so do
+					// not rely on it here. The rendered index of the tombstoned item is not
+					// tracked by this delete-set walk, so a precise
+					// updateMarkerChanges(index, -len) is not available — we clear all
+					// markers, which is always safe (the next lookup repopulates via a
+					// cold walk). Without this, still-live markers after the tombstone
+					// would keep an index that is now too high and mis-resolve the next
+					// local positioned insert (#160).
+					if item.Parent != nil && item.Content.IsCountable() {
+						item.Parent.clearMarkers()
+					}
 				}
-				item.delete(txn)
-				// Search-marker invalidation for the remote delete-apply path
-				// (the v1.31.6 stale-cache class, #181). item.delete clears only
-				// when !txn.Local, and Local is a caller-writable field, so do
-				// not rely on it here. The rendered index of the tombstoned item is not
-				// tracked by this delete-set walk, so a precise
-				// updateMarkerChanges(index, -len) is not available — we clear all
-				// markers, which is always safe (the next lookup repopulates via a
-				// cold walk). Without this, still-live markers after the tombstone
-				// would keep an index that is now too high and mis-resolve the next
-				// local positioned insert (#160).
-				if item.Parent != nil && item.Content.IsCountable() {
-					item.Parent.clearMarkers()
-				}
-				applied = end - r.Clock
+				applied = min(itemEnd, rangeEnd) - r.Clock
 			}
 			// Park the uncovered suffix of the range, if any.
 			if applied < r.Len {
