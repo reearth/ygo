@@ -5,6 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.58.0] — 2026-12-02
+
+### Fixed
+
+- **`crdt`: structs are merged at the end of every transaction, as Yjs does.**
+  Yjs `cleanupTransactions` merges each struct in a transaction's delete set
+  with its neighbours, and each struct the transaction added with the struct on
+  its left, including one from an earlier transaction. ygo merged only string
+  items created in the same transaction (`squashRuns`) and split halves, so
+  text typed or deleted one transaction at a time kept one struct per
+  transaction, and runs of contiguous tombstones were never merged. A document
+  that had been typed into therefore encoded several times larger than Yjs's
+  and held one item per keystroke, which in turn made every later insert walk
+  that list. `cleanupTxnLocked` now runs the transaction GC and then
+  `mergeTxnStructs`, before the update for the `OnUpdate` observers is encoded,
+  where Yjs merges. `Item.mergeable` and `Item.absorb` hold the Yjs merge
+  conditions, move search markers as Yjs does, and append strings in amortised
+  linear time. A GC struct is never split. `EncodeStateFromSnapshot` cuts a
+  struct at the snapshot's clock when a later transaction merged into it.
+
+  The full state of a replayed editing session, of a document that receives its
+  updates, and of 300 random single-client sessions is now byte-identical to
+  Yjs in V1 and V2, with garbage collection on or off; in 200 random
+  multi-client histories every client's structs match Yjs's. Closes #274.
+
+  **Undo writes Yjs's bytes again.** An undo that traces a neighbour's
+  restored copy now splits that copy at the unit the `redone` link names, as
+  Yjs `getItemCleanStart` does, since the copy can have merged into a longer
+  run, and a restored move looks its target's copy up from the target's own
+  unit. With the merge, the six undo sessions that v1.57.2 could match only in
+  content, among them an undo after a redo of the same run, now write Yjs's V1
+  and V2 bytes.
+
+  **Encoded state changes.** A document edited by this version encodes
+  differently from one edited by an earlier version: fewer, larger structs for
+  the same content. Decoded content is unchanged, and both directions still
+  interoperate with Yjs and with earlier ygo versions, so stored updates and
+  snapshots remain readable.
+
+  **Deleting costs more.** Text is now one struct rather than one per
+  keystroke, so deleting from a run splits it, exactly as it does in Yjs.
+  `BenchmarkYText_Delete` is about 40% slower than in v1.57.2, and a single
+  transaction that deletes many ranges of one run is slower too. In exchange,
+  over three 5,000-transaction editing sessions (typing, prose, delete-heavy)
+  the encoded state is about 89% smaller, the heap the reloaded document
+  retains about 91% smaller, and loading it about 93% faster (geometric
+  means), and the straight typing session runs about 98% faster, because an
+  insert no longer walks one item per prior keystroke.
+
 ## [1.57.2] — 2026-12-02
 
 ### Security
