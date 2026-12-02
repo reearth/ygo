@@ -54,7 +54,7 @@ func squashedPairs(b *testing.B, state []byte, k int) (*Doc, [][]byte) {
 		writer.Transact(func(txn *Transaction) { txt.Insert(txn, 0, "k", nil) })
 		writer.Transact(func(txn *Transaction) { txt.Insert(txn, 1, "j", nil) })
 		items := writer.store.clients[1]
-		updates[i] = encodeStructStoreV1(map[ClientID][]*Item{1: items[len(items)-2:]}, newDeleteSet(), sv, writer.store)
+		updates[i] = encodeStructStoreV1(map[ClientID][]*Item{1: items[len(items)-2:]}, newDeleteSet(), sv)
 	}
 	return doc, updates
 }

@@ -59,7 +59,7 @@ func redeleteApply(label string, ranges ...[2]uint64) redeleteStep {
 		for _, r := range ranges {
 			ds.add(ID{Client: 1, Clock: r[0]}, int(r[1]))
 		}
-		require.NoError(t, apply(doc, encodeStructStoreV1(nil, ds, nil, newStructStore()), "remote"))
+		require.NoError(t, apply(doc, encodeStructStoreV1(nil, ds, nil), "remote"))
 	}}
 }
 

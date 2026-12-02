@@ -13,7 +13,7 @@ import (
 func deleteSetUpdate(client ClientID, clock uint64, length int) []byte {
 	ds := newDeleteSet()
 	ds.add(ID{Client: client, Clock: clock}, length)
-	return encodeStructStoreV1(nil, ds, nil, newStructStore())
+	return encodeStructStoreV1(nil, ds, nil)
 }
 
 // Client 1 holds a deleted run at clocks 0-7 and the live "ij" at 8-9; a delete
