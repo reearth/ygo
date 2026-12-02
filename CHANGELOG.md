@@ -5,6 +5,120 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.57.2] — 2026-12-02
+
+### Security
+
+- **deps: `github.com/gorilla/websocket` moves past GO-2026-6278.** v1.5.3
+  draws a client's frame mask key from a cryptographically weak random
+  source, and govulncheck reports both the `provider/websocket` server and
+  `provider/client` as reaching it. The fix has no tagged release, so `go.mod`
+  and `mobile/go.mod` pin the upstream commit that carries it
+  (`v1.5.4-0.20240701034025-d67f41855da4`).
+
+### Fixed
+
+- **`crdt`: a delete set no longer turns a deleted emoji into two U+FFFD
+  characters that a later undo restores on every peer.** Where ygo keeps
+  deleted text (garbage collection off, or an `UndoManager` attached), a
+  delete range that started or ended inside a deleted supplementary character
+  split its surrogate pair, and the halves became two U+FFFD characters in
+  the kept text. A later undo restored `x��y` in place of `x😀y`. Its update
+  carried that text to live peers and into stored updates, so a peer that
+  replays them gets it too, and nothing repairs text already restored this
+  way. A delete range ends inside a pair only after a peer split an item
+  there: a caller that passes a UTF-16 index inside a pair, which ygo and Yjs
+  both accept, or a crafted update. `applyToPartial` now splits as Yjs's
+  `readAndApplyDeleteSet` does: only a live item, and at the range end only
+  on reaching it, after the deletions before it. The same change leaves a
+  deleted item that undo restored whole, where it stayed split into several
+  structs, and with garbage collection off it no longer splits a nested
+  type's text when a range runs from the type into it.
+- **`crdt`: the encoded state of a document that holds a struct parked over
+  its own clocks no longer loses the text on those clocks.** A struct parks
+  while it names a struct the document lacks, and it can stay parked over
+  clocks the document holds. `EncodeStateAsUpdateV1` and
+  `EncodeStateAsUpdateV2` merge a document's parked structs into its state,
+  and the merge kept, on each clock, the struct that started first and was
+  longest. The parked struct took those clocks, and a reader parked it again,
+  with everything of its client after it: the state of a document that held
+  1,000 typed characters read back as 3. `MergeUpdatesV1` and
+  `MergeUpdatesV2` used the same rule. Where two different insertions claim
+  one clock, a merge now keeps the earlier update's struct, and the other
+  keeps only the clocks past it. This rule is deliberately not Yjs's: Yjs's
+  `mergeUpdates` keeps the earlier update's struct where two start on one
+  clock, but a parked struct that starts earlier then takes the clocks of the
+  structs after it. Where the parked struct comes first in a merge's input
+  and starts on the clock of a longer struct, a merge now keeps the parked
+  struct, as Yjs does, and loses text that the old rule kept. A merge in
+  which no two insertions claim one clock returns the same bytes as before. A
+  struct cut in a merge now keeps an origin when it names only a right
+  origin, as Yjs's `sliceStruct` gives it one.
+- **`crdt`: encoders keep an origin that names a GC struct, as Yjs does.**
+  They dropped it and wrote the item's parent instead, or the root name `""`
+  when the item had none, so a receiver showed content that Yjs stores as a
+  GC struct. This affected `MergeUpdatesV1/V2`, `DiffUpdateV1/V2`,
+  `UpdateV1ToV2`, `UpdateV2ToV1`, and `EncodeStateAsUpdateV1/V2` of a document
+  that holds a parked item. A state an earlier ygo stored this way is not
+  repaired: it still holds the edit in a root type named `""`.
+- **`crdt`: setting a map or slice value twice on a detached `YMap` no longer
+  panics.** `YMap.Set` on a map that is not yet in a document compared the old
+  and new values with `!=` to decide whether to release a staged shared type,
+  so a second `Set` of a key that held a map or a slice panicked with
+  "comparing uncomparable type" when the new value had the same type, the
+  same value included. It now compares only a staged shared type.
+- **`crdt`: an undo that follows restored copies splits only the last one, as
+  Yjs does.** When an undo deleted an item that earlier undos had restored more
+  than once as part of a longer copy, every copy on the way was split at that
+  item. The split parts keep their link to the next copy, so they never merged
+  again, and the document held more structs than Yjs, with other V1 and V2
+  bytes. Undo now carries the offset along the copies and splits only the last
+  one. The content was already the same as in Yjs.
+- **`crdt`: undo copies a restored run's content after tracing its neighbours,
+  as Yjs does.** When an undo traced a neighbour's restored copy into a run
+  that the same undo restores, Yjs splits the run there and restores only the
+  part before the split. ygo copied the content before the traces, so it
+  restored the whole run: different content from Yjs after that undo, and
+  other V1 and V2 bytes. A trace that passes through an earlier copy still
+  restores the whole run. An undo after a redo of the same run also leaves
+  the copy in between as one struct, where Yjs splits it: v1.56.2 wrote
+  Yjs's bytes there, and this release does not, until ygo merges every
+  neighbour at the end of a transaction, as Yjs does. Undo still differs from
+  Yjs in a few sessions, always by restoring more content or the same
+  content in another order, never by losing content. Byte parity with Yjs
+  does not improve (#274).
+- **`provider/websocket`: `CloseRoom` no longer leaves a peer that joins while
+  it runs on the room it removes.** `CloseRoom` takes the room's list of
+  peers, closes them and waits for them, makes the room's pending writes
+  durable while the room can still be found, and only then removes the room
+  from the server. A peer that connected after that list was taken and before
+  the room was removed joined the room all the same. `CloseRoom` never closed
+  it, so it stayed on a room the server no longer had and received no update
+  until it reconnected for some other reason. With `force`, `CloseRoom` now
+  closes that peer too before it returns; the peer's disconnect handler, and
+  `OnLastPeer` with it, may still run after `OnUnloadDocument`. Without
+  `force`, `CloseRoom` removed a room that had such a peer and returned nil;
+  it now returns `ErrRoomHasPeers` and leaves the room open, as its doc says.
+  It does the same while a peer is still joining the room, or an `Apply` or
+  `Inject` call is still running on it, as the idle sweeper does.
+
+### Performance
+
+- **`crdt`: a delete set that deletes again inside a deleted run no longer
+  costs time in proportion to the client's items.** `applyToPartial` split
+  the item at both ends of each delete range, even an item already deleted,
+  before deleting anything. Each split shifted the rest of the client's items
+  in the store, and the commit then merged the halves back. Splitting only
+  live items removes that cost for a stale or concurrent peer's delete set.
+  With an `OnUpdate` subscriber, encoding each update still reads the whole
+  store; that cost is separate.
+- **`crdt`: squashing typed characters no longer walks every item of their
+  client.** When an update carries characters typed in separate transactions,
+  the receiver squashes them into one item and removes the rest from the
+  store. The removal walked the client's whole item slice. It now starts at
+  the first squashed item, which the transaction created and so lies at the
+  end of the slice, as Yjs's transaction cleanup does.
+
 ## [1.57.1] — 2026-11-18
 
 ### Fixed
