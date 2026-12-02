@@ -1,6 +1,6 @@
 ## v1.57.2
 
-This release carries seven fixes contributed by @sjawhar, two of which can
+This release carries six fixes contributed by @sjawhar, two of which can
 lose or corrupt data, plus a dependency bump for a security advisory. Read the
 first three sections if you run a server.
 
@@ -143,18 +143,6 @@ finds 2 such sessions on v1.56.2 and none with this release.
 to other V1 and V2 bytes than Yjs, because it does not merge adjacent deleted
 structs before it encodes (#274). In one case, an undo after a redo of the
 same run, v1.56.2 wrote Yjs's bytes and this release does not.
-
-### Undo and redo no longer slow down as the history grows
-
-**Who is affected: anyone who uses `UndoManager` with a long undo or redo
-history.**
-
-`Undo` and `Redo` copied the deletions of every item on both stacks each
-time they ran. So each call took time in proportion to the history, and
-undoing 32,000 separate edits one by one took 20 s. It now takes 172 ms,
-the same per call at every depth, as in Yjs. Removed stack items are also
-freed now, not kept by the stack. Undo and redo results do not change. No
-API or wire format changes.
 
 ### `CloseRoom` no longer strands a peer that joins while it runs
 

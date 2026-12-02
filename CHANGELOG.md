@@ -104,18 +104,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
-- **`crdt`: `UndoManager.Undo` and `Redo` no longer copy the stacks.** Each
-  call copied the deletions of every remaining undo and redo stack item, for a
-  map-key check that rarely runs. So each call took time and memory in
-  proportion to the history, and undoing all of a stack of n items took
-  O(n²) time. The check now reads the stacks in place, as Yjs does. An undo
-  and redo pair with 10,000 stack items went from 356 µs and 645 KiB to
-  6.9 µs and 4.6 KiB (`BenchmarkUndoManager_UndoRedo`). A transaction that
-  merges into the newest stack item no longer copies that item's deletions:
-  1,000 merged keystrokes went from 12.7 ms and 24.1 MiB to 7.6 ms and
-  3.0 MiB (`BenchmarkUndoManager_CaptureMergedTyping`). A stack item that
-  `Undo`, `Redo`, `Clear` or a new edit removes is no longer kept alive by
-  the stack's backing array.
 - **`crdt`: a delete set that deletes again inside a deleted run no longer
   costs time in proportion to the client's items.** `applyToPartial` split
   the item at both ends of each delete range, even an item already deleted,
