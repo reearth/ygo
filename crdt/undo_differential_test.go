@@ -32,10 +32,11 @@ func TestDifferential_UndoMatchesYjs(t *testing.T) {
 	if v == "" {
 		t.Skip("YGO_UNDO_DIFF_SEEDS not set")
 	}
-	seeds, err := strconv.Atoi(v)
-	if err != nil || seeds <= 0 {
-		t.Fatalf("YGO_UNDO_DIFF_SEEDS=%q is not a positive number", v)
+	n, err := strconv.ParseUint(v, 10, 31)
+	if err != nil || n == 0 {
+		t.Fatalf("YGO_UNDO_DIFF_SEEDS=%q is not a positive number below 2^31", v)
 	}
+	seeds := int(n)
 	nodePath, testutilDir := requireConformance(t, "yjs")
 	script := filepath.Join(t.TempDir(), "undo_diff.js")
 	if err := os.WriteFile(script, []byte(undoDiffScript), 0o644); err != nil {
@@ -51,6 +52,13 @@ func TestDifferential_UndoMatchesYjs(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	waited := false
+	t.Cleanup(func() {
+		if !waited {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
 	yjs := bufio.NewScanner(out)
 	yjs.Buffer(make([]byte, 1<<20), 1<<24)
 
@@ -79,6 +87,7 @@ func TestDifferential_UndoMatchesYjs(t *testing.T) {
 			t.Errorf("seed %d: first divergence at step %d, known at step %d; update knownUndoDivergences", seed, first, want)
 		}
 	}
+	waited = true
 	if err := cmd.Wait(); err != nil {
 		t.Fatal(err)
 	}
@@ -146,13 +155,18 @@ func divergenceKind(ygo, yjs string) string {
 // undoDiffRand is xorshift32, as in undoDiffScript.
 type undoDiffRand uint32
 
-func (r *undoDiffRand) next() int {
+func (r *undoDiffRand) next() uint32 {
 	x := uint32(*r)
 	x ^= x << 13
 	x ^= x >> 17
 	x ^= x << 5
 	*r = undoDiffRand(x)
-	return int(x)
+	return x
+}
+
+// intn is next() % n, taken in uint32 as the script takes it in a Number.
+func (r *undoDiffRand) intn(n int) int {
+	return int(r.next() % uint32(n))
 }
 
 // undoDiffSession runs one session in ygo and returns the root array's JSON
@@ -177,12 +191,12 @@ func undoDiffSession(t *testing.T, seed uint32) []string {
 	}
 	steps := make([]string, undoDiffSteps)
 	for step := range steps {
-		switch op := r.next() % 10; {
+		switch op := r.intn(10); {
 		case op < 3:
-			pos := r.next() % (arr.Len() + 1)
-			switch r.next() % 3 {
+			pos := r.intn(arr.Len() + 1)
+			switch r.intn(3) {
 			case 0:
-				n := r.next() % 100
+				n := r.intn(100)
 				doc.Transact(func(txn *crdt.Transaction) { arr.Insert(txn, pos, []any{n}) })
 			case 1:
 				doc.Transact(func(txn *crdt.Transaction) { arr.InsertType(txn, pos, crdt.NewArrayPrelim()) })
@@ -191,25 +205,25 @@ func undoDiffSession(t *testing.T, seed uint32) []string {
 			}
 		case op < 4:
 			if n := arr.Len(); n > 0 {
-				pos := r.next() % n
+				pos := r.intn(n)
 				doc.Transact(func(txn *crdt.Transaction) { arr.Delete(txn, pos, 1) })
 			}
 		case op < 6:
 			if nested := kinds(func(v any) bool { _, ok := v.(*crdt.YArray); return ok }); len(nested) > 0 {
-				a := nested[r.next()%len(nested)].(*crdt.YArray)
+				a := nested[r.intn(len(nested))].(*crdt.YArray)
 				n := a.Len()
-				if c := r.next() % 3; c != 0 || n == 0 {
-					pos, v := r.next()%(n+1), r.next()%100
+				if c := r.intn(3); c != 0 || n == 0 {
+					pos, v := r.intn(n+1), r.intn(100)
 					doc.Transact(func(txn *crdt.Transaction) { a.Insert(txn, pos, []any{v}) })
 				} else {
-					pos := r.next() % n
+					pos := r.intn(n)
 					doc.Transact(func(txn *crdt.Transaction) { a.Delete(txn, pos, 1) })
 				}
 			}
 		case op < 7:
 			if texts := kinds(func(v any) bool { _, ok := v.(*crdt.YText); return ok }); len(texts) > 0 {
-				txt := texts[r.next()%len(texts)].(*crdt.YText)
-				pos, ch := r.next()%(txt.Len()+1), string(rune('a'+r.next()%26))
+				txt := texts[r.intn(len(texts))].(*crdt.YText)
+				pos, ch := r.intn(txt.Len()+1), string(rune('a'+r.intn(26)))
 				doc.Transact(func(txn *crdt.Transaction) { txt.Insert(txn, pos, ch, nil) })
 			}
 		case op < 9:
