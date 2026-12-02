@@ -1,3 +1,249 @@
+## v1.57.2
+
+This release carries eight fixes contributed by @sjawhar, two of which can
+lose or corrupt data, plus a dependency bump for a security advisory. Read the
+first three sections if you run a server; read the one on numbers if your code
+type-switches on values it decodes.
+
+**Security: `gorilla/websocket` moves past GO-2026-6278.** v1.5.3 draws a
+client's frame mask key from a cryptographically weak random source, and both
+the `provider/websocket` server and `provider/client` reach it. The fix has no
+tagged release, so this release pins the upstream commit that carries it.
+
+### A deleted emoji could turn into two U+FFFD characters, permanently
+
+**Who is affected: documents that keep deleted text (garbage collection off,
+or an `UndoManager` attached) and hold emoji or other supplementary
+characters, and servers and peers that hold large documents.**
+
+**A delete set could permanently corrupt a deleted emoji.** Where ygo keeps
+deleted text, a delete range that started or ended inside a deleted
+supplementary character split its surrogate pair, and the halves became two
+U+FFFD characters in the kept text. A later undo restored `x��y` in place of
+`x😀y`. The undo's update carried that text to every live peer and into the
+server's stored updates, so a peer that loads the document later gets it too.
+This release stops new corruption. It does not repair text that an undo
+already restored this way. A delete range ends inside a pair only after some
+peer split an item there: a caller that passes a UTF-16 index inside a pair,
+which ygo and Yjs both accept, or a crafted update. ygo now splits only live
+items, as Yjs does, and keeps what Yjs keeps. Each peer that undoes needs the
+fix, not only the server.
+
+Two more effects of the old splits go too, where deleted text is kept. A
+deleted run that undo restored no longer stays split. With garbage collection
+off, a range from a nested type into its own text no longer splits that text
+before deleting the type, which gave the same U+FFFD result. So
+`EncodeStateAsUpdateV1` of such a document, and an undo or redo of such text,
+can now give different bytes from before: the bytes Yjs gives.
+
+Two steps of applying an update also walked or shifted every item the
+document holds for one client, whatever the size of the update:
+
+- A delete set split the item at both ends of each range before deleting
+  anything, even an item already deleted, and the commit merged the halves
+  back. A stale or concurrent peer's delete set that deleted again inside a
+  deleted run took this path.
+- An update carried characters typed in separate transactions, which the
+  receiver squashes into one item. Removing the squashed items walked every
+  item of the client. It now starts at the first of them.
+
+With an `OnUpdate` subscriber, encoding each update still reads the whole
+store; that cost is separate.
+
+In 400 random runs of 1,000 steps each, with garbage collection on and off, and
+without undo, nested types or supplementary characters, every update that
+`OnUpdate` delivered kept its bytes.
+
+### A document's saved state could lose almost all of its text
+
+**Who is affected: servers that save or send the state of a document that
+holds a struct parked over its own clocks, and stores that merge the updates
+such a document took.** A merge in which no two insertions claim one clock
+returns the same bytes as before.
+
+A struct parks while it names a struct the document lacks. It can stay parked
+over clocks the document holds. `EncodeStateAsUpdateV1` and
+`EncodeStateAsUpdateV2` merge a document's parked structs into its state, and
+the merge kept, on each clock, the struct that started first and was longest.
+The parked struct took the clocks from the document's own structs. A reader of
+the state parked it again, and everything of its client after it: the state
+of a document that held 1,000 typed characters read back as 3. The
+persistence adapters, websocket sync and the cluster relay all save or send
+that state. `MergeUpdatesV1` and `MergeUpdatesV2` used the same rule.
+
+Where two different insertions claim one clock, a merge now keeps the earlier
+update's struct, and the other keeps only the clocks past it, as an apply of
+the updates in order integrates only those.
+
+This rule is deliberately not Yjs's. Yjs's `mergeUpdates` keeps the earlier
+update's struct where two start on one clock, but a parked struct that starts
+earlier then takes the clocks of the structs after it. Merging 1,000
+keystrokes and then one such struct, the old rule kept 3 characters, Yjs
+keeps 4, and this rule keeps all 1,000.
+
+**Some logs now keep less than before.** When the parked struct comes first
+in a merge's input and starts on the clock of a longer struct, the merge now
+keeps the parked struct, as Yjs does, and a reader parks the longer struct
+behind it. Over 60 shapes of such a log, this lost text that the old rule
+kept in 2 (10 characters down to none), and kept more text than the old rule
+in 13.
+
+A document parks a struct over its own clocks only after it takes a
+hand-made update, an update from a peer that reuses clocks, or a damaged
+stored update. Ordinary out-of-order delivery does not leave one parked.
+
+### Merged updates could put an edit into a root type named `""`
+
+**Who is affected: code that merges, diffs or converts updates, as the
+persistence adapters and the cluster relay do, and servers that encode a
+document that holds a parked item.** Everyone else sees no change.
+
+When a Yjs client deletes a nested type, its encoded state carries the type's
+content as GC structs. An edit that another client made in that type at the
+same time has its origin inside one of those GC structs. ygo's encoders
+dropped such an origin and wrote the item's parent in its place, or the root
+name `""` when the item had none. A receiver then showed content that Yjs,
+given the same updates, stores as a GC struct: `MergeUpdatesV1` of the two
+clients' updates put the edit into a root type named `""`.
+
+`MergeUpdatesV1/V2`, `DiffUpdateV1/V2`, `UpdateV1ToV2`, `UpdateV2ToV1` and
+`EncodeStateAsUpdateV1/V2` now keep every origin, as Yjs's `Item.write` does.
+No API or wire format changes.
+
+**This stops new corruption. It does not repair a stored state.** A state that
+an earlier ygo merged or encoded this way loads as before, with the edit still
+in a root type named `""`. To find an affected document, look for a root type
+named `""`.
+
+### Numbers from a peer now read back as `float64`
+
+**Who is affected: code that reads numbers from a document it received from a
+peer, or from `encoding.Decoder.ReadAny`, and checks their Go type.** A value
+that arrives as Any tag 124 now reads back as a `float64`, where it read back
+as a `float32`. JavaScript peers see no change.
+
+Tag 124 is how lib0 and ygo write a number that a float32 holds exactly, such
+as 1.5, 0.25, 2^40 or -2^31. Yjs writes it for any such Number, ygo for any
+such `float64`, and from this release for any such Go integer too (below).
+JavaScript reads it as a Number, which is a float64, and ygo now does the same.
+The number is unchanged: a float32 holds it exactly, so the `float64` is the
+same number.
+
+What to change:
+
+- A type switch or type assertion on a decoded number must take `float64`
+  where it took `float32`. No value that ygo decodes is a `float32` any more,
+  and neither is a `float32` that your code stores once it is in a document.
+- A comparison of a decoded value with `reflect.DeepEqual` or `assert.Equal`
+  against a `float32` must compare against the `float64` instead. A value from
+  a peer now equals the writer's `float64`, as it does in Yjs.
+
+What gets better:
+
+- A replica prints the number written. `ToJSON`, `GetAttribute`,
+  `GetAttributes`, `ToXML`, and the JSON text that V1 writes for a text
+  attribute or embed printed a `float32` with the shortest digits that
+  identify it, and those digits name a different number: 2^40 as
+  `1099511600000`, and the millisecond timestamp 1718999973888 as
+  `1719000000000`. The `mobile` package's `GetMapJSON` and `GetArrayJSON` call
+  `ToJSON`, and get this once `mobile` requires this release.
+- A replica that formats text with an attribute value it already holds, such
+  as `{size: 1.5}` from a V2 update, no longer adds format markers and splits
+  the run.
+
+`WriteAny` now writes a Go integer as lib0 writes the same Number. An integer
+outside int32 that a float32 holds exactly, such as 2^31, 2^40 or 2^53, is
+tag 124, 5 bytes, where it was tag 123, 9 bytes. -2^31 is tag 124 where it was
+tag 125, because lib0 writes tag 125 only while the magnitude is at most
+2^31-1. Read back, these integers are a `float64`, as before, except -2^31,
+which read back as an `int64`. Integers past ±2^53 keep tag 122 (BigInt).
+
+A `float32` that your own code stores is now held as the `float64` that every
+reader decodes: in `YMap.Set`, `YArray.Insert` and `Push`, a text attribute or
+embed, and an XML attribute, also inside a `[]any` or `map[string]any`. So the
+writer reads and prints what its replicas print, ygo or Yjs. `float32(0.1)`
+now prints as `0.10000000149011612` on every peer, and `Get` on its writer
+returns that `float64`. On v1.56.2 the writer and its ygo replicas printed
+`0.1`, and Yjs peers printed `0.10000000149011612`. Store a `float64` if you
+want `0.1`.
+
+### Undo and redo restore what Yjs restores
+
+**Who is affected: code that undoes and redoes edits of nested arrays, and
+code that compares or stores the encoded state of such a document.**
+
+- **An undo that follows restored copies splits only the last one, as Yjs
+  does.** When an undo deleted an item that earlier undos had restored more
+  than once as part of a longer copy, every copy on the way was split at that
+  item. The split parts never merged again, so the document held more structs
+  than Yjs and encoded to other V1 and V2 bytes. The content was already the
+  same. Only code that compares or stores encoded state sees the change.
+- **An undo restores a run of nested items only up to where Yjs splits it.**
+  When an undo restored a run of items and tracing a neighbour's restored
+  copy reached into that run, Yjs restores only the part before that point.
+  ygo restored the whole run, so after that undo the document held different
+  content from a Yjs peer after the same undo. Undo now copies the content
+  after the traces, as Yjs does.
+
+**This does not make undo match Yjs everywhere.** In a differential run of
+1,500 seeded sessions against Yjs 13.6.30, 3 sessions still differ in content
+with this release, against 4 before it. In each one ygo restores content that
+Yjs does not, or the same elements in another order. It never loses content.
+The differential test now in the repository, `TestDifferential_UndoMatchesYjs`,
+finds 2 such sessions on v1.56.2 and none with this release.
+
+**Byte parity with Yjs does not improve.** ygo still encodes these documents
+to other V1 and V2 bytes than Yjs, because it does not merge adjacent deleted
+structs before it encodes (#274). In one case, an undo after a redo of the
+same run, v1.56.2 wrote Yjs's bytes and this release does not.
+
+### Undo and redo no longer slow down as the history grows
+
+**Who is affected: anyone who uses `UndoManager` with a long undo or redo
+history.**
+
+`Undo` and `Redo` copied the deletions of every item on both stacks each
+time they ran. So each call took time in proportion to the history, and
+undoing 32,000 separate edits one by one took 20 s. It now takes 172 ms,
+the same per call at every depth, as in Yjs. Removed stack items are also
+freed now, not kept by the stack. Undo and redo results do not change. No
+API or wire format changes.
+
+### `CloseRoom` no longer strands a peer that joins while it runs
+
+**Who is affected: servers that call `CloseRoom` on a room that peers can
+still connect to.**
+
+`CloseRoom` takes the room's list of peers, closes those peers and waits for
+them, makes the room's pending writes durable while the room can still be
+found, and then removes the room. A peer that connected after that list was
+taken and before the room was removed joined the room all the same.
+`CloseRoom` never closed that peer, so it stayed connected to a room the
+server no longer had. No later update from `Apply`, `BroadcastUpdate`,
+another peer or the cluster relay reached it, and no other peer received its
+edits, until it reconnected for some other reason. Without `force`, such a
+peer also made `CloseRoom` remove a room that had a peer.
+
+`CloseRoom(name, true)` now closes that peer as well before it returns, so
+the client's usual reconnect takes it to a live room. `CloseRoom(name, false)`
+now returns `ErrRoomHasPeers` in that case and leaves the room open. It does
+the same while a peer is still joining the room, or an `Apply` or `Inject` call
+is still running on it, as the idle sweeper does. A closed peer's disconnect
+handler still runs on its own goroutine, so `OnLastPeer` can fire after
+`OnUnloadDocument` for a peer `CloseRoom` closed; `OnUnloadDocument` still
+fires exactly once. No API or wire format changes.
+
+### Setting a map or slice value twice on a detached `YMap` no longer panics
+
+**Who is affected: anyone who sets a key twice on a `YMap` that is not yet in
+a document (one from `NewMapPrelim`), with a map or slice value both times.
+Setting the same value twice is enough.**
+
+The second `Set` panicked with "comparing uncomparable type". It now stores
+the value, as `Set` on a map in a document does.
+
+No API or wire format changes.
+
 ## v1.57.1
 
 **Who is affected: anyone storing binary or composite values in text
