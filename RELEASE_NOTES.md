@@ -37,9 +37,9 @@ to open.**
   versions, so nothing you have stored becomes unreadable. If you compare
   snapshot bytes between versions, expect them to differ.
 
-**Upgrading.** Existing documents are not rewritten by upgrading; they gain
-the smaller encoding as they are edited, or immediately if you reload one from
-its own update log with this version.
+**Upgrading.** No API change. Existing documents are not rewritten by
+upgrading; they gain the smaller encoding as they are edited, or immediately if
+you reload one from its own update log with this version.
 
 ## v1.57.2
 
@@ -1171,7 +1171,9 @@ arrives before one it depends on, ygo holds it until the missing one shows up.
 `EncodeStateAsUpdateV1`/`V2` used to leave held updates out, so a snapshot
 taken in that window — a compaction, or a sync reply to a new peer — lost them
 for good. Snapshots now include them, byte for byte as yjs does. Thanks to
-@sjawhar for the report and reproduction.
+@sjawhar for the report and reproduction. (Corrected in v1.58.0: for a
+multi-client document this held only for the held updates themselves, not for
+the whole snapshot, which until v1.58.0 kept tombstone runs Yjs merges.)
 
 ## v1.50.0
 

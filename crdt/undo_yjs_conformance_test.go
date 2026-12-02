@@ -21,10 +21,8 @@ type undoFixture struct {
 	UpdateV1     string `json:"updateV1"`
 	UpdateV2     string `json:"updateV2"`
 	ExpectedJSON string `json:"expectedJSON"`
-	// JSONOnly marks fixtures whose bytes ygo cannot match: two-peer ones,
-	// since ygo orders clients, merges structs and encodes collected children
-	// differently, and one-peer ones that need Yjs's merge of every neighbour
-	// at the end of a transaction.
+	// JSONOnly marks two-peer fixtures, whose bytes ygo cannot match since it
+	// orders clients and encodes collected children differently.
 	JSONOnly bool `json:"jsonOnly"`
 }
 

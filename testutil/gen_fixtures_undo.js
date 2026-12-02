@@ -15,8 +15,8 @@
  * replays the identical sequence and must produce byte-identical V1 and V2
  * bytes, so the redone container AND its re-inserted children land at the same
  * clocks with the same origins as in Yjs. Fixtures with a second peer are
- * jsonOnly: only the JSON can match, since ygo orders clients, merges structs
- * and encodes collected children differently.
+ * jsonOnly: only the JSON can match, since ygo orders clients and encodes
+ * collected children differently.
  */
 const Y = require('yjs')
 const fs = require('fs')

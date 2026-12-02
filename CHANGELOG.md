@@ -33,7 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **Undo writes Yjs's bytes again.** An undo that traces a neighbour's
   restored copy now splits that copy at the unit the `redone` link names, as
   Yjs `getItemCleanStart` does, since the copy can have merged into a longer
-  run. With the merge, the six undo sessions that v1.57.2 could match only in
+  run, and a restored move looks its target's copy up from the target's own
+  unit. With the merge, the six undo sessions that v1.57.2 could match only in
   content, among them an undo after a redo of the same run, now write Yjs's V1
   and V2 bytes.
 
