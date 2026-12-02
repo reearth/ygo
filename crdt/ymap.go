@@ -21,7 +21,7 @@ func contentForValue(value any) Content {
 		}
 		return NewContentType(bt)
 	}
-	return newStoredContentAny(value)
+	return NewContentAny(value)
 }
 
 // mapSub pairs a unique subscription ID with a YMapEvent callback.
