@@ -1,6 +1,7 @@
 package crdt
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"testing"
@@ -453,6 +454,48 @@ func BenchmarkMergeManyRanges(b *testing.B) {
 				d += deleteRestTime(b, n)
 			}
 			b.ReportMetric(float64(d.Nanoseconds())/float64(b.N), "delete-ns/op")
+		})
+	}
+}
+
+// An untracked append merges into an array item's restored copy, and undoing
+// the original insertion then deletes the whole struct, as in Yjs 13.6.30. A
+// text copy does not merge, so only its own character goes.
+func TestUnit_UndoManager_RedoneCopyMergedWithUntrackedAppend(t *testing.T) {
+	for _, tc := range []struct {
+		kind, want string
+		structs    int
+	}{{"text", `"b"`, 3}, {"array", `[]`, 2}} {
+		t.Run(tc.kind, func(t *testing.T) {
+			doc := New(WithClientID(1))
+			var st SharedType
+			var ins func(*Transaction, int, string)
+			var del func(*Transaction)
+			var toJSON func() ([]byte, error)
+			if tc.kind == "text" {
+				x := doc.GetText("t")
+				st, toJSON = x, func() ([]byte, error) { return json.Marshal(x.ToString()) }
+				ins = func(txn *Transaction, i int, v string) { x.Insert(txn, i, v, nil) }
+				del = func(txn *Transaction) { x.Delete(txn, 0, 1) }
+			} else {
+				x := doc.GetArray("t")
+				st, toJSON = x, x.ToJSON
+				ins = func(txn *Transaction, i int, v string) { x.Insert(txn, i, []any{v}) }
+				del = func(txn *Transaction) { x.Delete(txn, 0, 1) }
+			}
+			um := NewUndoManager(doc, []SharedType{st}, WithCaptureTimeout(0), WithTrackedOrigins(nil))
+			defer um.Destroy()
+			doc.Transact(func(txn *Transaction) { ins(txn, 0, "a") })
+			um.StopCapturing()
+			doc.Transact(del)
+			um.StopCapturing()
+			require.True(t, um.Undo())
+			doc.Transact(func(txn *Transaction) { ins(txn, 1, "b") }, "untracked")
+			require.Len(t, doc.store.clients[1], tc.structs)
+			require.True(t, um.Undo())
+			got, err := toJSON()
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.want, string(got))
 		})
 	}
 }

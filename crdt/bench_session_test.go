@@ -48,24 +48,28 @@ func benchSession(b *testing.B, ops, caretPct, delPct int) {
 		update := EncodeStateAsUpdateV1(doc, nil)
 		state, structs = float64(len(update)), float64(len(doc.store.clients[1]))
 
+		// heap-bytes is what the reloaded document retains, measured as a delta.
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
 		start := time.Now()
 		fresh := New(WithClientID(2))
 		if err := ApplyUpdateV1(fresh, update, nil); err != nil {
 			b.Fatal(err)
 		}
-		load = float64(time.Since(start).Nanoseconds())
-
+		load += float64(time.Since(start).Nanoseconds())
 		runtime.GC()
-		var ms runtime.MemStats
-		runtime.ReadMemStats(&ms)
-		heap = float64(ms.HeapAlloc)
+		runtime.ReadMemStats(&after)
+		heap += float64(after.HeapAlloc) - float64(before.HeapAlloc)
 		runtime.KeepAlive(fresh)
+		runtime.KeepAlive(doc)
+		runtime.KeepAlive(update)
 		b.StartTimer()
 	}
 	b.ReportMetric(state, "state-bytes")
 	b.ReportMetric(structs, "structs")
-	b.ReportMetric(load, "load-ns")
-	b.ReportMetric(heap, "heap-bytes")
+	b.ReportMetric(load/float64(b.N), "load-ns")
+	b.ReportMetric(heap/float64(b.N), "heap-bytes")
 }
 
 // Typing runs straight: every item is contiguous with the one before it.

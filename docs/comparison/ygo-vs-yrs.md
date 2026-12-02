@@ -90,7 +90,7 @@
 | **GC struct decoding (tag 0)** | ✅ | ✅ Fixed in v1.0.2 | ✅ | ygo pre-1.0.2 rejected tag-0 structs |
 | **Skip struct decoding (tag 10)** | ✅ | ✅ Fixed in v1.0.2 | ✅ | ygo pre-1.0.2 rejected tag-10 structs |
 | **Cross-client parent resolution** | ✅ | ✅ Fixed in v1.0.2–v1.0.3 | ✅ | Pending retry loop for items referencing later-decoded client groups |
-| **GC'd origin handling** | ✅ | ✅ Fixed in v1.0.3 | ✅ | Orphaned items encoded as GC structs; multi-client resolved via store scan |
+| **GC'd origin handling** | ✅ | ✅ Fixed in v1.0.3 and v1.57.2 | ✅ | Orphaned items encoded as GC structs; an origin that names a GC struct is encoded unchanged, as in Yjs |
 | **Out-of-order delta convergence** | ✅ `Store.pending` | ✅ `StructStore.pending` (inline retry, v1.2.0) | ✅ `pendingStructs` | parity — items with unresolved Origin/OriginRight are parked and retried on each subsequent apply; pendingDs mirrors JS pendingDs |
 
 ### 4.4 Undo / Redo
@@ -215,7 +215,7 @@ The B4 trace (182,315 character insertions + 77,463 deletions from a real LaTeX 
 
 **⚠️ Hardware caveat:** Yjs JS numbers are on Intel i5-8400 (2018 server-class), ygo numbers are on M4 Max (2024 high-end laptop). Direct time comparisons are misleading. The important signal is the ratio.
 
-**V1 document size note:** The 3.4 MB V1 size above is from v1.0.4, when ygo kept one item per insertion and wrote each one to the V1 stream. Yjs merges neighbouring structs of one client at the end of each transaction. Since v1.54.1 ygo does the same, and `BenchmarkB4_Size` reports about 387 KB V1 and 226 KB V2. That benchmark applies only the trace's inserts, under a random client ID, so its bytes are not comparable with the Yjs row. With the same operations and client ID, ygo and Yjs write the same bytes for this trace.
+**V1 document size note:** The 3.4 MB V1 size above is from v1.0.4, when ygo kept one item per insertion and wrote each one to the V1 stream. Yjs merges neighbouring structs of one client at the end of each transaction. Since v1.58.0 ygo does the same, and `BenchmarkB4_Size` reports about 387 KB V1 and 226 KB V2. That benchmark applies only the trace's inserts, under a random client ID, so its bytes are not comparable with the Yjs row. With the same operations and client ID, ygo and Yjs write the same bytes for this trace.
 
 **Language-level expectations:** yrs will outperform ygo on raw CPU benchmarks due to Rust's zero-cost abstractions, no GC pauses, and yrs's use of arena-friendly allocation patterns (smallvec, smallstr for short strings). These advantages are inherent to the language choice and not actionable at the ygo level.
 

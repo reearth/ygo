@@ -170,16 +170,14 @@ func (t *Transaction) GetXmlFragment(name string) *YXmlFragment {
 // squashRuns merges adjacent ContentString items that were both created in this
 // transaction and form a contiguous clock run from the same client.
 //
-// It runs before the transaction's update is encoded, so the update carries
-// each new text run as one struct; mergeTxnStructs runs after the encode and
-// also merges a new run into the item it continues. Only items with ID.Clock
-// >= beforeState.Clock(client) are eligible, so the encode still starts at an
-// item boundary.
+// Only items with ID.Clock >= beforeState.Clock(client) are eligible;
+// mergeTxnStructs, which also runs before the encode, then merges a new run
+// into the item it continues.
 //
 // Two items merge under Item.mergeable, Yjs's Item.mergeWith conditions: the
 // merged struct must still place every character where it was.
 //
-// Store compaction is a single O(n) filter pass per client.
+// Store compaction starts at the first squashed item.
 func squashRuns(txn *Transaction) {
 	if len(txn.newItems) == 0 {
 		return
@@ -242,25 +240,8 @@ func squashRuns(txn *Transaction) {
 		}
 	}
 
-	// Single O(n) compaction pass per client using a two-pointer merge.
-	// removed is already in clock order (squashRuns processes items that way),
-	// matching the clock-sorted order of storeItems — no hash lookup needed.
 	for client, removed := range removedByClient {
-		storeItems := store.clients[client]
-		n, ri := 0, 0
-		for _, item := range storeItems {
-			if ri < len(removed) && item == removed[ri] {
-				ri++ // skip this squashed item
-			} else {
-				storeItems[n] = item
-				n++
-			}
-		}
-		// Zero out the tail to release GC references.
-		for k := n; k < len(storeItems); k++ {
-			storeItems[k] = nil
-		}
-		store.clients[client] = storeItems[:n]
+		store.clients[client] = dropSquashed(store.clients[client], removed)
 	}
 }
 
@@ -273,6 +254,29 @@ func squashRuns(txn *Transaction) {
 type changedType struct {
 	keys  map[string]struct{}
 	order int
+}
+
+// dropSquashed removes removed, which ascend by clock and are all in the
+// clock-sorted storeItems, from storeItems in place. Squashed items are new in
+// this transaction, so they sit in the tail of the slice: one two-pointer pass
+// from the first of them drops them.
+func dropSquashed(storeItems, removed []*Item) []*Item {
+	first := removed[0].ID.Clock
+	n := sort.Search(len(storeItems), func(i int) bool { return storeItems[i].ID.Clock >= first })
+	ri := 0
+	for _, item := range storeItems[n:] {
+		if ri < len(removed) && item == removed[ri] {
+			ri++ // skip this squashed item
+		} else {
+			storeItems[n] = item
+			n++
+		}
+	}
+	// Zero out the tail to release GC references.
+	for k := n; k < len(storeItems); k++ {
+		storeItems[k] = nil
+	}
+	return storeItems[:n]
 }
 
 // addChanged records that a type was modified, optionally under a specific key.
