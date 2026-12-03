@@ -654,13 +654,11 @@ type room struct {
 	peers     map[*peer]struct{}
 
 	// persistLocalOnly is Server.PersistLocalOnly as it stood when the room
-	// loaded, set before ready closes. Under it, Inject holds relayApplyMu
-	// across a relayed apply and puts what the update delivers in relayed, so
-	// the persistence observer can tell a commit made only of relayed content
-	// (not stored) from one that also integrated content this server alone
-	// holds.
+	// loaded, set before ready closes. Under it, Inject puts what a relayed
+	// update delivers in relayed for the length of its apply, so the
+	// persistence observer can tell a commit made only of relayed content (not
+	// stored) from one that also integrated content this server alone holds.
 	persistLocalOnly bool
-	relayApplyMu     sync.Mutex
 	relayed          atomic.Pointer[relayedApply]
 
 	// ready is closed exactly once, by the goroutine that created the room, when
@@ -1237,12 +1235,15 @@ type Server struct {
 	// itself, and its peers no longer store what it publishes.
 	//
 	// It trades write redundancy for write volume. Until the arriving server's
-	// write lands — up to PersistCoalesceWindow, two seconds by default — the
-	// edit is held only in memory, and a write lost in that window costs more
-	// than that edit: the log is incremental, so every later edit that depends
-	// on it is unreadable when the room is next loaded. Keep
-	// PersistCoalesceWindow short, or -1 to write every update, to bound the
-	// window.
+	// write lands the edit is held only in memory, and the batch holding it
+	// flushes PersistCoalesceWindow (two seconds by default) after the last
+	// edit or PersistCoalesceMaxWait (ten seconds by default) after the first,
+	// whichever comes first, so a steady stream of edits holds the earliest for
+	// up to PersistCoalesceMaxWait. A write lost in that window costs more than
+	// the edits in it: the log is incremental, so every later edit that depends
+	// on them is unreadable when the room is next loaded. Bound it with
+	// PersistCoalesceMaxWait, or set PersistCoalesceWindow to -1 to write every
+	// update.
 	//
 	// Telling a relayed commit from one that drained local content costs a
 	// decode of the relayed update and one of the commit. Read when a room

@@ -134,9 +134,12 @@ func TestInteg_PersistLocalOnly_On_StoresPeerContentARelayedUpdateDrains(t *test
 	conn := dial(t, ts, "room")
 	defer func() { _ = conn.Close() }()
 	sendUpdate(t, conn, peerUpdate)
-	require.Eventually(t, func() bool { return s.GetDoc("room") != nil }, 2*time.Second, 10*time.Millisecond)
-	require.Never(t, func() bool { return s.GetDoc("room").GetText("t").ToString() != "" },
-		300*time.Millisecond, 20*time.Millisecond, "the peer's \"b\" parks until \"a\" arrives")
+	// Parked, not merely unapplied: the doc reports the item waiting for "a".
+	require.Eventually(t, func() bool {
+		d := s.GetDoc("room")
+		return d != nil && d.PendingStats().Items > 0
+	}, 2*time.Second, 10*time.Millisecond, "the peer's \"b\" must park until \"a\" arrives")
+	require.Empty(t, s.GetDoc("room").GetText("t").ToString())
 
 	// The relay delivers "a", which drains the parked "b".
 	require.NoError(t, s.Inject(ctx, cluster.Inbound{Room: "room", Kind: cluster.KindSync, Data: remoteUpdate}))
