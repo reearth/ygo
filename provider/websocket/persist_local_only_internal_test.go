@@ -1,10 +1,14 @@
 package websocket
 
 import (
+	"context"
 	"math/rand"
+	"sync/atomic"
 	"testing"
 
+	"github.com/reearth/ygo/cluster"
 	"github.com/reearth/ygo/crdt"
+	"github.com/reearth/ygo/persistence"
 )
 
 // idSet builds a set from (client, clock, len) triples, in the order given, so
@@ -155,4 +159,42 @@ func textUpdate(t *testing.T, s string) []byte {
 	txt := doc.GetText("t")
 	doc.Transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, s, nil) })
 	return crdt.EncodeStateAsUpdateV1(doc, nil)
+}
+
+// A relayed apply runs the room's observers, and an observer can reach Inject
+// for its own room. Nothing may be held across the apply, or that re-entry
+// wedges the room: the nested apply waits for what the outer one holds, and
+// the outer cannot finish until its observer returns.
+func TestPersistLocalOnlyReentrantInjectDoesNotDeadlock(t *testing.T) {
+	ctx := context.Background()
+	s := NewServerWithPersistence(persistence.NewLegacyAdapter(persistence.NewMemoryPersistence()))
+	s.PersistLocalOnly = true
+	relay := cluster.NewMemRelay()
+	defer func() { _ = relay.Close() }()
+	if err := s.AttachRelay(relay); err != nil {
+		t.Fatalf("AttachRelay: %v", err)
+	}
+	// Loads the room; a no-op transaction reports "no changes produced".
+	_ = s.Apply(ctx, "room", func(*crdt.Doc, func(func(*crdt.Transaction))) {})
+	if s.GetDoc("room") == nil {
+		t.Fatal("the room must be loaded")
+	}
+
+	nested := textUpdate(t, "nested")
+	// A CAS, not sync.Once: a Once re-entered on the same goroutine deadlocks
+	// on itself, which would look like the failure this test is watching for.
+	var fired atomic.Bool
+	s.GetDoc("room").OnUpdate(func([]byte, any) {
+		if fired.CompareAndSwap(false, true) {
+			_ = s.Inject(ctx, cluster.Inbound{Room: "room", Kind: cluster.KindSync, Data: nested})
+		}
+	})
+
+	runWithDeadlockGuard(t, func() {
+		if err := s.Inject(ctx, cluster.Inbound{
+			Room: "room", Kind: cluster.KindSync, Data: textUpdate(t, "outer"),
+		}); err != nil {
+			t.Errorf("Inject: %v", err)
+		}
+	})
 }
