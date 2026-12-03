@@ -1239,11 +1239,14 @@ type Server struct {
 	// flushes PersistCoalesceWindow (two seconds by default) after the last
 	// edit or PersistCoalesceMaxWait (ten seconds by default) after the first,
 	// whichever comes first, so a steady stream of edits holds the earliest for
-	// up to PersistCoalesceMaxWait. A write lost in that window costs more than
-	// the edits in it: the log is incremental, so every later edit that depends
-	// on them is unreadable when the room is next loaded. Bound it with
-	// PersistCoalesceMaxWait, or set PersistCoalesceWindow to -1 to write every
-	// update.
+	// up to PersistCoalesceMaxWait. Those two schedule the flush, not the write:
+	// a slow store takes as long as it takes, and a batch whose flush failed is
+	// retried only when the next update arrives or the room stops. A write lost
+	// in that window costs more than the edits in it: the log is incremental,
+	// so every later edit that depends on them is unreadable when the room is
+	// next loaded. Shorten the schedule with PersistCoalesceMaxWait, or set
+	// PersistCoalesceWindow to -1 to write every update, and watch the store
+	// for failed writes.
 	//
 	// Telling a relayed commit from one that drained local content costs a
 	// decode of the relayed update and one of the commit. Read when a room

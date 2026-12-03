@@ -85,12 +85,12 @@ func requireAppendsForOneRelayedEdit(t *testing.T, localOnly bool, want int) {
 		d := b.GetDoc("room")
 		return d != nil && d.GetText("t").ToString() == "hello"
 	}, 2*time.Second, 10*time.Millisecond)
-	// Wait for the writes the edit earns, then hold still well past the
-	// coalescing max wait, where an unwanted one would land.
-	require.Eventually(t, func() bool { return store.appends() >= want }, 5*time.Second, 10*time.Millisecond,
-		"the edit must reach the log")
-	require.Never(t, func() bool { return store.appends() > want }, 500*time.Millisecond, 20*time.Millisecond,
-		"no other server may store it")
+	// Shutdown flushes what each server still holds and returns once its
+	// persistence has drained, so the count below is final rather than merely
+	// settled: no write can land after it, however slow the worker was.
+	require.NoError(t, a.Shutdown(ctx))
+	require.NoError(t, b.Shutdown(ctx))
+	require.Equal(t, want, store.appends())
 	require.Equal(t, "hello", store.storedText(t, "room"))
 }
 
