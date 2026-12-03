@@ -654,13 +654,14 @@ type room struct {
 	peers     map[*peer]struct{}
 
 	// persistLocalOnly is Server.PersistLocalOnly as it stood when the room
-	// loaded, set before ready closes. Under it, Inject holds relayMu across a
-	// relayed apply and puts what the update delivers in relayed, so the
-	// persistence observer can tell a commit made only of relayed content (not
-	// stored) from one that also integrated content this server alone holds.
+	// loaded, set before ready closes. Under it, Inject holds relayApplyMu
+	// across a relayed apply and puts what the update delivers in relayed, so
+	// the persistence observer can tell a commit made only of relayed content
+	// (not stored) from one that also integrated content this server alone
+	// holds.
 	persistLocalOnly bool
-	relayMu          sync.Mutex
-	relayed          atomic.Pointer[crdt.ContentIDs]
+	relayApplyMu     sync.Mutex
+	relayed          atomic.Pointer[relayedApply]
 
 	// ready is closed exactly once, by the goroutine that created the room, when
 	// the off-lock load (LoadDoc + decode + OnLoadDocument) has finished — whether
@@ -1229,12 +1230,23 @@ type Server struct {
 	//
 	// A relayed apply that also integrates content only this server holds, such
 	// as a peer's update parked until the relayed one supplied what it depends
-	// on, is still stored. Leave it false when each server has a store of its
-	// own, since that store needs every edit. With it set, an edit is held only
-	// in the other servers' memory if the server it arrived on stops before its
-	// write; an embedder that writes a room's full state when the last server
-	// unloads it stores it then. Read when a room loads; ignored without
-	// persistence or a relay.
+	// on, is still stored, so an edit is stored once in the common case rather
+	// than once always. Leave it false when each server has a store of its own,
+	// since that store needs every edit. Every relay-attached server sharing
+	// the store needs persistence configured: one without it stores nothing
+	// itself, and its peers no longer store what it publishes.
+	//
+	// It trades write redundancy for write volume. Until the arriving server's
+	// write lands — up to PersistCoalesceWindow, two seconds by default — the
+	// edit is held only in memory, and a write lost in that window costs more
+	// than that edit: the log is incremental, so every later edit that depends
+	// on it is unreadable when the room is next loaded. Keep
+	// PersistCoalesceWindow short, or -1 to write every update, to bound the
+	// window.
+	//
+	// Telling a relayed commit from one that drained local content costs a
+	// decode of the relayed update and one of the commit. Read when a room
+	// loads; ignored without persistence or a relay.
 	PersistLocalOnly bool
 
 	// CompactEvery, when > 0, asks a CompactableAdapter to Compact a room after

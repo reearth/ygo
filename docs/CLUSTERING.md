@@ -480,11 +480,6 @@ The intended pattern is to pair the relay with a persistence layer:
 This split — relay for live fan-out, persistence for catch-up — is also
 how Hocuspocus's `extension-redis` is conventionally deployed.
 
-By default each server stores every update its room applies, relayed ones
-included, which is what a store per server needs. When all servers share one
-store, set `Server.PersistLocalOnly` so an edit is stored once, by the server
-it arrived on, instead of once per server holding the room.
-
 If a deployment cannot tolerate that, the same adapter also ships an
 at-least-once tier backed by Redis Streams — see
 [Delivery tiers: pub/sub and Streams](#delivery-tiers-pubsub-and-streams)
@@ -844,3 +839,26 @@ Unless you have a reason to want stable node identity, leave `NodeID` unset.
 
 Use both together in production: the relay for real-time multi-node sync, a
 versioned persistence store for durability and history.
+
+### One store shared by every server
+
+Each server stores every update its room applies, relayed ones included,
+which is what a store per server needs. When every server shares one store,
+each edit is appended once per server holding the room, so the log, its
+version numbers and the write volume grow with the size of the cluster.
+
+`Server.PersistLocalOnly` stops a server storing what the relay delivered,
+leaving the edit to the server it arrived on. A relayed update that also
+completes content only the receiving server holds — a peer's update that
+parked waiting for it — is still stored there, and so is one that arrives
+out of order, so this stores an edit once in the common case rather than
+once always.
+
+It trades write redundancy for write volume. Until the arriving server's
+write lands — up to `PersistCoalesceWindow`, two seconds by default — no
+other server will write that edit, and losing it costs more than the edit
+itself: the log is incremental, so every later edit that depends on it is
+unreadable when the room is next loaded. With the option on, keep
+`PersistCoalesceWindow` short (or `-1`, which writes every update), and give
+every relay-attached server its own persistence — a server without it stores
+nothing itself, and its peers no longer store what it publishes.

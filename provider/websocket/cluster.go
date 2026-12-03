@@ -1105,21 +1105,36 @@ func (s *Server) broadcastAwarenessToPeers(rm *room, awBytes []byte) {
 	}
 }
 
+// relayedApply is what a relayed apply in progress delivered, under the origin
+// its commits carry. Published for the length of the apply and read only on the
+// goroutine that published it: crdt.IDSet is not goroutine-safe.
+type relayedApply struct {
+	origin  any
+	inserts *crdt.IDSet
+	deletes *crdt.IDSet
+}
+
 // applyRelayed applies an update the relay delivered, with the relay's origin.
 // Under Server.PersistLocalOnly it first records what the update delivers, for
-// onlyRelayed, and holds relayMu so a concurrent relayed apply cannot replace
-// that record mid-commit. An update whose content IDs do not decode is
-// recorded as nothing, so its commit is stored.
+// onlyRelayed, and holds relayApplyMu so a concurrent relayed apply cannot
+// replace that record mid-commit. An update whose content IDs do not decode is
+// recorded as nothing, so its commit is stored, as is one applied without a
+// relay sentinel to tell its commits apart.
 func (r *room) applyRelayed(data []byte) (held bool, err error) {
+	origin := roomRelaySentinel(r)
 	if r.persistLocalOnly {
-		r.relayMu.Lock()
-		defer r.relayMu.Unlock()
-		if ids, idErr := crdt.ContentIDsFromUpdateV1(data); idErr == nil {
-			r.relayed.Store(&ids)
+		r.relayApplyMu.Lock()
+		defer r.relayApplyMu.Unlock()
+		if ids, idErr := crdt.ContentIDsFromUpdateV1(data); idErr == nil && origin != nil {
+			// Clients sorts and merges each set in place, so doing it here
+			// leaves the published record read-only.
+			ids.Inserts.Clients()
+			ids.Deletes.Clients()
+			r.relayed.Store(&relayedApply{origin: origin, inserts: ids.Inserts, deletes: ids.Deletes})
 		}
 		defer r.relayed.Store(nil)
 	}
-	_, held, err = crdt.ApplyUpdateV1Held(r.doc, data, roomRelaySentinel(r))
+	_, held, err = crdt.ApplyUpdateV1Held(r.doc, data, origin)
 	return held, err
 }
 
@@ -1130,18 +1145,17 @@ func (r *room) applyRelayed(data []byte) (held bool, err error) {
 // update that waited for what the relayed one supplied, integrates in it, and
 // only this server holds that.
 func (r *room) onlyRelayed(update []byte, origin any) bool {
-	if _, ok := origin.(*relayOriginSentinel); !ok {
-		return false
-	}
+	// By identity, as the echo guard compares: a sentinel from an attach that
+	// has since been replaced is not the one this apply stamped.
 	delivered := r.relayed.Load()
-	if delivered == nil {
+	if delivered == nil || origin != delivered.origin {
 		return false
 	}
 	ids, err := crdt.ContentIDsFromUpdateV1(update)
 	if err != nil {
 		return false
 	}
-	return idSetWithin(ids.Inserts, delivered.Inserts) && idSetWithin(ids.Deletes, delivered.Deletes)
+	return idSetWithin(ids.Inserts, delivered.inserts) && idSetWithin(ids.Deletes, delivered.deletes)
 }
 
 // idSetWithin reports whether every ID in a is also in b. A nil set is empty.
@@ -1154,16 +1168,14 @@ func idSetWithin(a, b *crdt.IDSet) bool {
 	}
 	for _, client := range a.Clients() {
 		have := b.Ranges(client)
+		// Both lists are sorted and merged, so one run must hold all of want,
+		// and a run that ends before this want ends cannot hold a later one.
+		i := 0
 		for _, want := range a.Ranges(client) {
-			// have is sorted and merged, so one run must hold all of want.
-			covered := false
-			for _, h := range have {
-				if h.Clock <= want.Clock && want.Clock+want.Len <= h.Clock+h.Len {
-					covered = true
-					break
-				}
+			for i < len(have) && have[i].Clock+have[i].Len < want.Clock+want.Len {
+				i++
 			}
-			if !covered {
+			if i == len(have) || have[i].Clock > want.Clock {
 				return false
 			}
 		}

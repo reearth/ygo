@@ -62,9 +62,10 @@ func newSharedStoreServer(t *testing.T, store *countingStore, relay cluster.Rela
 	return s
 }
 
-// appendsForOneRelayedEdit makes one edit on one of two servers that share a
-// store and both hold the room, and returns how many updates reached the log.
-func appendsForOneRelayedEdit(t *testing.T, localOnly bool) int {
+// requireAppendsForOneRelayedEdit makes one edit on one of two servers that
+// share a store and both hold the room, and requires that exactly want updates
+// reach the log.
+func requireAppendsForOneRelayedEdit(t *testing.T, localOnly bool, want int) {
 	t.Helper()
 	ctx := context.Background()
 	store := newCountingStore()
@@ -84,20 +85,23 @@ func appendsForOneRelayedEdit(t *testing.T, localOnly bool) int {
 		d := b.GetDoc("room")
 		return d != nil && d.GetText("t").ToString() == "hello"
 	}, 2*time.Second, 10*time.Millisecond)
-	// Well past the coalescing max wait, so every server has written.
-	time.Sleep(300 * time.Millisecond)
+	// Wait for the writes the edit earns, then hold still well past the
+	// coalescing max wait, where an unwanted one would land.
+	require.Eventually(t, func() bool { return store.appends() >= want }, 5*time.Second, 10*time.Millisecond,
+		"the edit must reach the log")
+	require.Never(t, func() bool { return store.appends() > want }, 500*time.Millisecond, 20*time.Millisecond,
+		"no other server may store it")
 	require.Equal(t, "hello", store.storedText(t, "room"))
-	return store.appends()
 }
 
 func TestInteg_PersistLocalOnly_Off_EveryServerStoresARelayedEdit(t *testing.T) {
 	// The default: a server with a store of its own needs every edit.
-	require.Equal(t, 2, appendsForOneRelayedEdit(t, false))
+	requireAppendsForOneRelayedEdit(t, false, 2)
 }
 
 func TestInteg_PersistLocalOnly_On_ARelayedEditIsStoredOnce(t *testing.T) {
-	require.Equal(t, 1, appendsForOneRelayedEdit(t, true),
-		"only the server the edit arrived on stores it")
+	// Only the server the edit arrived on stores it.
+	requireAppendsForOneRelayedEdit(t, true, 1)
 }
 
 // A peer's update can park on a server until a relayed update supplies what it
@@ -131,8 +135,8 @@ func TestInteg_PersistLocalOnly_On_StoresPeerContentARelayedUpdateDrains(t *test
 	defer func() { _ = conn.Close() }()
 	sendUpdate(t, conn, peerUpdate)
 	require.Eventually(t, func() bool { return s.GetDoc("room") != nil }, 2*time.Second, 10*time.Millisecond)
-	time.Sleep(100 * time.Millisecond)
-	require.Empty(t, s.GetDoc("room").GetText("t").ToString(), "the peer's \"b\" parks until \"a\" arrives")
+	require.Never(t, func() bool { return s.GetDoc("room").GetText("t").ToString() != "" },
+		300*time.Millisecond, 20*time.Millisecond, "the peer's \"b\" parks until \"a\" arrives")
 
 	// The relay delivers "a", which drains the parked "b".
 	require.NoError(t, s.Inject(ctx, cluster.Inbound{Room: "room", Kind: cluster.KindSync, Data: remoteUpdate}))

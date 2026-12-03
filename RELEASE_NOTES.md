@@ -15,11 +15,21 @@ number of servers.
 
 Set `Server.PersistLocalOnly` on servers that share a store. The server an
 edit arrives on stores it, and the others skip what the relay delivered. A
-relayed update that also completes content only this server holds, such as a
-peer's update that waited for it, is still stored. If the server an edit
-arrived on stops before its write, the edit is held only in the other
-servers' memory, so store a room's full state when its last server unloads
-it. The option is off by default.
+relayed update that also completes content only one server holds, such as a
+peer's update that waited for it, is still stored there, and so is one the
+relay delivers out of order — the option stores an edit once in the common
+case, not once always.
+
+Weigh the trade-off first: it gives up write redundancy. Until the arriving
+server's write lands — up to `PersistCoalesceWindow`, two seconds by
+default — no other server will write that edit, and a write lost in that
+window costs more than the edit itself. The log is incremental, so every
+later edit that depends on it is unreadable when the room is next loaded,
+including edits other servers wrote successfully. With the option on, keep
+`PersistCoalesceWindow` short (or `-1`, which writes every update), and give
+every relay-attached server its own persistence: a server without it stores
+nothing itself, and its peers no longer store what it publishes. The option
+is off by default.
 
 ## v1.57.2
 
