@@ -862,9 +862,10 @@ first, whichever comes first, so a steady stream of edits holds the earliest
 one for up to `PersistCoalesceMaxWait`. Losing that write costs more than the
 edits in it: the log is incremental, so every later edit that depends on them
 is unreadable when the room is next loaded. Those two settings schedule the
-flush rather than bound the write — a slow store takes as long as it takes,
-and a batch whose flush failed is retried only when the next update arrives or
-the room stops — so with the option on, shorten the schedule with
+flush rather than bound the write: a slow store takes as long as it takes,
+and a batch whose flush failed has no retry timer of its own, waiting instead
+for the next update, an on-demand flush such as the last peer leaving, or the
+room stopping. With the option on, shorten the schedule with
 `PersistCoalesceMaxWait` (or set `PersistCoalesceWindow` to `-1`, which writes
 every update), watch the store for failed writes, and give every
 relay-attached server its own persistence — a server without it stores nothing

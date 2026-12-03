@@ -1212,8 +1212,9 @@ type Server struct {
 	// PersistCoalesceMaxWait bounds how long a buffered update waits before it is
 	// flushed, measured from the batch's first update (Hocuspocus maxDebounce).
 	// Under sustained editing the debounce window keeps resetting, so flushes
-	// occur every PersistCoalesceMaxWait and durable state can lag live state by
-	// up to this duration. 0 uses the default (10s). The effective value is
+	// occur every PersistCoalesceMaxWait. It schedules the flush and does not
+	// bound durable state, which lags further when a write is slow or fails.
+	// 0 uses the default (10s). The effective value is
 	// clamped to be at least the effective PersistCoalesceWindow, so any value
 	// below the window — including a negative one — resolves to the window
 	// rather than the 10s default (a negative maxWait is NOT a disable switch;
@@ -1240,9 +1241,10 @@ type Server struct {
 	// edit or PersistCoalesceMaxWait (ten seconds by default) after the first,
 	// whichever comes first, so a steady stream of edits holds the earliest for
 	// up to PersistCoalesceMaxWait. Those two schedule the flush, not the write:
-	// a slow store takes as long as it takes, and a batch whose flush failed is
-	// retried only when the next update arrives or the room stops. A write lost
-	// in that window costs more than the edits in it: the log is incremental,
+	// a slow store takes as long as it takes, and a batch whose flush failed has
+	// no retry timer of its own, waiting for the next update, an on-demand flush
+	// such as the last peer leaving, or the room stopping. A write lost in that
+	// window costs more than the edits in it: the log is incremental,
 	// so every later edit that depends on them is unreadable when the room is
 	// next loaded. Shorten the schedule with PersistCoalesceMaxWait, or set
 	// PersistCoalesceWindow to -1 to write every update, and watch the store

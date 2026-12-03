@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,6 +63,31 @@ func newSharedStoreServer(t *testing.T, store *countingStore, relay cluster.Rela
 	return s
 }
 
+// injectReturnRelay counts the sync updates its server's Inject has finished
+// applying. The text shows up in the doc before the commit's observers run, so
+// only Inject returning says the persistence observer has had its turn.
+type injectReturnRelay struct {
+	cluster.Relay
+	returned atomic.Int64
+}
+
+func (r *injectReturnRelay) Start(ctx context.Context, sink cluster.Sink) error {
+	return r.Relay.Start(ctx, injectReturnSink{Sink: sink, returned: &r.returned})
+}
+
+type injectReturnSink struct {
+	cluster.Sink
+	returned *atomic.Int64
+}
+
+func (s injectReturnSink) Inject(ctx context.Context, in cluster.Inbound) error {
+	err := s.Sink.Inject(ctx, in)
+	if in.Kind == cluster.KindSync {
+		s.returned.Add(1)
+	}
+	return err
+}
+
 // requireAppendsForOneRelayedEdit makes one edit on one of two servers that
 // share a store and both hold the room, and requires that exactly want updates
 // reach the log.
@@ -72,7 +98,8 @@ func requireAppendsForOneRelayedEdit(t *testing.T, localOnly bool, want int) {
 	relay := cluster.NewMemRelay()
 	defer func() { _ = relay.Close() }()
 	a := newSharedStoreServer(t, store, relay, localOnly)
-	b := newSharedStoreServer(t, store, relay, localOnly)
+	bRelay := &injectReturnRelay{Relay: relay}
+	b := newSharedStoreServer(t, store, bRelay, localOnly)
 
 	// B holds the room, as it does while one of its peers is connected.
 	_ = b.Apply(ctx, "room", func(*crdt.Doc, func(func(*crdt.Transaction))) {})
@@ -81,10 +108,11 @@ func requireAppendsForOneRelayedEdit(t *testing.T, localOnly bool, want int) {
 		txt := doc.GetText("t")
 		transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, "hello", nil) })
 	}))
-	require.Eventually(t, func() bool {
-		d := b.GetDoc("room")
-		return d != nil && d.GetText("t").ToString() == "hello"
-	}, 2*time.Second, 10*time.Millisecond)
+	// Wait for B's Inject to return, not for the text: by then the persistence
+	// observer has either queued the write or skipped it.
+	require.Eventually(t, func() bool { return bRelay.returned.Load() >= 1 }, 2*time.Second, 10*time.Millisecond,
+		"the relay must deliver the edit to B")
+	require.Equal(t, "hello", b.GetDoc("room").GetText("t").ToString())
 	// Shutdown flushes what each server still holds and returns once its
 	// persistence has drained, so the count below is final rather than merely
 	// settled: no write can land after it, however slow the worker was.

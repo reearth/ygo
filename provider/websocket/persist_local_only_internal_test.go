@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/reearth/ygo/cluster"
 	"github.com/reearth/ygo/crdt"
@@ -170,7 +171,14 @@ func TestPersistLocalOnlyReentrantInjectDoesNotDeadlock(t *testing.T) {
 	s := NewServerWithPersistence(persistence.NewLegacyAdapter(persistence.NewMemoryPersistence()))
 	s.PersistLocalOnly = true
 	relay := cluster.NewMemRelay()
-	defer func() { _ = relay.Close() }()
+	// Cleanups run last-registered first: the server stops, then the relay.
+	// Bounded, so a deadlocked run still fails rather than hanging the binary.
+	t.Cleanup(func() { _ = relay.Close() })
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = s.Shutdown(stopCtx)
+	})
 	if err := s.AttachRelay(relay); err != nil {
 		t.Fatalf("AttachRelay: %v", err)
 	}
