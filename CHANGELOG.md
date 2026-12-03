@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.58.0]
+
+### Added
+
+- **`provider/websocket`: `Server.PersistLocalOnly` stores a relayed edit
+  only on the server it arrived on (#434).** Every server holding a room
+  stored each update the room applied, relayed ones included. Servers that
+  share one store therefore appended each edit once per server holding the
+  room, so its version advanced N times for one edit. With the option set,
+  the persistence observer skips a commit made only of what the relay
+  delivered. A relayed commit that also integrates content only this server
+  holds, such as a peer's update parked until the relayed one supplied what
+  it depends on, is still stored. Off by default: a server with a store of
+  its own needs every edit.
+
 ## [1.57.2] — 2026-12-02
 
 ### Security

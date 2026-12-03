@@ -1052,7 +1052,7 @@ func (s *Server) Inject(ctx context.Context, in cluster.Inbound) error {
 		rm.clearIdle() // #183: relay activity mutates immediately; no registration delay.
 		// see markIdleIfEmpty
 		defer s.markIdleIfEmpty(rm)
-		_, held, err := crdt.ApplyUpdateV1Held(rm.doc, in.Data, roomRelaySentinel(rm))
+		held, err := rm.applyRelayed(in.Data)
 		if err != nil || held {
 			return err
 		}
@@ -1103,4 +1103,70 @@ func (s *Server) broadcastAwarenessToPeers(rm *room, awBytes []byte) {
 	for _, p := range targets {
 		p.sendAwareness(awBytes)
 	}
+}
+
+// applyRelayed applies an update the relay delivered, with the relay's origin.
+// Under Server.PersistLocalOnly it first records what the update delivers, for
+// onlyRelayed, and holds relayMu so a concurrent relayed apply cannot replace
+// that record mid-commit. An update whose content IDs do not decode is
+// recorded as nothing, so its commit is stored.
+func (r *room) applyRelayed(data []byte) (held bool, err error) {
+	if r.persistLocalOnly {
+		r.relayMu.Lock()
+		defer r.relayMu.Unlock()
+		if ids, idErr := crdt.ContentIDsFromUpdateV1(data); idErr == nil {
+			r.relayed.Store(&ids)
+		}
+		defer r.relayed.Store(nil)
+	}
+	_, held, err = crdt.ApplyUpdateV1Held(r.doc, data, roomRelaySentinel(r))
+	return held, err
+}
+
+// onlyRelayed reports whether a commit, the update the persistence observer
+// was handed with its origin, holds nothing but what the relayed apply in
+// progress delivered. Such content was stored by the server it arrived on. A
+// relayed commit can hold more: content this server parked, such as a peer's
+// update that waited for what the relayed one supplied, integrates in it, and
+// only this server holds that.
+func (r *room) onlyRelayed(update []byte, origin any) bool {
+	if _, ok := origin.(*relayOriginSentinel); !ok {
+		return false
+	}
+	delivered := r.relayed.Load()
+	if delivered == nil {
+		return false
+	}
+	ids, err := crdt.ContentIDsFromUpdateV1(update)
+	if err != nil {
+		return false
+	}
+	return idSetWithin(ids.Inserts, delivered.Inserts) && idSetWithin(ids.Deletes, delivered.Deletes)
+}
+
+// idSetWithin reports whether every ID in a is also in b. A nil set is empty.
+func idSetWithin(a, b *crdt.IDSet) bool {
+	if a == nil || a.IsEmpty() {
+		return true
+	}
+	if b == nil {
+		return false
+	}
+	for _, client := range a.Clients() {
+		have := b.Ranges(client)
+		for _, want := range a.Ranges(client) {
+			// have is sorted and merged, so one run must hold all of want.
+			covered := false
+			for _, h := range have {
+				if h.Clock <= want.Clock && want.Clock+want.Len <= h.Clock+h.Len {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				return false
+			}
+		}
+	}
+	return true
 }

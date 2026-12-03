@@ -1,3 +1,26 @@
+## v1.58.0
+
+### Servers that share one store can store each edit once
+
+**Who is affected: deployments that run several servers with a relay
+attached and one persistence store shared by all of them.**
+
+Every server holding a room stored each update the room applied, including
+the updates the relay delivered. With a store per server that is what each
+store needs. With one shared store, each edit was appended once per server
+holding the room: two servers, two appends and two versions for one edit.
+The document stays correct, since applying a duplicate changes nothing, but
+the update log, its version numbers and the storage writes grow with the
+number of servers.
+
+Set `Server.PersistLocalOnly` on servers that share a store. The server an
+edit arrives on stores it, and the others skip what the relay delivered. A
+relayed update that also completes content only this server holds, such as a
+peer's update that waited for it, is still stored. If the server an edit
+arrived on stops before its write, the edit is held only in the other
+servers' memory, so store a room's full state when its last server unloads
+it. The option is off by default.
+
 ## v1.57.2
 
 This release carries six fixes contributed by @sjawhar, two of which can

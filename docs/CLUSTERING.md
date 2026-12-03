@@ -480,6 +480,11 @@ The intended pattern is to pair the relay with a persistence layer:
 This split — relay for live fan-out, persistence for catch-up — is also
 how Hocuspocus's `extension-redis` is conventionally deployed.
 
+By default each server stores every update its room applies, relayed ones
+included, which is what a store per server needs. When all servers share one
+store, set `Server.PersistLocalOnly` so an edit is stored once, by the server
+it arrived on, instead of once per server holding the room.
+
 If a deployment cannot tolerate that, the same adapter also ships an
 at-least-once tier backed by Redis Streams — see
 [Delivery tiers: pub/sub and Streams](#delivery-tiers-pubsub-and-streams)
