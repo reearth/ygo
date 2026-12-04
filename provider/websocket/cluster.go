@@ -1052,7 +1052,7 @@ func (s *Server) Inject(ctx context.Context, in cluster.Inbound) error {
 		rm.clearIdle() // #183: relay activity mutates immediately; no registration delay.
 		// see markIdleIfEmpty
 		defer s.markIdleIfEmpty(rm)
-		_, held, err := crdt.ApplyUpdateV1Held(rm.doc, in.Data, roomRelaySentinel(rm))
+		held, err := rm.applyRelayed(in.Data)
 		if err != nil || held {
 			return err
 		}
@@ -1103,4 +1103,91 @@ func (s *Server) broadcastAwarenessToPeers(rm *room, awBytes []byte) {
 	for _, p := range targets {
 		p.sendAwareness(awBytes)
 	}
+}
+
+// relayedApply is what a relayed apply in progress delivered, under the origin
+// its commits carry. Published for the length of the apply and read only on the
+// goroutine that published it: crdt.IDSet is not goroutine-safe.
+type relayedApply struct {
+	origin  any
+	inserts *crdt.IDSet
+	deletes *crdt.IDSet
+}
+
+// applyRelayed applies an update the relay delivered, with the relay's origin.
+// Under Server.PersistLocalOnly it first records what the update delivers, for
+// onlyRelayed. An update whose content IDs do not decode is recorded as
+// nothing, so its commit is stored, as is one applied without a relay sentinel
+// to tell its commits apart.
+//
+// Nothing is locked across the apply: the apply runs the room's observers, and
+// one of those can reach Inject for this room again, which a lock held here
+// would deadlock. A concurrent or nested apply may therefore replace the
+// record; onlyRelayed says why that is safe.
+func (r *room) applyRelayed(data []byte) (held bool, err error) {
+	origin := roomRelaySentinel(r)
+	if r.persistLocalOnly && origin != nil {
+		if ids, idErr := crdt.ContentIDsFromUpdateV1(data); idErr == nil {
+			// Clients sorts and merges each set in place, so doing it here
+			// leaves the published record read-only.
+			ids.Inserts.Clients()
+			ids.Deletes.Clients()
+			rec := &relayedApply{origin: origin, inserts: ids.Inserts, deletes: ids.Deletes}
+			r.relayed.Store(rec)
+			// Clear only our own record: an apply that replaced it clears its
+			// own, and nothing may outlive the apply that published it.
+			defer r.relayed.CompareAndSwap(rec, nil)
+		}
+	}
+	_, held, err = crdt.ApplyUpdateV1Held(r.doc, data, origin)
+	return held, err
+}
+
+// onlyRelayed reports whether a commit, the update the persistence observer
+// was handed with its origin, holds nothing but what a relayed apply in
+// progress delivered. Such content was stored by the server it arrived on. A
+// relayed commit can hold more: content this server parked, such as a peer's
+// update that waited for what the relayed one supplied, integrates in it, and
+// only this server holds that.
+//
+// Which in-flight record the commit matches does not matter. Containment is
+// itself the proof: the content is in an update the relay carried, so a server
+// published it, and a server stores every commit it publishes.
+func (r *room) onlyRelayed(update []byte, origin any) bool {
+	// By identity, as the echo guard compares: a sentinel from an attach that
+	// has since been replaced is not the one this apply stamped.
+	delivered := r.relayed.Load()
+	if delivered == nil || origin != delivered.origin {
+		return false
+	}
+	ids, err := crdt.ContentIDsFromUpdateV1(update)
+	if err != nil {
+		return false
+	}
+	return idSetWithin(ids.Inserts, delivered.inserts) && idSetWithin(ids.Deletes, delivered.deletes)
+}
+
+// idSetWithin reports whether every ID in a is also in b. A nil set is empty.
+func idSetWithin(a, b *crdt.IDSet) bool {
+	if a == nil || a.IsEmpty() {
+		return true
+	}
+	if b == nil {
+		return false
+	}
+	for _, client := range a.Clients() {
+		have := b.Ranges(client)
+		// Both lists are sorted and merged, so one run must hold all of want,
+		// and a run that ends before this want ends cannot hold a later one.
+		i := 0
+		for _, want := range a.Ranges(client) {
+			for i < len(have) && have[i].Clock+have[i].Len < want.Clock+want.Len {
+				i++
+			}
+			if i == len(have) || have[i].Clock > want.Clock {
+				return false
+			}
+		}
+	}
+	return true
 }

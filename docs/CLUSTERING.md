@@ -839,3 +839,34 @@ Unless you have a reason to want stable node identity, leave `NodeID` unset.
 
 Use both together in production: the relay for real-time multi-node sync, a
 versioned persistence store for durability and history.
+
+### One store shared by every server
+
+Each server stores every update its room applies, relayed ones included,
+which is what a store per server needs. When every server shares one store,
+each edit is appended once per server holding the room, so the log, its
+version numbers and the write volume grow with the size of the cluster.
+
+`Server.PersistLocalOnly` stops a server storing what the relay delivered,
+leaving the edit to the server it arrived on. A relayed update that also
+completes content only the receiving server holds — a peer's update that
+parked waiting for it — is still stored there, and so is one that arrives
+out of order, so this stores an edit once in the common case rather than
+once always.
+
+It trades write redundancy for write volume. Until the arriving server's
+write lands, no other server will write that edit, and writes are coalesced:
+a batch flushes `PersistCoalesceWindow` (two seconds by default) after its
+last edit or `PersistCoalesceMaxWait` (ten seconds by default) after its
+first, whichever comes first, so a steady stream of edits holds the earliest
+one for up to `PersistCoalesceMaxWait`. Losing that write costs more than the
+edits in it: the log is incremental, so every later edit that depends on them
+is unreadable when the room is next loaded. Those two settings schedule the
+flush rather than bound the write: a slow store takes as long as it takes,
+and a batch whose flush failed has no retry timer of its own, waiting instead
+for the next update, an on-demand flush such as the last peer leaving, or the
+room stopping. With the option on, shorten the schedule with
+`PersistCoalesceMaxWait` (or set `PersistCoalesceWindow` to `-1`, which writes
+every update), watch the store for failed writes, and give every
+relay-attached server its own persistence — a server without it stores nothing
+itself, and its peers no longer store what it publishes.

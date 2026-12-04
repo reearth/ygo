@@ -1,3 +1,44 @@
+## v1.58.0
+
+### Servers that share one store can store each edit once
+
+**Who is affected: deployments that run several servers with a relay
+attached and one persistence store shared by all of them.**
+
+Every server holding a room stored each update the room applied, including
+the updates the relay delivered. With a store per server that is what each
+store needs. With one shared store, each edit was appended once per server
+holding the room: two servers, two appends and two versions for one edit.
+The document stays correct, since applying a duplicate changes nothing, but
+the update log, its version numbers and the storage writes grow with the
+number of servers.
+
+Set `Server.PersistLocalOnly` on servers that share a store. The server an
+edit arrives on stores it, and the others skip what the relay delivered. A
+relayed update that also completes content only one server holds, such as a
+peer's update that waited for it, is still stored there, and so is one the
+relay delivers out of order — the option stores an edit once in the common
+case, not once always.
+
+Weigh the trade-off first: it gives up write redundancy. Until the arriving
+server's write lands, no other server will write that edit, and writes are
+coalesced — a batch flushes `PersistCoalesceWindow` (two seconds by default)
+after its last edit or `PersistCoalesceMaxWait` (ten seconds by default)
+after its first, whichever comes first, so a steady stream of edits holds
+the earliest one for up to `PersistCoalesceMaxWait`. A write lost in that
+window costs more than the edits in it: the log is incremental, so every
+later edit that depends on them is unreadable when the room is next loaded,
+including edits other servers wrote successfully. Those two settings schedule
+the flush rather than bound the write: a slow store takes as long as it
+takes, and a batch whose flush failed has no retry timer of its own, waiting
+instead for the next update, an on-demand flush such as the last peer
+leaving, or the room stopping. With the option on, shorten the schedule with
+`PersistCoalesceMaxWait` (or set `PersistCoalesceWindow` to `-1`, which writes
+every update), watch the store for failed writes, and give every
+relay-attached server its own persistence: a server without it stores nothing
+itself, and its peers no longer store what it publishes. The option is off by
+default.
+
 ## v1.57.2
 
 This release carries six fixes contributed by @sjawhar, two of which can

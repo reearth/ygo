@@ -653,6 +653,14 @@ type room struct {
 	awareness *awareness.Awareness
 	peers     map[*peer]struct{}
 
+	// persistLocalOnly is Server.PersistLocalOnly as it stood when the room
+	// loaded, set before ready closes. Under it, Inject puts what a relayed
+	// update delivers in relayed for the length of its apply, so the
+	// persistence observer can tell a commit made only of relayed content (not
+	// stored) from one that also integrated content this server alone holds.
+	persistLocalOnly bool
+	relayed          atomic.Pointer[relayedApply]
+
 	// ready is closed exactly once, by the goroutine that created the room, when
 	// the off-lock load (LoadDoc + decode + OnLoadDocument) has finished — whether
 	// it succeeded or failed. It is the barrier that lets room load run OFF the
@@ -1204,14 +1212,48 @@ type Server struct {
 	// PersistCoalesceMaxWait bounds how long a buffered update waits before it is
 	// flushed, measured from the batch's first update (Hocuspocus maxDebounce).
 	// Under sustained editing the debounce window keeps resetting, so flushes
-	// occur every PersistCoalesceMaxWait and durable state can lag live state by
-	// up to this duration. 0 uses the default (10s). The effective value is
+	// occur every PersistCoalesceMaxWait. It schedules the flush and does not
+	// bound durable state, which lags further when a write is slow or fails.
+	// 0 uses the default (10s). The effective value is
 	// clamped to be at least the effective PersistCoalesceWindow, so any value
 	// below the window — including a negative one — resolves to the window
 	// rather than the 10s default (a negative maxWait is NOT a disable switch;
 	// only a negative PersistCoalesceWindow disables coalescing). Ignored when
 	// coalescing is disabled.
 	PersistCoalesceMaxWait time.Duration
+
+	// PersistLocalOnly stops the server storing what an attached relay
+	// delivers, for servers that share one persistence store. Without it every
+	// server holding a room stores each edit, so N servers append it N times.
+	// The server the edit arrived on stores it.
+	//
+	// A relayed apply that also integrates content only this server holds, such
+	// as a peer's update parked until the relayed one supplied what it depends
+	// on, is still stored, so an edit is stored once in the common case rather
+	// than once always. Leave it false when each server has a store of its own,
+	// since that store needs every edit. Every relay-attached server sharing
+	// the store needs persistence configured: one without it stores nothing
+	// itself, and its peers no longer store what it publishes.
+	//
+	// It trades write redundancy for write volume. Until the arriving server's
+	// write lands the edit is held only in memory, and the batch holding it
+	// flushes PersistCoalesceWindow (two seconds by default) after the last
+	// edit or PersistCoalesceMaxWait (ten seconds by default) after the first,
+	// whichever comes first, so a steady stream of edits holds the earliest for
+	// up to PersistCoalesceMaxWait. Those two schedule the flush, not the write:
+	// a slow store takes as long as it takes, and a batch whose flush failed has
+	// no retry timer of its own, waiting for the next update, an on-demand flush
+	// such as the last peer leaving, or the room stopping. A write lost in that
+	// window costs more than the edits in it: the log is incremental,
+	// so every later edit that depends on them is unreadable when the room is
+	// next loaded. Shorten the schedule with PersistCoalesceMaxWait, or set
+	// PersistCoalesceWindow to -1 to write every update, and watch the store
+	// for failed writes.
+	//
+	// Telling a relayed commit from one that drained local content costs a
+	// decode of the relayed update and one of the commit. Read when a room
+	// loads; ignored without persistence or a relay.
+	PersistLocalOnly bool
 
 	// CompactEvery, when > 0, asks a CompactableAdapter to Compact a room after
 	// every N successful (non-empty) persistence flushes, bounding version
@@ -1940,7 +1982,11 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 		r.persistRetire = make(chan struct{})
 		r.flushReq = make(chan chan bool)
 		s.startPersistenceWorker(r, name)
-		r.doc.OnUpdate(func(update []byte, _ any) {
+		r.persistLocalOnly = s.PersistLocalOnly
+		r.doc.OnUpdate(func(update []byte, origin any) {
+			if r.persistLocalOnly && r.onlyRelayed(update, origin) {
+				return // the server the content arrived on stores it
+			}
 			// #229 — handing the update to persistCh is only safe while the
 			// worker is still reading it. The worker publishes its retirement
 			// by closing persistRetire BEFORE its final drain, which gives this
