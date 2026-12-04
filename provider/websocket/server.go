@@ -1077,6 +1077,27 @@ type Server struct {
 	// must be idempotent against repeated transitions.
 	OnFirstPeer func(ctx context.Context, room string)
 
+	// OnPeerJoin, if non-nil, fires once for each peer after the server adds
+	// it to the room and releases the room and room-map locks. It does not
+	// fire for a request that never registers a peer. ctx is the WebSocket
+	// request context.
+	//
+	// The hook runs on the connection's goroutine, after OnFirstPeer if that
+	// connection triggered it. Blocking here delays this connection's sync
+	// handshake and read loop. Hooks on different connections can run concurrently.
+	OnPeerJoin func(ctx context.Context, room string)
+
+	// OnPeerLeave, if non-nil, fires once for each registered peer, including
+	// when server shutdown or room eviction disconnects it. It does not fire
+	// for a request that never registers a peer. ctx is the same WebSocket
+	// request context used for OnPeerJoin and may be cancelled.
+	//
+	// The hook runs on the connection's goroutine after OnPeerJoin, immediately
+	// after the server removes the peer and releases the room and room-map
+	// locks. Blocking here delays the rest of this connection's teardown,
+	// including any last-peer persistence flush and OnLastPeer.
+	OnPeerLeave func(ctx context.Context, room string)
+
 	// OnLastPeer, if non-nil, fires when a room transitions from 1 to 0
 	// peers — i.e. the last peer just disconnected. Useful for cool-down
 	// tasks (releasing caches, closing downstream connections, scheduling
@@ -1547,9 +1568,10 @@ func NewServer() *Server {
 	return s
 }
 
-// Shutdown closes all active peer connections and waits for their goroutines
-// to exit or for ctx to expire. Call this during server shutdown to prevent
-// goroutine leaks and ensure in-flight operations complete cleanly.
+// Shutdown closes all active peer connections and waits for pending
+// persistence and relay work to finish or for ctx to expire. It does not
+// wait for connection handlers to return, so OnPeerJoin and OnPeerLeave
+// may still be running when it returns.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
 
@@ -2264,6 +2286,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rm.mu.Unlock()
 	s.rmu.RUnlock()
 
+	ctx := r.Context()
+
 	// #60 — OnFirstPeer fires after all server locks are released so the
 	// hook is free to do blocking work (warm caches, open connections,
 	// emit metrics) without holding up other peers from joining. A panic
@@ -2271,7 +2295,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// continues regardless.
 	if firstPeer {
 		if hook := s.OnFirstPeer; hook != nil {
-			s.safeHook("OnFirstPeer", func() { hook(r.Context(), name) })
+			s.safeHook("OnFirstPeer", func() { hook(ctx, name) })
 		}
 	}
 
@@ -2283,14 +2307,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	defer func() {
 		close(p.done) // H1: unblock the context-watcher goroutine
-		p.handleDisconnect()
+		p.handleDisconnect(ctx)
 		_ = ws.Close() // close errors during teardown are expected; not logged
 	}()
+
+	if hook := s.OnPeerJoin; hook != nil {
+		s.safeHook("OnPeerJoin", func() { hook(ctx, name) })
+	}
 
 	// Close the WebSocket when the HTTP request context is cancelled
 	// (e.g. graceful server shutdown via Shutdown, or client disconnect
 	// detected by the HTTP layer). This unblocks the read loop below.
-	ctx := r.Context()
 	go func() {
 		select {
 		case <-ctx.Done():

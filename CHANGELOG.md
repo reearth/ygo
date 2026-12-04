@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.59.0] — 2026-12-04
+
+### Added
+
+- **`provider/websocket`: `Server.OnPeerJoin` and `Server.OnPeerLeave` report
+  when each peer joins or leaves a room.** Both hooks receive the
+  WebSocket request context and room name. They run after the server changes
+  room membership and releases its locks, and do not run for rejected
+  requests. The leave hook also runs on shutdown or forced room close.
+  Both are nil by default.
+
 ## [1.58.0] — 2026-12-03
 
 ### Added

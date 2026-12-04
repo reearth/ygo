@@ -554,7 +554,7 @@ func awarenessFanout(aw *awareness.Awareness, frame []byte, res awareness.ApplyR
 // disconnectOnce ensures the full teardown body runs at most once even when
 // multiple callers race — e.g. broadcast()'s conn.Close() waking the read loop
 // while the ctx-cancel goroutine concurrently reaches this point.
-func (p *peer) handleDisconnect() {
+func (p *peer) handleDisconnect(ctx context.Context) {
 	p.disconnectOnce.Do(func() {
 		// H2: mark closed so concurrent broadcast writes skip this peer.
 		// Close writeCh after marking closed so runWriter can drain and exit.
@@ -583,6 +583,10 @@ func (p *peer) handleDisconnect() {
 		empty := len(rm.peers) == 0
 		rm.mu.Unlock()
 		p.server.rmu.Unlock()
+
+		if hook := p.server.OnPeerLeave; hook != nil {
+			p.server.safeHook("OnPeerLeave", func() { hook(ctx, p.roomName) })
+		}
 
 		// Release semaphore slots now that the peer has left. These run
 		// regardless of the eviction decision below.

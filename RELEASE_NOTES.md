@@ -1,3 +1,20 @@
+## v1.59.0
+
+### WebSocket servers can track each peer that joins or leaves
+
+**Who is affected: applications that track presence, collect metrics, or
+keep audit logs for each connection.**
+
+`OnFirstPeer` and `OnLastPeer` report when a room gains its first peer or
+loses its last one. Set `Server.OnPeerJoin` and `Server.OnPeerLeave` to
+receive those events for each peer, even if others are already in the room.
+
+Both hooks receive the room name and the same WebSocket request context.
+They run after the server changes the room's peer list and releases its
+locks. A request that never joins a room calls neither hook. A peer that
+disconnects during shutdown or forced room close still calls `OnPeerLeave`.
+Both hooks are nil by default.
+
 ## v1.58.0
 
 ### Servers that share one store can store each edit once
