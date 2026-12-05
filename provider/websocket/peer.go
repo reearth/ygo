@@ -30,6 +30,7 @@ type peer struct {
 	cidMu      sync.Mutex
 	writeCh    chan []byte   // buffered queue drained by runWriter goroutine
 	writerDone chan struct{} // closed when runWriter exits
+	joinDone   chan struct{} // closed when OnPeerJoin returns; nil if no join hook ran
 	// needsResync is set (under wmu) when a broadcast is dropped because writeCh
 	// was full under SlowPeerResync. runWriter clears it and sends a full-state
 	// resync once the queue drains, so the peer converges without a reconnect.
@@ -554,7 +555,7 @@ func awarenessFanout(aw *awareness.Awareness, frame []byte, res awareness.ApplyR
 // disconnectOnce ensures the full teardown body runs at most once even when
 // multiple callers race — e.g. broadcast()'s conn.Close() waking the read loop
 // while the ctx-cancel goroutine concurrently reaches this point.
-func (p *peer) handleDisconnect() {
+func (p *peer) handleDisconnect(ctx context.Context) {
 	p.disconnectOnce.Do(func() {
 		// H2: mark closed so concurrent broadcast writes skip this peer.
 		// Close writeCh after marking closed so runWriter can drain and exit.
@@ -570,6 +571,14 @@ func (p *peer) handleDisconnect() {
 		// channel and exit cleanly.
 		<-p.writerDone
 
+		// The peer stays in the room until its join hook returns, so the leave
+		// hook never starts before it and the room cannot be evicted while it
+		// runs. The wait comes after close(p.done) and holds no lock, so a join
+		// hook that calls CloseRoom(name, true) can still return.
+		if p.joinDone != nil {
+			<-p.joinDone
+		}
+
 		rm := p.room
 
 		// Acquire both locks (server map first, then room) to atomically remove
@@ -583,6 +592,10 @@ func (p *peer) handleDisconnect() {
 		empty := len(rm.peers) == 0
 		rm.mu.Unlock()
 		p.server.rmu.Unlock()
+
+		if hook := p.server.OnPeerLeave; hook != nil {
+			p.server.safeHook("OnPeerLeave", func() { hook(ctx, p.roomName) })
+		}
 
 		// Release semaphore slots now that the peer has left. These run
 		// regardless of the eviction decision below.

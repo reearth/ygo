@@ -8,9 +8,10 @@
 //
 // # Usage
 //
-// The easiest path is AttachTo, which wires every relevant Server hook
+// The easiest path is AttachTo, which wires the room-level Server hooks
 // (OnLoadDocument, OnUnloadDocument, OnFirstPeer, OnLastPeer, and the
-// per-doc OnUpdate stream) onto the Webhook in one call:
+// per-doc OnUpdate stream) onto the Webhook in one call. It leaves the
+// per-peer OnPeerJoin and OnPeerLeave hooks unchanged:
 //
 //	wh, _ := webhook.New(webhook.Config{URL: "https://hooks.example.com/ygo"})
 //	defer wh.Close(context.Background())
