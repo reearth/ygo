@@ -1079,23 +1079,26 @@ type Server struct {
 
 	// OnPeerJoin, if non-nil, fires once for each peer after the server adds
 	// it to the room and releases the room and room-map locks. It does not
-	// fire for a request that never registers a peer. ctx is the WebSocket
-	// request context.
+	// fire for a request that never registers a peer. ctx carries the
+	// WebSocket request context's values and deadline. It is cancelled when
+	// that context is, and also once the peer's connection ends, so the hook
+	// may wait on it.
 	//
 	// The hook runs on a goroutine of its own, started after OnFirstPeer
 	// returns if that connection triggered it. It runs concurrently with this
 	// connection's sync handshake and read loop, so the peer can exchange
 	// messages, and its connection can end, before the hook returns. The peer
 	// stays in the room until the hook returns, even if its connection ends
-	// first. The hook may call CloseRoom(room, true) for its own room.
-	// ServeHTTP returns only after the hook returns. Hooks on different
-	// connections can run concurrently.
+	// first, which cancels ctx. The hook may call CloseRoom(room, true) for
+	// its own room. ServeHTTP returns only after the hook returns. Hooks on
+	// different connections can run concurrently.
 	OnPeerJoin func(ctx context.Context, room string)
 
 	// OnPeerLeave, if non-nil, fires once for each registered peer, including
 	// when server shutdown or room eviction disconnects it. It does not fire
-	// for a request that never registers a peer. ctx is the same WebSocket
-	// request context used for OnPeerJoin and may be cancelled.
+	// for a request that never registers a peer. ctx is the WebSocket request
+	// context that OnPeerJoin's ctx derives from. The end of the connection
+	// does not cancel it, but it may already be cancelled.
 	//
 	// The hook runs on the connection's goroutine immediately after the server
 	// removes the peer and releases the room and room-map locks. The server
@@ -2308,29 +2311,36 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Start the per-peer writer ONLY after the peer is registered with the
-	// room. From this point handleDisconnect (registered next) owns the
+	// room. From this point handleDisconnect (deferred below) owns the
 	// runWriter teardown via close(writeCh) + <-writerDone. Before this
 	// point, a TOCTOU loss returned without cleanup, leaking runWriter (#33).
 	go p.runWriter()
+
+	// OnPeerJoin runs beside the sync handshake and read loop below, so a hook
+	// that ends this connection, e.g. with CloseRoom(name, true), which waits
+	// for the read loop to exit, can return. handleDisconnect waits for
+	// joinDone before it removes the peer, so ServeHTTP does not return before
+	// the hook does. The hook's ctx derives from the request context and is
+	// also cancelled once the connection ends: handleDisconnect cancels it
+	// right before that wait, so a hook that waits on ctx does not hold the
+	// peer. Deferred ahead of the teardown, the cancel here runs after it and
+	// covers every path.
+	if hook := s.OnPeerJoin; hook != nil {
+		var joinCtx context.Context
+		joinCtx, p.cancelJoin = context.WithCancel(ctx)
+		defer p.cancelJoin()
+		p.joinDone = make(chan struct{})
+		go func() {
+			defer close(p.joinDone)
+			s.safeHook("OnPeerJoin", func() { hook(joinCtx, name) })
+		}()
+	}
 
 	defer func() {
 		close(p.done) // H1: unblock the context-watcher goroutine
 		p.handleDisconnect(ctx)
 		_ = ws.Close() // close errors during teardown are expected; not logged
 	}()
-
-	// OnPeerJoin runs beside the sync handshake and read loop below, so a hook
-	// that ends this connection, e.g. with CloseRoom(name, true), which waits
-	// for the read loop to exit, can return. handleDisconnect waits for
-	// joinDone before it removes the peer, so ServeHTTP does not return before
-	// the hook does.
-	if hook := s.OnPeerJoin; hook != nil {
-		p.joinDone = make(chan struct{})
-		go func() {
-			defer close(p.joinDone)
-			s.safeHook("OnPeerJoin", func() { hook(ctx, name) })
-		}()
-	}
 
 	// Close the WebSocket when the HTTP request context is cancelled
 	// (e.g. graceful server shutdown via Shutdown, or client disconnect

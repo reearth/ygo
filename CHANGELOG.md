@@ -11,11 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`provider/websocket`: `Server.OnPeerJoin` and `Server.OnPeerLeave` report
   when each peer joins or leaves a room.** Both hooks receive the
-  WebSocket request context and room name. They run after the server changes
-  room membership and releases its locks, and do not run for rejected
-  requests. The join hook runs on a goroutine of its own, at the same time
-  as the connection's sync handshake and read loop, so it may call
-  `CloseRoom(room, true)` for its own room. A peer stays in the room until
+  WebSocket request context and room name; the join hook's context is also
+  cancelled once the peer's connection ends, so the hook may wait on it. They
+  run after the server changes room membership and releases its locks, and do
+  not run for rejected requests. The join hook runs on a goroutine of its own,
+  at the same time as the connection's sync handshake and read loop, so it may
+  call `CloseRoom(room, true)` for its own room. A peer stays in the room until
   its join hook returns, so its leave hook runs after that. The leave hook
   also runs on shutdown or forced room close. Both are nil by default.
 

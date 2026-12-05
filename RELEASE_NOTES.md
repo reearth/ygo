@@ -9,7 +9,7 @@ keep audit logs for each connection.**
 loses its last one. Set `Server.OnPeerJoin` and `Server.OnPeerLeave` to
 receive those events for each peer, even if others are already in the room.
 
-Both hooks receive the room name and the same WebSocket request context.
+Both hooks receive the room name and the WebSocket request context.
 They run after the server changes the room's peer list and releases its
 locks. A request that never joins a room calls neither hook. A peer that
 disconnects during shutdown or forced room close still calls `OnPeerLeave`.
@@ -18,9 +18,11 @@ Both hooks are nil by default.
 `OnPeerJoin` runs on a goroutine of its own, at the same time as the
 connection's sync handshake and read loop, so the peer can send and receive
 updates before the hook returns. The hook can call `CloseRoom(room, true)`
-for its own room. A peer whose connection ends while its `OnPeerJoin` runs
-stays in the room until the hook returns, and its `OnPeerLeave` runs after
-that.
+for its own room. Its context is also cancelled once the peer's connection
+ends, so a hook that waits on it returns when the client disconnects, the
+room is force-closed or the server shuts down. A peer whose connection ends
+while its `OnPeerJoin` runs stays in the room until the hook returns, and its
+`OnPeerLeave` runs after that.
 
 ## v1.58.0
 
