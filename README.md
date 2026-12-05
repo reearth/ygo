@@ -597,8 +597,8 @@ Two more limits worth knowing. `OnPeerUpdate` fires only for peers connected to 
 ### Peer lifecycle hooks
 
 - `Server.OnFirstPeer` — runs when a room goes from zero peers to one.
-- `Server.OnPeerJoin` (v1.59.0) — runs once per peer after it joins the room. For the first peer, it runs after `OnFirstPeer`.
-- `Server.OnPeerLeave` (v1.59.0) — runs once per peer after it leaves the room, including on shutdown or forced room close. It runs before any last-peer flush and `OnLastPeer` in the connection's teardown.
+- `Server.OnPeerJoin` (v1.59.0) — runs once per peer after it joins the room, on a goroutine of its own, at the same time as the connection's sync handshake and read loop. For the first peer, it starts after `OnFirstPeer` returns. The peer stays in the room until the hook returns, even if its connection ends first. The hook may call `CloseRoom(room, true)` for its own room.
+- `Server.OnPeerLeave` (v1.59.0) — runs once per peer right after it leaves the room, including on shutdown or forced room close, so never before that peer's `OnPeerJoin` returns. It runs before any last-peer flush and `OnLastPeer` in the connection's teardown.
 - `Server.OnLastPeer` — runs when a room goes from one peer to zero.
 
 `OnPeerJoin` and `OnPeerLeave` are nil by default. Both receive the same WebSocket request context and room name. They run without the room locks, and neither runs for a request that never joins a room.

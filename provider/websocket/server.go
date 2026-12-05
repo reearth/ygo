@@ -1082,9 +1082,14 @@ type Server struct {
 	// fire for a request that never registers a peer. ctx is the WebSocket
 	// request context.
 	//
-	// The hook runs on the connection's goroutine, after OnFirstPeer if that
-	// connection triggered it. Blocking here delays this connection's sync
-	// handshake and read loop. Hooks on different connections can run concurrently.
+	// The hook runs on a goroutine of its own, started after OnFirstPeer
+	// returns if that connection triggered it. It runs concurrently with this
+	// connection's sync handshake and read loop, so the peer can exchange
+	// messages, and its connection can end, before the hook returns. The peer
+	// stays in the room until the hook returns, even if its connection ends
+	// first. The hook may call CloseRoom(room, true) for its own room.
+	// ServeHTTP returns only after the hook returns. Hooks on different
+	// connections can run concurrently.
 	OnPeerJoin func(ctx context.Context, room string)
 
 	// OnPeerLeave, if non-nil, fires once for each registered peer, including
@@ -1092,10 +1097,13 @@ type Server struct {
 	// for a request that never registers a peer. ctx is the same WebSocket
 	// request context used for OnPeerJoin and may be cancelled.
 	//
-	// The hook runs on the connection's goroutine after OnPeerJoin, immediately
-	// after the server removes the peer and releases the room and room-map
-	// locks. Blocking here delays the rest of this connection's teardown,
-	// including any last-peer persistence flush and OnLastPeer.
+	// The hook runs on the connection's goroutine immediately after the server
+	// removes the peer and releases the room and room-map locks. The server
+	// removes a peer only after its OnPeerJoin returns, so this hook never
+	// starts before that peer's OnPeerJoin returns. Blocking here, or in that
+	// OnPeerJoin, delays the rest of this connection's teardown, including the
+	// release of its connection slots, any last-peer persistence flush and
+	// OnLastPeer.
 	OnPeerLeave func(ctx context.Context, room string)
 
 	// OnLastPeer, if non-nil, fires when a room transitions from 1 to 0
@@ -2311,8 +2319,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = ws.Close() // close errors during teardown are expected; not logged
 	}()
 
+	// OnPeerJoin runs beside the sync handshake and read loop below, so a hook
+	// that ends this connection, e.g. with CloseRoom(name, true), which waits
+	// for the read loop to exit, can return. handleDisconnect waits for
+	// joinDone before it removes the peer, so ServeHTTP does not return before
+	// the hook does.
 	if hook := s.OnPeerJoin; hook != nil {
-		s.safeHook("OnPeerJoin", func() { hook(ctx, name) })
+		p.joinDone = make(chan struct{})
+		go func() {
+			defer close(p.joinDone)
+			s.safeHook("OnPeerJoin", func() { hook(ctx, name) })
+		}()
 	}
 
 	// Close the WebSocket when the HTTP request context is cancelled
