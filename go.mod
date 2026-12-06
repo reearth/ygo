@@ -1,6 +1,6 @@
 module github.com/reearth/ygo
 
-go 1.23.0
+go 1.25.0
 
 require (
 	github.com/alicebob/miniredis/v2 v2.38.0
@@ -13,7 +13,7 @@ require (
 
 require (
 	golang.org/x/exp v0.0.0-20250620022241-b7579e27df2b // indirect
-	golang.org/x/net v0.26.0 // indirect
+	golang.org/x/net v0.55.0 // indirect
 )
 
 require (
@@ -28,7 +28,7 @@ require (
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/yuin/gopher-lua v1.1.1 // indirect
 	go.uber.org/atomic v1.11.0 // indirect
-	golang.org/x/sys v0.34.0 // indirect
+	golang.org/x/sys v0.45.0 // indirect
 	golang.org/x/time v0.10.0
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	modernc.org/libc v1.66.3 // indirect
