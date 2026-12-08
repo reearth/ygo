@@ -1,11 +1,39 @@
 ## v1.59.0
 
-### A document that is rewritten often stays loadable after `RunGC`
+**Who is affected: everyone storing documents. Documents that have been typed
+into or edited down get much smaller and faster to open, and documents whose
+nested content is deleted and recreated again and again (an editor replacing a
+page body, for example) no longer grow until they cannot be loaded.**
 
-**Who is affected: applications that delete and recreate nested content
-(XML blocks, maps or arrays inside maps) again and again, such as editors that
-replace a page body, and anyone who decodes Yjs `Y.XmlHook` or subdocument
-`meta`.**
+### Structs merge at the end of a transaction, as in Yjs
+
+- **ygo merges structs at the end of a transaction, as Yjs does.** Yjs merges
+  each struct a transaction added with the one on its left, and each struct in
+  its delete set with its neighbours. ygo merged only text inserted inside a
+  single transaction, so one keystroke per transaction left one struct per
+  keystroke, and contiguous tombstones were never merged at all. Typing into a
+  document therefore made it grow several times larger than the same document
+  in Yjs, and made every later insert walk a list with one item per prior
+  keystroke.
+
+  Over three 5,000-transaction editing sessions, the encoded state is about
+  89% smaller than with v1.58.0, the memory the reloaded document holds about
+  91% smaller, and loading it about 93% faster. How much you gain depends on
+  how contiguous your edits are: sequential typing gains the most, and
+  concurrent edits from several peers break runs apart and gain less.
+
+- **Undo writes the same bytes as Yjs again.** v1.57.2 noted that an undo
+  after a redo of the same run matched Yjs only in content until ygo merged
+  structs this way. It now matches Yjs's bytes too, as do five other undo
+  sessions that matched only in content.
+
+- **Deleting is slower, on purpose.** Because text is now one struct instead of
+  one per keystroke, deleting from the middle of a run has to split it, which
+  is what Yjs does too. `YText.Delete` costs about 40% more than in v1.58.0.
+  This is the price of the sizes above, and we think it is clearly worth
+  paying; if it is not for your workload, please tell us on #274.
+
+### A document that is rewritten often stays loadable
 
 When the GC collected a deleted nested type (a map entry, array element or XML
 node that holds a map, array, text or XML type), ygo kept each item under it
@@ -17,22 +45,14 @@ no longer be loaded.
 
 The GC at the end of a transaction and `RunGC` now turn the items under a
 collected type into GC structs, at any depth, and an item that later arrives
-in a collected type is stored as a GC struct, as in Yjs. `RunGC` merges
-neighbouring GC structs, so after `RunGC` such a document holds as many
-structs as Yjs holds: 2,025 for 200 rewrites of five blocks, where it held
-7,000.
+in a collected type is stored as a GC struct, as in Yjs. With the merge
+above, neighbouring GC structs then become one, so a server that only applies
+its clients' updates holds such a document in as many structs as Yjs: 2,025
+for 200 rewrites of five blocks, where it held 7,000. No `RunGC` call is
+needed.
 
-Know what this does not do yet:
-
-- **Only `RunGC` reduces the struct count.** The GC at the end of a
-  transaction makes the encoded state smaller (about 4.6 times for the
-  rewrite above) but does not merge the GC structs, so the struct count of a
-  document that is never passed to `RunGC` grows as before. No server in this
-  module calls `RunGC`. Call it on a room's document before you encode or
-  store its state, until a release merges structs at the end of each
-  transaction, as Yjs does.
-- **A stored state that is already over the limit still fails to decode.**
-  Neither GC runs before the decoder accepts the state.
+A stored state that is already over the limit still fails to decode: the
+decoder rejects it before any GC runs.
 
 An item next to a GC struct is now a GC struct, as in Yjs. ygo kept it as a
 deleted item, or with one live neighbour integrated it beside the GC struct,
@@ -71,6 +91,18 @@ without one takes its parent's when it is added. A `collectionId` key that an
 earlier ygo wrote still decodes, but a server that re-encodes or compacts
 such a state drops it from then on. A subdocument that an undo restores
 starts with `ShouldLoad()` equal to `AutoLoad()`.
+
+### Upgrading
+
+Your stored bytes change. A document edited by this version encodes
+differently from one edited by an earlier version: the same content, in fewer
+and larger structs, with GC structs where deleted nested content was. Content
+is unchanged, and updates and snapshots still interoperate in both directions
+with Yjs and with earlier ygo versions, so nothing you have stored becomes
+unreadable. Existing documents are not rewritten by upgrading; they gain the
+smaller encoding as they are edited, or immediately if you reload one from its
+own update log with this version. If you compare snapshot bytes between
+versions, expect them to differ.
 
 ## v1.58.0
 
