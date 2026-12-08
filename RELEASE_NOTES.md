@@ -92,6 +92,15 @@ earlier ygo wrote still decodes, but a server that re-encodes or compacts
 such a state drops it from then on. A subdocument that an undo restores
 starts with `ShouldLoad()` equal to `AutoLoad()`.
 
+### Dependencies
+
+`golang.org/x/net` moves from v0.26.0 to v0.43.0, which fixes two advisories
+(a proxy bypass with IPv6 zone IDs and an XSS in the HTML tokenizer) and keeps
+Go 1.23 as the minimum. A third advisory, a denial of service in
+`x/net/html`, is fixed only in a release that needs Go 1.25. ygo never imports
+`x/net/html`, so it is not reachable through ygo; if your own code parses HTML
+with `x/net`, require v0.55.0 or later in your module.
+
 ### Upgrading
 
 Your stored bytes change. A document edited by this version encodes

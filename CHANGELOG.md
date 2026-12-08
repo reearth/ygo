@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.59.0] — 2026-12-08
 
+### Security
+
+- **deps: `golang.org/x/net` moves from v0.26.0 to v0.43.0.** It fixes
+  GHSA-qxp5-gwg8-xv66 (HTTP proxy bypass with IPv6 zone IDs) and
+  GHSA-vvgc-356p-c3xw (XSS in the HTML tokenizer). v0.43.0 is the newest
+  release that keeps Go 1.23 as the minimum, which this module supports.
+  GHSA-5cv4-jp36-h3mw, a denial of service in `x/net/html`, is fixed only in
+  v0.55.0, which needs Go 1.25; ygo does not import `x/net/html`, and
+  govulncheck finds no path to it. ygo reaches `x/net` only through
+  `golang.org/x/net/proxy`, which `github.com/gorilla/websocket` imports.
+
 ### Fixed
 
 - **`crdt`: structs are merged at the end of every transaction, as Yjs does
