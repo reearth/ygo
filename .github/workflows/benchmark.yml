@@ -126,14 +126,19 @@ jobs:
 
           # Alternate which side goes first each round so neither always runs
           # on a warmer or cooler machine.
+          #
+          # The limit is external: -test.timeout does not cover benchmarks (the
+          # testing package stops its alarm before running them), and go test's
+          # backup kill is gone when the binary runs directly. SIGQUIT first, so
+          # a hang still prints its goroutine dump.
           for i in $(seq "$COUNT"); do
             if (( i % 2 )); then order="base head"; else order="head base"; fi
             for pkg in $pkgs; do
               for side in $order; do
                 (cd "$(root "$side")/$pkg" &&
-                  "$out/$side-$pkg.test" -test.run='^$' -test.bench="$(pattern "$pkg")" \
-                    -test.benchtime="$BENCHTIME" -test.benchmem -test.count=1 \
-                    -test.timeout=10m) >> "$out/$side.txt"
+                  timeout --signal=QUIT --kill-after=30s 10m \
+                    "$out/$side-$pkg.test" -test.run='^$' -test.bench="$(pattern "$pkg")" \
+                    -test.benchtime="$BENCHTIME" -test.benchmem -test.count=1) >> "$out/$side.txt"
               done
             done
           done
