@@ -1,9 +1,11 @@
 package crdt
 
 import (
+	"bytes"
 	"unicode/utf8"
 
 	"github.com/reearth/ygo/encoding"
+	"github.com/reearth/ygo/internal/anycodec"
 )
 
 // Content is the payload carried by an Item.
@@ -416,17 +418,57 @@ func writeSubdocOpts(enc *encoding.Encoder, d *Doc) {
 	}
 	if d.meta != nil {
 		enc.WriteVarString("meta")
-		enc.WriteAny(d.meta)
+		enc.WriteRaw(d.meta)
 	}
+}
+
+// readSubdocOpts reads a ContentDoc's opts and the encoded bytes of its meta
+// value, which a decoded map cannot give back: Yjs keeps object keys in
+// insertion order and undefined as undefined.
+func readSubdocOpts(dec *encoding.Decoder) (opts any, meta []byte, err error) {
+	raw := dec.RemainingBytes()
+	if opts, err = dec.ReadAny(); err != nil {
+		return nil, nil, err
+	}
+	return opts, subdocMetaBytes(raw[:len(raw)-dec.Remaining()]), nil
+}
+
+// subdocMetaBytes returns a copy of the encoded value of the last meta key in
+// an encoded opts object, or nil. raw has already decoded as one Any value.
+func subdocMetaBytes(raw []byte) []byte {
+	d := encoding.NewDecoder(raw)
+	if tag, err := d.ReadUint8(); err != nil || tag != 118 {
+		return nil
+	}
+	n, err := d.ReadVarUint()
+	if err != nil {
+		return nil
+	}
+	var meta []byte
+	for range n {
+		key, err := d.ReadVarString()
+		if err != nil {
+			return nil
+		}
+		rest := d.RemainingBytes()
+		k, err := anycodec.Skip(rest)
+		if err != nil {
+			return nil
+		}
+		if key == "meta" {
+			meta = bytes.Clone(rest[:k])
+		}
+		d = encoding.NewDecoder(rest[k:])
+	}
+	return meta
 }
 
 // newSubdocFromOpts builds an embedded Doc from a decoded guid + opts map. Per
 // Yjs, shouldLoad is derived as opts.autoLoad. A collectionId key, which
 // earlier ygo versions wrote, is still read. Unknown keys and a non-map value
 // are ignored (robust decode).
-func newSubdocFromOpts(guid string, optsAny any) *Doc {
+func newSubdocFromOpts(guid string, optsAny any, meta []byte) *Doc {
 	gc, autoLoad, collectionID := true, false, ""
-	var meta any
 	if m, ok := optsAny.(map[string]any); ok {
 		if v, ok := m["gc"].(bool); ok {
 			gc = v
@@ -437,7 +479,6 @@ func newSubdocFromOpts(guid string, optsAny any) *Doc {
 		if v, ok := m["collectionId"].(string); ok {
 			collectionID = v
 		}
-		meta = m["meta"]
 	}
 	d := New(WithGUID(guid), WithGC(gc), WithAutoLoad(autoLoad),
 		WithShouldLoad(autoLoad), WithCollectionID(collectionID))

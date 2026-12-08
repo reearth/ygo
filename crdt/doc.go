@@ -158,7 +158,7 @@ type Doc struct {
 	shouldLoad      bool
 	autoLoad        bool
 	collectionID    string
-	meta            any   // subdocument meta from Yjs opts, written back unchanged
+	meta            []byte // encoded meta value from Yjs opts, written back byte for byte
 	item            *Item // set on integrate when this Doc is embedded as a subdocument (#63)
 	parent          *Doc  // document that owns item
 	detached        bool  // true once an embedded Doc is removed or destroyed

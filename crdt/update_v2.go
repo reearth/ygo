@@ -1103,11 +1103,11 @@ func decodeContentV2(dec *v2Decoder, doc *Doc, tag byte) (Content, error) {
 		if err != nil {
 			return nil, err
 		}
-		optsAny, err := dec.readAny()
+		optsAny, meta, err := readSubdocOpts(dec.restDec)
 		if err != nil {
 			return nil, err
 		}
-		return NewContentDoc(newSubdocFromOpts(guid, optsAny)), nil
+		return NewContentDoc(newSubdocFromOpts(guid, optsAny, meta)), nil
 
 	case wireMove:
 		clientU, err := dec.restDec.ReadVarUint()
