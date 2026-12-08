@@ -84,9 +84,24 @@ func TestNewFragmentedDocIsFragmented(t *testing.T) {
 // grows as the benchmark runs; Go chooses b.N by timing progressively larger
 // runs, so without the guard the reported ns/op depends on b.N rather than on
 // n, and a size-labelled result would not describe the size it names. The
-// document is rebuilt (with the timer stopped) once it has grown 2% past n.
+// document is replaced (with the timer stopped) once it has grown 2% past n.
+// The replacement is decoded from the fixture's encoded state, which keeps
+// every item and costs a tenth of rebuilding the fixture. A decoded copy has
+// no search marker, so one untimed append warms it; otherwise the first timed
+// append walks every item.
 func benchObservedFragmented(b *testing.B, n int, withObserver bool) {
-	doc, txt := newFragmentedDoc(n)
+	src, _ := newFragmentedDoc(n)
+	state := EncodeStateAsUpdateV1(src, nil)
+	fresh := func() (*Doc, *YText) {
+		doc := newTestDoc(1)
+		if err := ApplyUpdateV1(doc, state, nil); err != nil {
+			b.Fatal(err)
+		}
+		txt := doc.GetText("t")
+		doc.Transact(func(txn *Transaction) { txt.Insert(txn, txt.Len(), "x", nil) })
+		return doc, txt
+	}
+	doc, txt := fresh()
 	var unsub func()
 	if withObserver {
 		unsub = txt.Observe(func(YTextEvent) {})
@@ -112,7 +127,7 @@ func benchObservedFragmented(b *testing.B, n int, withObserver bool) {
 				unsub()
 				unsub = nil
 			}
-			doc, txt = newFragmentedDoc(n)
+			doc, txt = fresh()
 			if withObserver {
 				unsub = txt.Observe(func(YTextEvent) {})
 			}
