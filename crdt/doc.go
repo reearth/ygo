@@ -159,9 +159,9 @@ type Doc struct {
 	autoLoad        bool
 	collectionID    string
 	meta            []byte // encoded meta value from Yjs opts, written back byte for byte
-	item            *Item // set on integrate when this Doc is embedded as a subdocument (#63)
-	parent          *Doc  // document that owns item
-	detached        bool  // true once an embedded Doc is removed or destroyed
+	item            *Item  // set on integrate when this Doc is embedded as a subdocument (#63)
+	parent          *Doc   // document that owns item
+	detached        bool   // true once an embedded Doc is removed or destroyed
 	subdocs         map[string]*Doc
 	onSubdocs       []subdocsSub
 	maxPendingItems int // 0 = use defaultMaxPendingItems; see WithMaxPendingItems and #46
