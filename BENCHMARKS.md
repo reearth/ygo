@@ -29,9 +29,10 @@ go version go1.26.5 darwin/arm64
   treat them as a baseline for `benchstat` regression comparison on *this*
   machine, and re-run locally before trusting an absolute number for
   capacity planning.
-- CI (`.github/workflows/benchmark.yml`) uses `-count=5` on the PR gate, where
-  `benchstat` needs enough samples to report a meaningful confidence interval
-  and actually gates a decision. The nightly heavy tier uses `-count=3`: `crdt`
+- CI (`.github/workflows/benchmark.yml`) uses `-count=6` on the PR comparison,
+  the fewest samples for which `benchstat` reports a 95% confidence interval,
+  with base and head runs interleaved. The nightly light tier runs once
+  (`-count=1`), as a drift artifact. The nightly heavy tier uses `-count=3`: `crdt`
   alone costs ~6.5min per sample, so six samples did not fit in the run, and a
   drift artifact produced every night is worth more than six samples in a run
   that never finishes.
@@ -47,14 +48,25 @@ go version go1.26.5 darwin/arm64
 
 ## Run tiers
 
-### Light (PR gate)
+### PR comparison
 
-Runs on every PR touching `crdt/`, `encoding/`, `benchmarks/`, or the
-workflow file itself (see `.github/workflows/benchmark.yml`). Sizes are
-bounded (≤ ~2000 ops) so this stays fast enough for the PR gate.
+Runs on every PR touching `crdt/`, `encoding/`, `sync/`, `benchmarks/`, or
+the workflow file itself (see `.github/workflows/benchmark.yml`), and on a
+`workflow_dispatch` given a `base` ref. It runs a fixed hot-path subset of
+the light tier (`ApplyUpdate`, `YText` insert/delete, state encode/decode,
+`MergeUpdates`, the `encoding` and `sync` packages, and the B4 trace) on base
+and head, `-count=6 -benchtime=0.5s`, interleaved, and posts `benchstat` to
+the job summary. About 10 minutes. To change the subset, edit the `pattern`
+function in the workflow.
+
+### Light (nightly + manual)
+
+Every non-`benchheavy` benchmark. Sizes are bounded (≤ ~2000 ops), but
+several benchmarks spend minutes in untimed setup per sample, so the whole
+tier takes ~40 minutes per sample and runs nightly, once.
 
 ```
-go test -bench=. -benchmem ./...
+go test -run='^$' -bench=. -benchmem -count=1 -timeout 60m ./...
 ```
 
 ### Heavy (nightly + manual)
@@ -62,7 +74,7 @@ go test -bench=. -benchmem ./...
 Gated behind the `benchheavy` build tag. 100k-scale engine benchmarks,
 concurrent-conflict scenarios (B2/B3), persistence flush-cost scaling,
 relay fan-out/backpressure, and websocket broadcast fan-out. Too slow for
-the PR gate; runs nightly on a cron schedule and on demand
+the PR comparison; runs nightly on a cron schedule and on demand
 (`workflow_dispatch`).
 
 ```

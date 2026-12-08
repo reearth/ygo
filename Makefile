@@ -34,7 +34,7 @@ bench:
 
 # Heavy tier (see BENCHMARKS.md): 100k-scale + conflict benches gated behind
 # the benchheavy build tag, plus the websocket scaling probe. Too slow for
-# the PR gate; run locally before/after perf-sensitive changes, or let the
+# the PR comparison; run locally before/after perf-sensitive changes, or let the
 # nightly CI cron job (.github/workflows/benchmark.yml) run it on main.
 #
 # -benchtime=10x is required: these benchmarks are built for a fixed small
