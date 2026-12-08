@@ -417,6 +417,29 @@ func TestUnit_ApplyUpdate_DeferredMovesResolveByTargetClock(t *testing.T) {
 	}
 }
 
+// The waiting moves of a client pop in target-clock order, so a retry stops at
+// the first target its client has not reached.
+func TestUnit_PendingMoveHeap_PopsInTargetClockOrder(t *testing.T) {
+	var h pendingMoveHeap
+	for _, c := range []uint64{9, 0, 5, 3, 7, 0, 12, 1} {
+		h.push(pendingMove{clock: c})
+	}
+	var got []uint64
+	for len(h) > 0 {
+		got = append(got, h.pop().clock)
+	}
+	require.Equal(t, []uint64{0, 0, 1, 3, 5, 7, 9, 12}, got)
+
+	h = pendingMoveHeap{{clock: 9}, {clock: 0}, {clock: 5}, {clock: 2}}
+	h.heapify()
+	got = got[:0]
+	for len(h) > 0 && h[0].clock < 6 {
+		got = append(got, h.pop().clock)
+	}
+	require.Equal(t, []uint64{0, 2, 5}, got)
+	require.Equal(t, pendingMoveHeap{{clock: 9}}, h)
+}
+
 // An item with one GC neighbour waits for its other neighbour, as in Yjs, and
 // only then becomes a GC struct.
 func TestUnit_ApplyUpdate_ItemNextToGCStructWaitsForItsOtherNeighbour(t *testing.T) {
@@ -495,4 +518,10 @@ func TestUnit_ApplyUpdate_SuffixAfterAStoredGCStructBecomesGCStruct(t *testing.T
 	require.Len(t, []rune(rt.ToString()), rt.Len(), "length counter must match rendered text")
 	require.Equal(t, rt.ToString(), replica.GetText("t").ToString())
 	require.Equal(t, rt.Len(), replica.GetText("t").Len())
+	for _, d := range []*Doc{room, replica} {
+		suffix := d.store.Find(ID{Client: 7, Clock: 2})
+		require.NotNil(t, suffix, "the suffix is stored, not dropped")
+		require.True(t, suffix.isGCOrphan(), "the suffix is a GC struct")
+		require.Equal(t, uint64(3), d.store.NextClock(7))
+	}
 }

@@ -166,6 +166,16 @@ func TestUnit_EncodeState_KeepsTheGCOriginOfACutParkedItem(t *testing.T) {
 			require.Empty(t, show(room))
 			require.Equal(t, show(room), show(replica))
 			require.True(t, findStruct(t, replica, ID{Client: 2, Clock: 3}).isGCOrphan(), "the replica's 2@3 must be a GC struct")
+
+			// The room's parked tail integrates once 99@0 arrives; its origin
+			// 2@2 is in a GC struct, so it is a GC struct too.
+			origin := []byte{1, 1, 99, 0, 4, 1, 0, 1, 'x', 0} // client 99's "x" in the root text ""
+			for _, doc := range []*Doc{room, replica} {
+				f.applyV1(t, doc, origin)
+			}
+			require.True(t, findStruct(t, room, ID{Client: 2, Clock: 3}).isGCOrphan(), "the room's 2@3 must be a GC struct")
+			require.Equal(t, "x", show(room))
+			require.Equal(t, show(room), show(replica))
 		})
 	}
 }

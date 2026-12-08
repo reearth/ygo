@@ -79,9 +79,15 @@ func TestUnit_GC_ServerHoldsARewrittenDocumentAsYjsDoes(t *testing.T) {
 func TestUnit_RunGC_CollectsChildrenOfDeletedTypes(t *testing.T) {
 	doc := New(WithClientID(1))
 	frag := doc.GetXmlFragment("body")
+	// An UndoManager suspends the transaction GC, so RunGC does the collecting.
+	um := NewUndoManager(doc, []SharedType{frag})
 	for r := 0; r < 200; r++ {
 		rewriteBlocks(doc, frag, r)
 	}
+	if n := structCount(doc); n <= 2025 {
+		t.Fatalf("%d structs before RunGC: the transaction GC ran", n)
+	}
+	um.Destroy()
 	RunGC(doc)
 	n := structCount(doc)
 	// Yjs 13.6.30 holds this document in 2,025 structs after the same writes:
@@ -122,6 +128,29 @@ func TestUnit_GC_ChildDeletedEarlierMergesWhenItsTypeIsCollected(t *testing.T) {
 		t.Fatalf("structs = %d, want 3 as in Yjs", n)
 	}
 	if got := hex.EncodeToString(EncodeStateAsUpdateV1(d, nil)); got != "010301002101016d0161012101016d01620100040101010006" {
+		t.Fatalf("bytes %s", got)
+	}
+}
+
+// The GC reaches the entries of a collected map, overwritten ones included,
+// through the type's item list. Yjs 13.6.30 leaves the holder and one GC
+// struct over the three entries, and these bytes.
+func TestUnit_GC_EntriesOfACollectedMapBecomeOneGCStruct(t *testing.T) {
+	d := New(WithClientID(1))
+	m := d.GetMap("m")
+	d.Transact(func(tx *Transaction) { m.Set(tx, "inner", NewMapPrelim()) })
+	v, _ := m.Get("inner")
+	inner := v.(*YMap)
+	d.Transact(func(tx *Transaction) {
+		inner.Set(tx, "a", 1)
+		inner.Set(tx, "b", 2)
+	})
+	d.Transact(func(tx *Transaction) { inner.Set(tx, "a", 3) })
+	d.Transact(func(tx *Transaction) { m.Delete(tx, "inner") })
+	if n := len(d.store.clients[1]); n != 2 {
+		t.Fatalf("structs = %d, want 2 as in Yjs", n)
+	}
+	if got := hex.EncodeToString(EncodeStateAsUpdateV1(d, nil)); got != "010201002101016d05696e6e65720100030101010004" {
 		t.Fatalf("bytes %s", got)
 	}
 }

@@ -42,10 +42,10 @@ go test -bench=BenchmarkB4 -benchmem -count=3 ./benchmarks/
 | B4 Encode V2    | < 300 ms  | Encode final state as V2 binary update      |
 | B4 Decode       | < 2 s     | Decode + apply full V1 snapshot             |
 
-**Decode target note:** Before v1.58.0, ygo kept one `Item` per character
+**Decode target note:** Before v1.59.0, ygo kept one `Item` per character
 insertion, so decoding a full-state V1 snapshot of the B4 document allocated
 and integrated 182 k `Item` objects (~932 k heap allocations) with significant
-GC pressure. Since v1.58.0 structs merge at the end of each transaction as in
+GC pressure. Since v1.59.0 structs merge at the end of each transaction as in
 Yjs, so the snapshot holds far fewer structs. Future work (arena allocation,
 inlined `*ID` fields) could bring decoding below 200 ms; tracked in ROADMAP
 Phase 9.
@@ -80,7 +80,7 @@ BenchmarkB4_Size-16        1   1521173375 ns/op     3428241 v1_bytes   234910 v2
 | B4 Decode    | < 2 s     | ~1.18 s    | ✅     |
 | V2 size      | < V1 size | 6.9% of V1 | ✅     |
 
-Since v1.58.0, structs merge at the end of each transaction as in Yjs, so the
+Since v1.59.0, structs merge at the end of each transaction as in Yjs, so the
 B4 snapshot holds far fewer structs. On the same 182 k-op trace,
 `BenchmarkB4_Size` goes from 3,429,132 V1 bytes to 387,121 — 8.9x smaller — and
 from 232,413 V2 bytes to 226,480. V2 barely moves because its column-oriented
