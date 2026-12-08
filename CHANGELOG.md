@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.59.0] — 2026-12-08
+
+### Fixed
+
+- **`crdt`: the GC turns the items under a collected nested type into GC
+  structs, and `RunGC` merges neighbouring GC structs, as Yjs does (#413).**
+  A document whose nested content was deleted and recreated again and again
+  kept one deleted item per child, and grew past the decoder's 1,048,576
+  structs. After `RunGC` it now holds as many structs as Yjs. The GC at the
+  end of a transaction shrinks the encoded state but does not yet merge GC
+  structs, so only `RunGC` reduces the struct count. An item that arrives in
+  a collected type is stored as a GC struct. A removed subdocument no longer
+  keeps its parent in memory, and `Doc.Load` no longer races with the GC,
+  attach or undo.
+- **`crdt`: an item next to a GC struct becomes a GC struct, as in Yjs.** With
+  one live neighbour ygo integrated it beside the GC struct, at the wrong
+  position or unlinked, so a replica of the room's state could show different
+  text from the room. An item whose stored prefix is a GC struct integrates
+  its suffix as a GC struct. A move that waits for a target arriving as a GC
+  struct stops waiting, and waiting moves no longer cost a rescan per struct.
+- **`crdt`: a Yjs `Y.XmlHook` keeps its type ref and hook name through V1 and
+  V2 encoding.** `YMap.Get` and `YArray.Get` return it as a `*YMap`,
+  `YXmlFragment.Children()` includes it, and readers give its entries.
+- **`crdt`: a subdocument's opts are written as Yjs writes them.** `{}` for a
+  subdocument with GC on, `meta` byte for byte, and no collection ID; a
+  subdocument without one takes its parent's.
+
+Thanks to @sjawhar for these fixes (#347) and @nameislocus for the report and
+reproduction (#413).
+
 ## [1.58.0] — 2026-12-03
 
 ### Added

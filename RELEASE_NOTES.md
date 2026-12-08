@@ -1,3 +1,77 @@
+## v1.59.0
+
+### A document that is rewritten often stays loadable after `RunGC`
+
+**Who is affected: applications that delete and recreate nested content
+(XML blocks, maps or arrays inside maps) again and again, such as editors that
+replace a page body, and anyone who decodes Yjs `Y.XmlHook` or subdocument
+`meta`.**
+
+When the GC collected a deleted nested type (a map entry, array element or XML
+node that holds a map, array, text or XML type), ygo kept each item under it
+as a deleted item with its parent and origins. Yjs turns them into GC structs
+and merges neighbouring ones. A document whose body was rewritten every few
+minutes kept one struct per deleted child, and after about a day it held more
+than the 1,048,576 structs the decoder accepts in one update: its state could
+no longer be loaded.
+
+The GC at the end of a transaction and `RunGC` now turn the items under a
+collected type into GC structs, at any depth, and an item that later arrives
+in a collected type is stored as a GC struct, as in Yjs. `RunGC` merges
+neighbouring GC structs, so after `RunGC` such a document holds as many
+structs as Yjs holds: 2,025 for 200 rewrites of five blocks, where it held
+7,000.
+
+Know what this does not do yet:
+
+- **Only `RunGC` reduces the struct count.** The GC at the end of a
+  transaction makes the encoded state smaller (about 4.6 times for the
+  rewrite above) but does not merge the GC structs, so the struct count of a
+  document that is never passed to `RunGC` grows as before. No server in this
+  module calls `RunGC`. Call it on a room's document before you encode or
+  store its state, until a release merges structs at the end of each
+  transaction, as Yjs does.
+- **A stored state that is already over the limit still fails to decode.**
+  Neither GC runs before the decoder accepts the state.
+
+An item next to a GC struct is now a GC struct, as in Yjs. ygo kept it as a
+deleted item, or with one live neighbour integrated it beside the GC struct,
+where Yjs drops it. A peer that inserts into a nested type which another peer
+deleted and collected now gets the state Yjs gets.
+
+A write through a handle to a type inside a collected type no longer fires the
+deep observers of the types above it, as in Yjs. A removed or destroyed
+subdocument no longer keeps its parent in memory, and `Doc.Load` no longer
+races with the GC, with attaching a subdocument or with an undo that restores
+it.
+
+### Yjs `Y.XmlHook` and subdocument opts round-trip as Yjs writes them
+
+ygo decoded a Yjs `Y.XmlHook` (type ref 5) to an untyped placeholder and
+dropped its hook name, and every update it encoded wrote the hook as an empty
+`YArray`: the state a server sends a late joiner, the `OnUpdate` output it
+stores, `MergeUpdates` and `DiffUpdate` results. ygo now keeps the hook and
+its name and writes them back byte for byte. Code that reads hooks sees these
+changes:
+
+- `YMap.Get` and `YArray.Get` return a hook as a `*YMap`.
+- `YXmlFragment.Children()` now includes a hook, so its indexes match `Len()`.
+  The hook's element type is not exported: a type switch over `*YXmlElement`
+  and `*YXmlText` needs a default case.
+- `ToJSON`, `Entries`, `ToSlice` and observer values give a hook's entries as
+  an object where they gave `null`, and `ToXML` renders a hook as
+  `[object Object]`, as Yjs does.
+- State that an older ygo already stored keeps the hook as an empty `YArray`.
+
+A subdocument's opts are written as Yjs `ContentDoc` writes them: `gc: false`,
+`autoLoad: true` and `meta` only when set, so a subdocument with GC on writes
+`{}`. `meta` is written back byte for byte, with its keys in the order Yjs
+wrote them. The collection ID is no longer sent: as in Yjs, a subdocument
+without one takes its parent's when it is added. A `collectionId` key that an
+earlier ygo wrote still decodes, but a server that re-encodes or compacts
+such a state drops it from then on. A subdocument that an undo restores
+starts with `ShouldLoad()` equal to `AutoLoad()`.
+
 ## v1.58.0
 
 ### Servers that share one store can store each edit once
@@ -452,48 +526,6 @@ only an `Identity` clears `ReadOnly` — making a read-only connection
 read-write. Return both. Connections accepted by `AuthFunc`, or with no auth
 hook, carry a nil `Identity` until an accepted token supplies one.
 
-
-When the GC collected a deleted nested type (a map entry, array element or XML
-node that holds a map, array, text or XML type), it kept the items under that
-type as deleted items, each with its parent and origins. Yjs turns them into
-GC structs. The GC at the end of a transaction and `RunGC` now do the same,
-and an item that arrives later in a collected type is stored as a GC struct,
-as in Yjs. `RunGC` also merges neighbouring GC structs of one client into
-one, as Yjs does at the end of a transaction. Content does not change, but
-encoded state does: after such a
-delete, the state that `EncodeStateAsUpdate` returns holds GC structs where it
-held deleted items, and is smaller. A write through a handle to a type inside
-a collected type no longer fires the deep observers of the types above it, as
-in Yjs. `Doc.Load` no longer races with the GC, with attaching a subdocument
-or with an undo that restores it, and a removed or destroyed subdocument no
-longer keeps its parent in memory. A state that an earlier version stored
-loads as before. Every peer
-that can process updates with a GC neighbour must upgrade to get the same
-materialized state.
-
-ygo decoded a Yjs `Y.XmlHook` (type ref 5) to an untyped placeholder and
-dropped its hook name. Every update ygo encoded from the document wrote the
-hook as an empty `YArray`: the state a server sends to a late joiner, the
-`OnUpdate` output it stores, `MergeUpdates` and `DiffUpdate` results. A Yjs
-client that loaded that state got an empty array without the hook's entries.
-ygo now keeps the hook and its name and writes them back byte for byte as Yjs
-does. `ToJSON`, `Entries`, `ToSlice` and observer values, which gave `null`
-for a hook, now give its entries as an object, as Yjs `toJSON` does.
-`YXmlFragment.Children()` now includes a hook, so its indexes match `Len()`,
-and `ToXML` renders the hook as `[object Object]`, as Yjs `toString` does.
-`YMap.Get` and `YArray.Get` return a hook as a `*YMap`. State that an older
-ygo already stored keeps the hook as an empty `YArray`.
-
-A subdocument's opts are now written as Yjs `ContentDoc` writes them:
-`gc: false`, `autoLoad: true` and `meta` only when set, so a subdocument with
-GC on writes `{}`. ygo always wrote `gc` and also wrote a `collectionId` key
-that Yjs ignores, so its bytes differed whenever GC was on, autoLoad was set
-or a collection ID was set. The collection ID is no longer sent to peers; as
-in Yjs, a subdocument without one takes its parent's when it is added. A
-`collectionId` key that an earlier ygo wrote still decodes, and a `meta` value
-from Yjs is kept and written back. A subdocument that an undo restores starts
-with `ShouldLoad()` equal to `AutoLoad()` and takes its parent's collection
-ID, as in Yjs.
 
 ## v1.55.0
 
