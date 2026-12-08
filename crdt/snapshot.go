@@ -553,9 +553,10 @@ func RunGC(doc *Doc) {
 				continue
 			}
 
-			// Two GC structs merge, as Yjs GC.mergeWith merges them: a client's
-			// structs in the store have contiguous clocks.
-			if prev.isGCOrphan() && item.isGCOrphan() {
+			// Two GC structs with contiguous clocks merge, as Yjs GC.mergeWith
+			// merges them.
+			if prev.isGCOrphan() && item.isGCOrphan() &&
+				prev.ID.Clock+uint64(prev.Content.Len()) == item.ID.Clock {
 				prevCD.length += itemCD.length
 				continue
 			}
