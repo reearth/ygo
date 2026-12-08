@@ -1,6 +1,7 @@
 package crdt
 
 import (
+	"encoding/hex"
 	"fmt"
 	"testing"
 )
@@ -96,5 +97,31 @@ func TestUnit_RunGC_CollectsChildrenOfDeletedTypes(t *testing.T) {
 	}
 	if got, want := fmt.Sprint(doc2.GetXmlFragment("body").Len()), fmt.Sprint(frag.Len()); got != want {
 		t.Fatalf("body length %s, want %s", got, want)
+	}
+}
+
+// Yjs ContentType.delete queues a child that an earlier transaction deleted in
+// _mergeStructs, so the GC struct the collection makes of it merges with the
+// GC structs around it. Yjs 13.6.30 leaves 0+1D 1+1D 2+4G and these bytes.
+func TestUnit_GC_ChildDeletedEarlierMergesWhenItsTypeIsCollected(t *testing.T) {
+	d := New(WithClientID(1))
+	m := d.GetMap("m")
+	d.Transact(func(tx *Transaction) { m.Set(tx, "a", NewTextPrelim()) })
+	d.Transact(func(tx *Transaction) { m.Set(tx, "b", NewTextPrelim()) })
+	va, _ := m.Get("a")
+	vb, _ := m.Get("b")
+	a, b := va.(*YText), vb.(*YText)
+	d.Transact(func(tx *Transaction) { a.Insert(tx, 0, "x", nil) })
+	d.Transact(func(tx *Transaction) { b.Insert(tx, 0, "y", nil) })
+	d.Transact(func(tx *Transaction) { a.Insert(tx, 1, "z", nil) })
+	d.Transact(func(tx *Transaction) { b.Insert(tx, 1, "w", nil) })
+	d.Transact(func(tx *Transaction) { a.Delete(tx, 1, 1) })
+	d.Transact(func(tx *Transaction) { m.Delete(tx, "b") })
+	d.Transact(func(tx *Transaction) { m.Delete(tx, "a") })
+	if n := len(d.store.clients[1]); n != 3 {
+		t.Fatalf("structs = %d, want 3 as in Yjs", n)
+	}
+	if got := hex.EncodeToString(EncodeStateAsUpdateV1(d, nil)); got != "010301002101016d0161012101016d01620100040101010006" {
+		t.Fatalf("bytes %s", got)
 	}
 }

@@ -492,6 +492,18 @@ func (item *Item) delete(txn *Transaction) {
 		}
 
 		if ct, ok := current.Content.(*ContentType); ok && ct.Type != nil {
+			// A child an earlier transaction deleted is not in txn's delete
+			// set; queue it so its GC struct merges, as Yjs ContentType.delete does.
+			for c := ct.Type.start; c != nil; c = c.Right {
+				if c.ParentSub == nil && c.Deleted && c.ID.Clock < txn.beforeState.Clock(c.ID.Client) {
+					txn.mergeStructs = append(txn.mergeStructs, c)
+				}
+			}
+			for _, c := range ct.Type.itemMap {
+				if c.Deleted && c.ID.Clock < txn.beforeState.Clock(c.ID.Client) {
+					txn.mergeStructs = append(txn.mergeStructs, c)
+				}
+			}
 			child := ct.Type.start
 			for child != nil && child.Deleted {
 				child = child.Right
