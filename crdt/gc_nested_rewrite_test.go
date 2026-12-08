@@ -5,40 +5,84 @@ import (
 	"testing"
 )
 
+// rewriteBlocks replaces frag's body with five blocks as BlockNote writes
+// them: attributes are map entries whose origins do not chain, so their
+// tombstones cannot merge while they keep their positions.
+func rewriteBlocks(doc *Doc, frag *YXmlFragment, round int) {
+	doc.Transact(func(txn *Transaction) {
+		if n := frag.Len(); n > 0 {
+			frag.Delete(txn, 0, n)
+		}
+		for b := 0; b < 5; b++ {
+			el := NewYXmlElement("blockContainer")
+			frag.InsertElement(txn, b, el)
+			for _, k := range []string{"id", "textColor", "backgroundColor", "textAlignment"} {
+				el.SetAttribute(txn, k, fmt.Sprint(round, b))
+			}
+			inner := NewYXmlElement("paragraph")
+			el.InsertElement(txn, 0, inner)
+			inner.SetAttribute(txn, "level", "1")
+		}
+	})
+}
+
+func structCount(doc *Doc) int {
+	n := 0
+	for _, items := range doc.store.clients {
+		n += len(items)
+	}
+	return n
+}
+
+// A server that only applies its client's updates holds a rewritten document
+// in as many structs and bytes as Yjs 13.6.30, without RunGC: the transaction
+// GC collects the deleted blocks' children and the transaction-end merge
+// folds them into one GC struct per rewrite.
+func TestUnit_GC_ServerHoldsARewrittenDocumentAsYjsDoes(t *testing.T) {
+	client := New(WithClientID(1))
+	server := New(WithClientID(2))
+	var updates [][]byte
+	client.OnUpdate(func(u []byte, _ any) { updates = append(updates, u) })
+	frag := client.GetXmlFragment("body")
+	for r := 0; r < 200; r++ {
+		rewriteBlocks(client, frag, r)
+		for _, u := range updates {
+			if err := ApplyUpdateV1(server, u, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		updates = updates[:0]
+	}
+	if n := structCount(server); n != 2025 {
+		t.Fatalf("server holds %d structs, Yjs holds 2025", n)
+	}
+	state := EncodeStateAsUpdateV1(server, nil)
+	if len(state) != 10061 {
+		t.Fatalf("server state is %d bytes, Yjs's is 10061", len(state))
+	}
+	loaded := New(WithClientID(3))
+	if err := ApplyUpdateV1(loaded, state, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := structCount(loaded); n != 2025 {
+		t.Fatalf("a replica loaded from the server holds %d structs, want 2025", n)
+	}
+	if got, want := loaded.GetXmlFragment("body").ToXML(), frag.ToXML(); got != want {
+		t.Fatalf("loaded body %s, want %s", got, want)
+	}
+}
+
 // RunGC leaves a document whose body is rewritten again and again with one
 // GC struct per rewrite for the children of the deleted blocks, as Yjs does,
 // so it does not grow past maxV2Items structs and become undecodable.
 func TestUnit_RunGC_CollectsChildrenOfDeletedTypes(t *testing.T) {
 	doc := New(WithClientID(1))
 	frag := doc.GetXmlFragment("body")
-	write := func(round int) {
-		doc.Transact(func(txn *Transaction) {
-			if n := frag.Len(); n > 0 {
-				frag.Delete(txn, 0, n)
-			}
-			for b := 0; b < 5; b++ {
-				// a block as BlockNote writes it: attributes are map
-				// entries whose origins do not chain, so their tombstones
-				// cannot merge while they keep their positions
-				el := NewYXmlElement("blockContainer")
-				frag.InsertElement(txn, b, el)
-				for _, k := range []string{"id", "textColor", "backgroundColor", "textAlignment"} {
-					el.SetAttribute(txn, k, fmt.Sprint(round, b))
-				}
-				inner := NewYXmlElement("paragraph")
-				el.InsertElement(txn, 0, inner)
-				inner.SetAttribute(txn, "level", "1")
-			}
-		})
-	}
 	for r := 0; r < 200; r++ {
-		write(r)
+		rewriteBlocks(doc, frag, r)
 	}
 	RunGC(doc)
-	n := 0
-	for _, items := range doc.store.clients {
-		n += len(items)
-	}
+	n := structCount(doc)
 	// Yjs 13.6.30 holds this document in 2,025 structs after the same writes:
 	// per rewrite, 5 block tombstones and 5 GC runs, plus the 5 live blocks.
 	if n != 2025 {
