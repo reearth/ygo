@@ -476,3 +476,23 @@ func TestUnit_ApplyUpdate_InsertIntoDeletedNestedTypeBecomesGCStruct(t *testing.
 	}
 	requireGCStructsEitherOrder(t, first, fromA, fromB, mapJSON, `{"keep":"v"}`, ID{Client: 7, Clock: 0})
 }
+
+// An item whose prefix is already stored as a GC struct integrates its suffix
+// as a GC struct: the suffix's origin is that GC struct.
+func TestUnit_ApplyUpdate_SuffixAfterAStoredGCStructBecomesGCStruct(t *testing.T) {
+	src := New(WithClientID(7))
+	txt := src.GetText("t")
+	src.Transact(func(txn *Transaction) { txt.Insert(txn, 0, "xyz", nil) })
+	full := EncodeStateAsUpdateV1(src, nil)
+
+	room := New(WithClientID(1), WithGC(false))
+	require.NoError(t, ApplyUpdateV1(room, []byte{1, 1, 7, 0, 0, 2, 0}, nil)) // GC 7:0+2
+	require.NoError(t, ApplyUpdateV1(room, full, nil))
+	rt := room.GetText("t")
+
+	replica := New(WithClientID(2))
+	require.NoError(t, ApplyUpdateV1(replica, EncodeStateAsUpdateV1(room, nil), nil))
+	require.Equal(t, rt.Len(), len([]rune(rt.ToString())), "length counter must match rendered text")
+	require.Equal(t, rt.ToString(), replica.GetText("t").ToString())
+	require.Equal(t, rt.Len(), replica.GetText("t").Len())
+}

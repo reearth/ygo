@@ -88,6 +88,14 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 			item.Origin = &ID{Client: item.Left.ID.Client, Clock: last}
 		}
 		item.Content = item.Content.Splice(offset)
+		// A suffix whose new origin is a GC struct is a GC struct, as Yjs's
+		// getMissing makes an item with a GC origin.
+		if item.Left != nil && item.Left.isGCOrphan() {
+			item.markGCOrphan()
+			txn.doc.store.Append(item)
+			txn.doc.store.resolvePendingMoves(txn, item.ID.Client)
+			return
+		}
 	}
 
 	if item.Parent == nil {
