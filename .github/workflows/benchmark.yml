@@ -1,27 +1,21 @@
 name: Benchmark
 
-# Benchmark CI runs in three scenarios:
+# Two modes.
 #
-#   1. On PRs that touch hot-path source (crdt/, encoding/, benchmarks/, or this
-#      workflow itself). Compares PR branch vs base via benchstat. Skipped for
-#      docs, provider, sync, awareness, and CI-meta changes — none of which
-#      affect the integrate/encode inner loops.
+# Compare (pull requests, or workflow_dispatch with a `base` input): builds the
+# test binaries for the base and the head once, then runs a fixed hot-path
+# subset (ApplyUpdate, YText insert/delete, encode/decode, sync sessions, the
+# B4 trace) alternating base and head, and reports benchstat. Alternating keeps
+# runner drift out of the comparison. About 10 minutes.
 #
-#   2. Nightly on a cron schedule. Runs the suite on whatever main currently is
-#      and uploads the raw output as a 30-day artifact. Lets us spot slow drift
-#      that no single PR introduces. Nightly AND manual runs additionally
-#      exercise the benchheavy-tagged heavy tier (100k-scale + conflict
-#      benches, see #180) and the websocket scaling probe (TestScaleProbe) —
-#      both too slow for the PR gate — and upload their output alongside the
-#      light-tier run.
+# Suite (nightly, or workflow_dispatch without `base`): the whole light tier
+# once, the benchheavy tier and the websocket scaling probe, uploaded as a
+# drift artifact.
 #
-#   3. Manually via workflow_dispatch. Use this when a non-hot-path PR genuinely
-#      needs measurement, or to spot-check main on demand — this also runs the
-#      heavy tier and scaling probe (see #2), so a manual dispatch gets the
-#      full picture, not just the light tier.
-#
-# Rationale: previously this ran on every PR (~20 min per run). Most PRs don't
-# touch the hot paths, so the comparison was noise. See PR #80.
+# The PR run used to be the whole light tier at -count=5 on both sides. That
+# never finished: crdt hit the 11m default test timeout on every run, before
+# reaching the hot-path benchmarks, and `| tee` without pipefail hid the kill,
+# so the comparison silently omitted crdt while the job took ~45 minutes.
 
 on:
   pull_request:
@@ -29,19 +23,32 @@ on:
     paths:
       - 'crdt/**'
       - 'encoding/**'
+      - 'sync/**'
       - 'benchmarks/**'
       - '.github/workflows/benchmark.yml'
   schedule:
     - cron: '0 6 * * *'  # 06:00 UTC daily
   workflow_dispatch:
+    inputs:
+      base:
+        description: 'Compare the dispatched ref against this ref (branch, tag or SHA). Empty runs the full nightly suite.'
+        required: false
+        default: ''
 
 permissions:
   contents: read
   pull-requests: write
 
+concurrency:
+  # A new push supersedes the PR's running comparison; nightly and dispatch
+  # runs each get their own group.
+  group: benchmark-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   benchmark:
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ (github.event_name == 'pull_request' || inputs.base != '') && 30 || 180 }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@v2.24.0
@@ -54,13 +61,6 @@ jobs:
         with:
           go-version: "1.23"
           cache: true
-      - name: Bench current ref
-        run: go test -bench=. -benchmem -count=5 ./... | tee /tmp/new.txt
-      - name: Bench base branch (PR only)
-        if: github.event_name == 'pull_request'
-        run: |
-          git checkout ${{ github.base_ref }}
-          go test -bench=. -benchmem -count=5 ./... | tee /tmp/old.txt
       - name: Install benchstat
         # GOTOOLCHAIN=auto is load-bearing. This job pins Go to the module's
         # floor (1.23), but benchstat is a TOOL, not a dependency, and
@@ -79,14 +79,92 @@ jobs:
         # Pinning x/perf instead is not an option worth taking: it publishes no
         # tags, so a pin means freezing an opaque pseudo-version, and for a tool
         # we want the current release anyway.
+        if: github.event_name == 'pull_request' || inputs.base != ''
         env:
           GOTOOLCHAIN: auto
         run: go install golang.org/x/perf/cmd/benchstat@latest
-      - name: Compare PR vs base
-        if: github.event_name == 'pull_request'
-        run: benchstat /tmp/old.txt /tmp/new.txt
+      - name: Compare hot paths against base
+        if: github.event_name == 'pull_request' || inputs.base != ''
+        env:
+          BASE_INPUT: ${{ inputs.base }}
+          COUNT: '6'
+          BENCHTIME: '0.5s'
+        run: |
+          set -euo pipefail
+
+          # A PR checkout is the merge commit, whose first parent is exactly the
+          # base it was built on.
+          if [ -n "$BASE_INPUT" ]; then
+            base_sha=$(git rev-parse --verify --quiet "$BASE_INPUT^{commit}" ||
+                       git rev-parse --verify "origin/$BASE_INPUT^{commit}")
+          else
+            base_sha=$(git rev-parse HEAD^1)
+          fi
+          echo "base $base_sha, head $(git rev-parse HEAD)"
+
+          # package -> -bench pattern. The rest of the light tier runs nightly;
+          # several of its benchmarks spend minutes in untimed setup per sample.
+          pkgs="crdt encoding sync benchmarks"
+          pattern() {
+            case "$1" in
+              crdt) echo '^Benchmark(YText_(Insert|Delete|DeleteFormatted|Prepend|RandomInsert|InsertThenDelete|WordInsert|MixedEdits|Format)|EncodeStateAsUpdateV[12](_Bulk)?|ApplyUpdateV[12](_Bulk)?|MergeUpdatesV1|YMap_Set|YArray_Push|ItemAlloc_SingleCharInsert)$' ;;
+              benchmarks) echo '^BenchmarkB4_(Apply|Encode|EncodeV2|Decode)$' ;;
+              *) echo '.' ;;
+            esac
+          }
+
+          out="$RUNNER_TEMP/bench"
+          mkdir -p "$out"
+          git worktree add --detach "$RUNNER_TEMP/base" "$base_sha"
+          root() { if [ "$1" = base ]; then echo "$RUNNER_TEMP/base"; else echo "$GITHUB_WORKSPACE"; fi; }
+
+          for side in base head; do
+            for pkg in $pkgs; do
+              (cd "$(root "$side")" && go test -c -o "$out/$side-$pkg.test" "./$pkg")
+            done
+          done
+
+          # Alternate which side goes first each round so neither always runs
+          # on a warmer or cooler machine.
+          for i in $(seq "$COUNT"); do
+            if (( i % 2 )); then order="base head"; else order="head base"; fi
+            for pkg in $pkgs; do
+              for side in $order; do
+                (cd "$(root "$side")/$pkg" &&
+                  "$out/$side-$pkg.test" -test.run='^$' -test.bench="$(pattern "$pkg")" \
+                    -test.benchtime="$BENCHTIME" -test.benchmem -test.count=1 \
+                    -test.timeout=10m) >> "$out/$side.txt"
+              done
+            done
+          done
+
+          (cd "$out" && benchstat base.txt head.txt) | tee "$out/benchstat.txt"
+          {
+            echo '### Hot-path benchmarks vs base'
+            echo
+            echo "base \`$base_sha\` · head \`$(git rev-parse HEAD)\` · -count=$COUNT -benchtime=$BENCHTIME, interleaved"
+            echo
+            echo '```'
+            cat "$out/benchstat.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload comparison output
+        if: github.event_name == 'pull_request' || inputs.base != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: benchmark-compare-${{ github.run_id }}
+          path: ${{ runner.temp }}/bench/*.txt
+          retention-days: 7
+      - name: Light-tier benchmarks (nightly + manual)
+        if: github.event_name != 'pull_request' && inputs.base == ''
+        run: |
+          set -o pipefail
+          # -count=1 with an explicit -timeout: the whole light tier is ~40
+          # minutes per sample, and without the timeout crdt is killed at the
+          # default 10m.
+          go test -run='^$' -bench=. -benchmem -count=1 -timeout 60m ./... | tee /tmp/new.txt
       - name: Heavy-tier benchmarks (nightly + manual)
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && inputs.base == ''
         run: |
           set -o pipefail
           # -benchtime=10x is REQUIRED, not a tuning knob, and its absence made
@@ -110,18 +188,18 @@ jobs:
           # and more on a runner. Almost none of that is the measured operations
           # — it is per-sample setup that ns/op never shows (Conflict_B3 is
           # 0.42s/op, and the SearchMarker_*_100k_Cold family rebuilds 100k-element
-          # structures). The PR gate keeps -count=5, which is where benchstat
-          # actually gates a decision; this tier uploads drift artifacts, and
-          # spotting drift across nights needs a run that finishes every night
-          # more than it needs six samples in one.
+          # structures). The PR comparison is where benchstat gates a decision;
+          # this tier uploads drift artifacts, and spotting drift across nights
+          # needs a run that finishes every night more than it needs six samples
+          # in one.
           go test -tags benchheavy -bench=. -benchtime=10x -benchmem -count=3 -timeout 90m ./... | tee /tmp/heavy.txt
       - name: Scaling probe (nightly + manual)
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && inputs.base == ''
         run: |
           set -o pipefail
           go test -tags benchheavy -run TestScaleProbe -v ./provider/websocket/ | tee /tmp/scaleprobe.txt
       - name: Upload nightly/dispatch output
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && inputs.base == ''
         uses: actions/upload-artifact@v7.0.2
         with:
           name: benchmark-${{ github.run_id }}
