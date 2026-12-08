@@ -15,10 +15,8 @@
  * replays the identical sequence and must produce byte-identical V1 and V2
  * bytes, so the redone container AND its re-inserted children land at the same
  * clocks with the same origins as in Yjs. Fixtures with a second peer are
- * jsonOnly: only the JSON can match, since ygo orders clients, merges structs
- * and encodes collected children differently. So are one-peer fixtures whose
- * bytes need Yjs's merge of every neighbour at the end of a transaction,
- * where ygo merges only what the transaction made itself.
+ * jsonOnly: only the JSON can match, since ygo orders clients and encodes
+ * collected children differently.
  */
 const Y = require('yjs')
 const fs = require('fs')
@@ -43,10 +41,6 @@ const remoteDoc = () => {
 // sync applies from's missing state to `to` under an untracked origin.
 const sync = (from, to) =>
   Y.applyUpdate(to, Y.encodeStateAsUpdate(from, Y.encodeStateVector(to)), 'remote')
-
-// MERGED_AT_TXN_END marks a one-peer fixture whose bytes need Yjs's merge of
-// every neighbour at the end of a transaction.
-const MERGED_AT_TXN_END = { jsonOnly: true }
 
 function authored(name, description, root, kind, build, { jsonOnly = false } = {}) {
   const doc = new Y.Doc()
@@ -445,8 +439,7 @@ const fixtures = [
       arr.delete(0, 1)
       um.stopCapturing()
       um.undo()
-    },
-    MERGED_AT_TXN_END
+    }
   ),
   authored(
     'trace_from_restored_run_after_partial_delete',
@@ -470,8 +463,7 @@ const fixtures = [
       arr.delete(0, 1)
       um.stopCapturing()
       um.undo()
-    },
-    MERGED_AT_TXN_END
+    }
   ),
   authored(
     'trace_for_another_item_splits_a_later_run',
@@ -590,8 +582,7 @@ const fixtures = [
       arr.delete(0, 1)
       um.stopCapturing()
       um.undo()
-    },
-    MERGED_AT_TXN_END
+    }
   ),
   authored(
     'trace_walk_over_a_restored_run_lands_at_its_start',
@@ -612,8 +603,7 @@ const fixtures = [
       arr.delete(0, 1)
       um.stopCapturing()
       um.undo()
-    },
-    MERGED_AT_TXN_END
+    }
   ),
   authored(
     'trace_splits_inside_a_later_run_item',
@@ -672,8 +662,7 @@ const fixtures = [
       arr.delete(0, 1)
       um.stopCapturing()
       um.undo()
-    },
-    MERGED_AT_TXN_END
+    }
   ),
   authored(
     'collected_children_do_not_split_a_traced_struct',
@@ -728,8 +717,7 @@ const fixtures = [
       arr.delete(0, 1)
       um.stopCapturing()
       um.undo()
-    },
-    MERGED_AT_TXN_END
+    }
   ),
 ]
 

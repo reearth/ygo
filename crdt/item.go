@@ -74,7 +74,8 @@ func strPtr(s string) *string { return &s }
 
 // integrate inserts this item into its parent's linked list using the YATA
 // conflict-resolution algorithm. After integrate returns, Left and Right
-// reflect the item's final position.
+// reflect the item's final position. An item whose right origin is a GC struct
+// is stored as an unlinked GC struct instead.
 //
 // offset skips an already integrated prefix when the item's range partially
 // overlaps the store, either during decoding or when retrying a parked item.
@@ -87,6 +88,14 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 			item.Origin = &ID{Client: item.Left.ID.Client, Clock: last}
 		}
 		item.Content = item.Content.Splice(offset)
+		// A suffix whose new origin is a GC struct is a GC struct, as Yjs's
+		// getMissing makes an item with a GC origin.
+		if item.Left != nil && item.Left.isGCOrphan() {
+			item.markGCOrphan()
+			txn.doc.store.Append(item)
+			txn.doc.store.resolvePendingMoves(txn, item.ID.Client)
+			return
+		}
 	}
 
 	if item.Parent == nil {
@@ -101,7 +110,15 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 	// `if (this.rightOrigin !== null) this.right = getItemCleanStart(...)`
 	// at the top of Item.integrate.
 	if item.Right == nil && item.OriginRight != nil {
-		item.Right = txn.doc.store.getItemCleanStart(txn, *item.OriginRight)
+		right := txn.doc.store.getItemCleanStart(txn, *item.OriginRight)
+		// Yjs stores an item whose right origin is a GC struct as a GC struct.
+		if right != nil && right.isGCOrphan() {
+			item.markGCOrphan()
+			txn.doc.store.Append(item)
+			txn.doc.store.resolvePendingMoves(txn, item.ID.Client)
+			return
+		}
+		item.Right = right
 	}
 
 	// Determine the starting scan position: immediately right of the left origin.
@@ -252,12 +269,9 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 	// item) runs before the "delete if not the current attribute value"
 	// check in Item.integrate.
 	if cd, ok := item.Content.(*ContentDoc); ok && cd.Doc != nil {
-		if cd.Doc.item != nil && cd.Doc.item != item {
-			panic(ErrSubdocAlreadyIntegrated)
-		}
-		cd.Doc.item = item
+		shouldLoad := cd.Doc.attachSubdoc(item, txn.doc)
 		txn.addSubdocAdded(cd.Doc)
-		if cd.Doc.shouldLoad {
+		if shouldLoad {
 			txn.addSubdocLoaded(cd.Doc)
 		}
 	}
@@ -268,7 +282,7 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 	if cm, ok := item.Content.(*ContentMove); ok && !item.Deleted && cm.Target != nil {
 		target := resolveMovedItem(txn, cm.Target, cm.TargetLen)
 		if target != nil {
-			if moveBeats(item, target.MovedBy) {
+			if !target.isGCOrphan() && moveBeats(item, target.MovedBy) {
 				txn.setMovedBy(target, item)
 			}
 		} else {
@@ -278,7 +292,7 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 			// integrates first. Defer arbitration until the target arrives (in
 			// this or a later update); otherwise the move is silently dropped and
 			// the array diverges by integration order (#191, move fuzzer seed 16).
-			txn.doc.store.addPendingMove(cm.Target.Client, item)
+			txn.doc.store.addPendingMove(*cm.Target, item)
 		}
 	}
 
@@ -374,6 +388,9 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 			if existing, ok := item.Parent.itemMap[key]; ok && existing != item && !existing.Deleted {
 				existing.delete(txn)
 			}
+			if item.Parent.itemMap == nil {
+				item.Parent.itemMap = make(map[string]*Item)
+			}
 			item.Parent.itemMap[key] = item
 		}
 	}
@@ -429,6 +446,9 @@ func (item *Item) delete(txn *Transaction) {
 		}
 
 		current.Deleted = true
+		if cm, ok := current.Content.(*ContentMove); ok && cm.Target != nil {
+			txn.doc.store.moveDeleted(*cm.Target)
+		}
 		if _, ok := current.Content.(*ContentFormat); ok && current.Parent != nil {
 			current.Parent.fmtGen++
 		}
@@ -462,6 +482,7 @@ func (item *Item) delete(txn *Transaction) {
 		// #63 — subdocument removal. Cancel an add-in-same-txn; else mark removed.
 		// GC does not remove subdocs (matches Yjs ContentDoc: gc is a no-op).
 		if cd, ok := current.Content.(*ContentDoc); ok && cd.Doc != nil {
+			cd.Doc.detachSubdoc(current)
 			if _, added := txn.subdocsAdded[cd.Doc]; added {
 				delete(txn.subdocsAdded, cd.Doc)
 				delete(txn.subdocsLoaded, cd.Doc)
@@ -471,6 +492,18 @@ func (item *Item) delete(txn *Transaction) {
 		}
 
 		if ct, ok := current.Content.(*ContentType); ok && ct.Type != nil {
+			// A child an earlier transaction deleted is not in txn's delete
+			// set; queue it so its GC struct merges, as Yjs ContentType.delete does.
+			for c := ct.Type.start; c != nil; c = c.Right {
+				if c.ParentSub == nil && c.Deleted && c.ID.Clock < txn.beforeState.Clock(c.ID.Client) {
+					txn.mergeStructs = append(txn.mergeStructs, c)
+				}
+			}
+			for _, c := range ct.Type.itemMap {
+				if c.Deleted && c.ID.Clock < txn.beforeState.Clock(c.ID.Client) {
+					txn.mergeStructs = append(txn.mergeStructs, c)
+				}
+			}
 			child := ct.Type.start
 			for child != nil && child.Deleted {
 				child = child.Right
@@ -542,11 +575,74 @@ func splitItem(txn *Transaction, item *Item, offset int) *Item {
 	if item.Parent != nil {
 		item.Parent.clearMarkers()
 	}
-	// #78 H2 — track the right half so tryMergeWithLefts can reverse the split
-	// at transaction commit if no item ends up inserted between the two halves.
+	// Track the right half so mergeTxnStructs can reverse the split at
+	// transaction commit if no item ends up inserted between the two halves.
 	// txn is guaranteed non-nil here (insertItem above would have panicked).
 	txn.mergeStructs = append(txn.mergeStructs, right)
 	return right
+}
+
+// mergeable reports whether right, the next struct of left's client, can
+// merge into left so the two encode as one struct, under Yjs's Item.mergeWith
+// and GC.mergeWith rules plus an equal MovedBy, which Yjs does not have.
+func (left *Item) mergeable(right *Item) bool {
+	if leftGC, rightGC := left.isGCOrphan(), right.isGCOrphan(); leftGC || rightGC {
+		_, lok := left.Content.(*ContentDeleted)
+		_, rok := right.Content.(*ContentDeleted)
+		return leftGC && rightGC && lok && rok
+	}
+	if left.Right != right || left.Deleted != right.Deleted || left.MovedBy != right.MovedBy ||
+		left.redone != nil || right.redone != nil || // a merged struct would give one redone link to all its units
+		right.Origin == nil || *right.Origin != left.lastID() ||
+		!originIDEquals(left.OriginRight, right.OriginRight) {
+		return false
+	}
+	var ok bool
+	switch left.Content.(type) {
+	case *ContentString:
+		_, ok = right.Content.(*ContentString)
+	case *ContentAny:
+		_, ok = right.Content.(*ContentAny)
+	case *ContentJSON:
+		_, ok = right.Content.(*ContentJSON)
+	case *ContentDeleted:
+		_, ok = right.Content.(*ContentDeleted)
+	}
+	// Embeds, formats, types, binaries, docs and moves never merge.
+	return ok
+}
+
+// absorb merges right into left; left.mergeable(right) must hold. The caller
+// removes right from the store.
+func (left *Item) absorb(right *Item) {
+	// A marker on right now names left, whose start is left's length earlier.
+	if t := left.Parent; t != nil {
+		_, n, _ := t.renderedStep(left)
+		for i := range t.markers {
+			if t.markers[i].item == right {
+				t.markers[i].item = left
+				t.markers[i].index -= n
+			}
+		}
+	}
+	switch lc := left.Content.(type) {
+	case *ContentString:
+		lc.append(right.Content.(*ContentString))
+	case *ContentAny:
+		lc.Vals = append(lc.Vals, right.Content.(*ContentAny).Vals...)
+	case *ContentJSON:
+		lc.Vals = append(lc.Vals, right.Content.(*ContentJSON).Vals...)
+	case *ContentDeleted:
+		lc.length += right.Content.Len()
+	}
+	// A key's entry is its rightmost unit, which is now in left.
+	if right.ParentSub != nil && right.Parent != nil && right.Parent.itemMap[*right.ParentSub] == right {
+		right.Parent.itemMap[*right.ParentSub] = left
+	}
+	left.Right = right.Right
+	if right.Right != nil {
+		right.Right.Left = left
+	}
 }
 
 // originIDEquals compares two nullable ID pointers.
@@ -640,22 +736,17 @@ func rearbitrateMoves(txn *Transaction) {
 // resolveMovedItem finds the item at targetID and ensures it covers exactly
 // targetLen clock units starting at targetID.Clock. When the item is part of
 // a larger multi-value ContentAny (common when a delta update arrives without
-// the local splits a sender performed during Move()), splitItem is called to
-// carve out the exact boundary. Returns nil when no item contains targetID.
+// the local splits a sender performed during Move()), it is split at the exact
+// boundaries; a GC struct is returned whole. Returns nil when no item contains
+// targetID.
 func resolveMovedItem(txn *Transaction, targetID *ID, targetLen int) *Item {
-	si := txn.doc.store.Find(*targetID)
+	store := txn.doc.store
+	si := store.getItemCleanStart(txn, *targetID)
 	if si == nil {
 		return nil
 	}
-	// Trim leading prefix: ensure si starts exactly at targetID.Clock.
-	if si.ID.Clock < targetID.Clock {
-		prefix := int(targetID.Clock - si.ID.Clock)
-		si = splitItem(txn, si, prefix) // si is now the right half
-	}
-	// Trim trailing suffix: ensure si covers no more than targetLen units.
 	if targetLen > 0 && si.Content.Len() > targetLen {
-		splitItem(txn, si, targetLen)
-		// si (the left half) now has exactly targetLen units.
+		store.getItemCleanEnd(txn, si.ID.Client, si.ID.Clock+uint64(targetLen)-1)
 	}
 	return si
 }

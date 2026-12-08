@@ -1,3 +1,118 @@
+## v1.59.0
+
+**Who is affected: everyone storing documents. Documents that have been typed
+into or edited down get much smaller and faster to open, and documents whose
+nested content is deleted and recreated again and again (an editor replacing a
+page body, for example) no longer grow until they cannot be loaded.**
+
+### Structs merge at the end of a transaction, as in Yjs
+
+- **ygo merges structs at the end of a transaction, as Yjs does.** Yjs merges
+  each struct a transaction added with the one on its left, and each struct in
+  its delete set with its neighbours. ygo merged only text inserted inside a
+  single transaction, so one keystroke per transaction left one struct per
+  keystroke, and contiguous tombstones were never merged at all. Typing into a
+  document therefore made it grow several times larger than the same document
+  in Yjs, and made every later insert walk a list with one item per prior
+  keystroke.
+
+  Over three 5,000-transaction editing sessions, the encoded state is about
+  89% smaller than with v1.58.0, the memory the reloaded document holds about
+  91% smaller, and loading it about 93% faster. How much you gain depends on
+  how contiguous your edits are: sequential typing gains the most, and
+  concurrent edits from several peers break runs apart and gain less.
+
+- **Undo writes the same bytes as Yjs again.** v1.57.2 noted that an undo
+  after a redo of the same run matched Yjs only in content until ygo merged
+  structs this way. It now matches Yjs's bytes too, as do five other undo
+  sessions that matched only in content.
+
+- **Deleting is slower, on purpose.** Because text is now one struct instead of
+  one per keystroke, deleting from the middle of a run has to split it, which
+  is what Yjs does too. `YText.Delete` costs about 40% more than in v1.58.0.
+  This is the price of the sizes above, and we think it is clearly worth
+  paying; if it is not for your workload, please tell us on #274.
+
+### A document that is rewritten often stays loadable
+
+When the GC collected a deleted nested type (a map entry, array element or XML
+node that holds a map, array, text or XML type), ygo kept each item under it
+as a deleted item with its parent and origins. Yjs turns them into GC structs
+and merges neighbouring ones. A document whose body was rewritten every few
+minutes kept one struct per deleted child, and after about a day it held more
+than the 1,048,576 structs the decoder accepts in one update: its state could
+no longer be loaded.
+
+The GC at the end of a transaction and `RunGC` now turn the items under a
+collected type into GC structs, at any depth, and an item that later arrives
+in a collected type is stored as a GC struct, as in Yjs. With the merge
+above, neighbouring GC structs then become one, so a server that only applies
+its clients' updates holds such a document in as many structs as Yjs: 2,025
+for 200 rewrites of five blocks, where it held 7,000. No `RunGC` call is
+needed.
+
+A stored state that is already over the limit still fails to decode: the
+decoder rejects it before any GC runs.
+
+An item next to a GC struct is now a GC struct, as in Yjs. ygo kept it as a
+deleted item, or with one live neighbour integrated it beside the GC struct,
+where Yjs drops it. A peer that inserts into a nested type which another peer
+deleted and collected now gets the state Yjs gets.
+
+A write through a handle to a type inside a collected type no longer fires the
+deep observers of the types above it, as in Yjs. A removed or destroyed
+subdocument no longer keeps its parent in memory, and `Doc.Load` no longer
+races with the GC, with attaching a subdocument or with an undo that restores
+it.
+
+### Yjs `Y.XmlHook` and subdocument opts round-trip as Yjs writes them
+
+ygo decoded a Yjs `Y.XmlHook` (type ref 5) to an untyped placeholder and
+dropped its hook name, and every update it encoded wrote the hook as an empty
+`YArray`: the state a server sends a late joiner, the `OnUpdate` output it
+stores, `MergeUpdates` and `DiffUpdate` results. ygo now keeps the hook and
+its name and writes them back byte for byte. Code that reads hooks sees these
+changes:
+
+- `YMap.Get` and `YArray.Get` return a hook as a `*YMap`.
+- `YXmlFragment.Children()` now includes a hook, so its indexes match `Len()`.
+  The hook's element type is not exported: a type switch over `*YXmlElement`
+  and `*YXmlText` needs a default case.
+- `ToJSON`, `Entries`, `ToSlice` and observer values give a hook's entries as
+  an object where they gave `null`, and `ToXML` renders a hook as
+  `[object Object]`, as Yjs does.
+- State that an older ygo already stored keeps the hook as an empty `YArray`.
+
+A subdocument's opts are written as Yjs `ContentDoc` writes them: `gc: false`,
+`autoLoad: true` and `meta` only when set, so a subdocument with GC on writes
+`{}`. `meta` is written back byte for byte, with its keys in the order Yjs
+wrote them. The collection ID is no longer sent: as in Yjs, a subdocument
+without one takes its parent's when it is added. A `collectionId` key that an
+earlier ygo wrote still decodes, but a server that re-encodes or compacts
+such a state drops it from then on. A subdocument that an undo restores
+starts with `ShouldLoad()` equal to `AutoLoad()`.
+
+### Dependencies
+
+`golang.org/x/net` moves from v0.26.0 to v0.43.0, which fixes two advisories
+(a proxy bypass with IPv6 zone IDs and an XSS in the HTML tokenizer) and keeps
+Go 1.23 as the minimum. A third advisory, a denial of service in
+`x/net/html`, is fixed only in a release that needs Go 1.25. ygo never imports
+`x/net/html`, so it is not reachable through ygo; if your own code parses HTML
+with `x/net`, require v0.55.0 or later in your module.
+
+### Upgrading
+
+Your stored bytes change. A document edited by this version encodes
+differently from one edited by an earlier version: the same content, in fewer
+and larger structs, with GC structs where deleted nested content was. Content
+is unchanged, and updates and snapshots still interoperate in both directions
+with Yjs and with earlier ygo versions, so nothing you have stored becomes
+unreadable. Existing documents are not rewritten by upgrading; they gain the
+smaller encoding as they are edited, or immediately if you reload one from its
+own update log with this version. If you compare snapshot bytes between
+versions, expect them to differ.
+
 ## v1.58.0
 
 ### Servers that share one store can store each edit once

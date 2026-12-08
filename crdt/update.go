@@ -288,19 +288,38 @@ func encodeV1Locked(doc *Doc, sv StateVector, ds DeleteSet) []byte {
 	})
 }
 
-// markGCOrphan turns an item whose parent cannot be resolved into the GC struct
-// Yjs integrates it as: deleted, length-only content, and no parent or origins.
-// It then encodes as a GC struct, and nothing can resolve a parent through it,
-// so children that arrive later are orphaned too instead of integrating into a
-// detached type.
+// isGCOrphan reports whether item is a GC struct: no parent, origins or parent
+// ID. An item whose parent is only unresolved keeps an origin or parent ID.
+func (item *Item) isGCOrphan() bool {
+	return item.Parent == nil && item.Origin == nil && item.OriginRight == nil && item.parentID == nil
+}
+
+// markGCOrphan turns item into the GC struct Yjs makes when its parent cannot
+// be resolved, a neighbour is a GC struct, or its nested type is collected:
+// deleted, length-only content, and no parent, origins, neighbours or redo
+// link. It then encodes as a GC struct, and nothing can resolve a parent
+// through it, so children that arrive later are orphaned too instead of
+// integrating into a detached type. Without neighbour links, a GC struct that
+// RunGC merges away is not kept in memory by the struct that absorbs it.
 func (item *Item) markGCOrphan() {
+	if _, ok := item.Content.(*ContentDeleted); !ok {
+		item.Content = NewContentDeleted(item.Content.Len())
+	}
+	item.dropGCLinks()
+}
+
+// dropGCLinks makes item deleted and clears what a GC struct does not have:
+// its parent, parent ID, origins, neighbours and redo link.
+func (item *Item) dropGCLinks() {
 	item.Deleted = true
-	item.Content = NewContentDeleted(item.Content.Len())
 	item.Parent = nil
 	item.ParentSub = nil
 	item.parentID = nil
 	item.Origin = nil
 	item.OriginRight = nil
+	item.Left = nil
+	item.Right = nil
+	item.redone = nil
 }
 
 func encodeItem(enc *encoding.Encoder, item *Item, offset int) {
@@ -451,10 +470,10 @@ func encodeContent(enc *encoding.Encoder, c Content, offset int) {
 		enc.WriteVarString(ct.Key)
 		enc.WriteVarString(fmtValToJSON(ct.Val))
 	case *ContentType:
-		tc, nodeName := typeClassOf(ct)
+		tc, name := typeClassOf(ct)
 		enc.WriteUint8(tc)
-		if tc == 3 { // YXmlElement
-			enc.WriteVarString(nodeName)
+		if typeRefHasName(tc) {
+			enc.WriteVarString(name)
 		}
 	case *ContentAny:
 		vals := ct.Vals[offset:]
@@ -468,7 +487,7 @@ func encodeContent(enc *encoding.Encoder, c Content, offset int) {
 			guid = ct.Doc.GUID()
 		}
 		enc.WriteVarString(guid)
-		enc.WriteAny(subdocOpts(ct.Doc))
+		writeSubdocOpts(enc, ct.Doc)
 	case *ContentMove:
 		enc.WriteVarUint(uint64(ct.Target.Client))
 		enc.WriteVarUint(ct.Target.Clock)
@@ -491,12 +510,18 @@ func typeClassOf(ct *ContentType) (byte, string) {
 		return 3, v.NodeName
 	case *YXmlFragment:
 		return 4, ""
+	case *yxmlHook:
+		return 5, v.hookName
 	case *YXmlText:
 		return 6, ""
 	default:
 		return 0, ""
 	}
 }
+
+// typeRefHasName reports whether a type ref is followed by a name: the node
+// name of a YXmlElement or the hook name of a YXmlHook.
+func typeRefHasName(ref byte) bool { return ref == 3 || ref == 5 }
 
 // A client's items are sorted by clock and do not overlap, so extending the
 // last range with each adjacent deleted item gives sorted, compacted ranges
@@ -697,6 +722,8 @@ func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numC
 					item.Content = item.Content.Splice(offset)
 				}
 				txn.doc.store.Append(item)
+				// A deferred move whose target is in this GC struct stops waiting.
+				txn.doc.store.resolvePendingMoves(txn, item.ID.Client)
 				existingEnd = itemEnd // track progress so subsequent items in the group are not falsely gapped
 				clock = itemEnd
 				continue
@@ -1152,11 +1179,11 @@ func decodeContent(dec *encoding.Decoder, doc *Doc, tag byte) (Content, error) {
 		if err != nil {
 			return nil, err
 		}
-		optsAny, err := dec.ReadAny()
+		optsAny, meta, err := readSubdocOpts(dec)
 		if err != nil {
 			return nil, err
 		}
-		return NewContentDoc(newSubdocFromOpts(string(guidBytes), optsAny)), nil
+		return NewContentDoc(newSubdocFromOpts(string(guidBytes), optsAny, meta)), nil
 
 	case wireMove:
 		clientU, err := dec.ReadVarUint()
@@ -1218,18 +1245,14 @@ func decodeTypeContent(dec *encoding.Decoder, doc *Doc, typeClass byte) (*abstra
 		frag.owner = frag
 		return &frag.abstractType, nil
 
-	case 5: // YXmlHook — ygo has no hook type, but Yjs writes a hookName
-		// string after the ref. We MUST consume it (mirroring decodeTypeContentV2)
-		// or the rest of the update stream desyncs. Degrade to a rawType
-		// placeholder. (#wire-conformance)
-		if _, err := dec.ReadVarString(); err != nil {
+	case 5: // YXmlHook
+		hookName, err := dec.ReadVarString()
+		if err != nil {
 			return nil, err
 		}
-		r := &rawType{}
-		r.doc = doc
-		r.itemMap = make(map[string]*Item)
-		r.owner = r
-		return &r.abstractType, nil
+		h := newYXmlHook(hookName)
+		h.doc = doc
+		return &h.abstractType, nil
 
 	case 6: // YXmlText
 		xt := NewYXmlText()
@@ -1519,6 +1542,7 @@ func tryIntegrate(txn *Transaction, item *Item) bool {
 	// here, so the offset is never negative.
 	if item.Parent == nil && item.Deleted {
 		appendTrimmed(store, item, existingEnd)
+		store.resolvePendingMoves(txn, item.ID.Client)
 		return true
 	}
 
@@ -1546,9 +1570,13 @@ func tryIntegrate(txn *Transaction, item *Item) bool {
 				return false
 			}
 			if ori := store.Find(*item.OriginRight); ori != nil {
-				item.Parent = ori.Parent
-				if item.ParentSub == nil {
-					item.ParentSub = ori.ParentSub
+				// An item whose origin is a GC struct keeps no parent, so it
+				// becomes a GC struct below, as in Yjs.
+				if item.Origin == nil {
+					item.Parent = ori.Parent
+					if item.ParentSub == nil {
+						item.ParentSub = ori.ParentSub
+					}
 				}
 			} else if item.OriginRight.Clock >= store.NextClock(item.OriginRight.Client) {
 				return false
@@ -1578,6 +1606,7 @@ func tryIntegrate(txn *Transaction, item *Item) bool {
 			// struct Yjs integrates it as.
 			item.markGCOrphan()
 			appendTrimmed(store, item, existingEnd)
+			store.resolvePendingMoves(txn, item.ID.Client)
 			return true
 		}
 	}
@@ -1617,10 +1646,29 @@ func tryIntegrate(txn *Transaction, item *Item) bool {
 	if item.Origin != nil {
 		item.Left = store.getItemCleanEnd(txn, item.Origin.Client, item.Origin.Clock)
 	}
+	// Yjs resolves an item's left neighbour and parent when it integrates the
+	// item. A neighbour or parent type that the GC collected while the item
+	// was parked makes it a GC struct, as an unresolvable parent does above.
+	if (item.Left != nil && item.Left.isGCOrphan()) || typeCollected(item.Parent) {
+		item.markGCOrphan()
+		appendTrimmed(store, item, existingEnd)
+		store.resolvePendingMoves(txn, item.ID.Client)
+		return true
+	}
 
 	// A parked range may now overlap the store; integrate only its new suffix.
 	item.integrate(txn, int(existingEnd-item.ID.Clock))
 	return true
+}
+
+// typeCollected reports whether the GC collected t: its holder item no longer
+// holds it.
+func typeCollected(t *abstractType) bool {
+	if t == nil || t.item == nil {
+		return false
+	}
+	ct, ok := t.item.Content.(*ContentType)
+	return !ok || ct.Type != t
 }
 
 // itemFutureDep reports whether item is blocked on a future-clock dependency

@@ -5,6 +5,72 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.59.0] — 2026-12-08
+
+### Security
+
+- **deps: `golang.org/x/net` moves from v0.26.0 to v0.43.0.** It fixes
+  GHSA-qxp5-gwg8-xv66 (HTTP proxy bypass with IPv6 zone IDs) and
+  GHSA-vvgc-356p-c3xw (XSS in the HTML tokenizer). v0.43.0 is the newest
+  release that keeps Go 1.23 as the minimum, which this module supports.
+  GHSA-5cv4-jp36-h3mw, a denial of service in `x/net/html`, is fixed only in
+  v0.55.0, which needs Go 1.25; ygo does not import `x/net/html`, and
+  govulncheck finds no path to it. ygo reaches `x/net` only through
+  `golang.org/x/net/proxy`, which `github.com/gorilla/websocket` imports.
+
+### Fixed
+
+- **`crdt`: structs are merged at the end of every transaction, as Yjs does
+  (#274).** Yjs `cleanupTransactions` merges each struct in a transaction's
+  delete set with its neighbours, and each struct the transaction added with
+  the struct on its left, including one from an earlier transaction. ygo
+  merged only string items created in the same transaction (`squashRuns`) and
+  split halves, so text typed or deleted one transaction at a time kept one
+  struct per transaction, and runs of contiguous tombstones were never merged.
+  A document that had been typed into therefore encoded several times larger
+  than Yjs's and held one item per keystroke, which in turn made every later
+  insert walk that list. `cleanupTxnLocked` now runs the transaction GC and
+  then `mergeTxnStructs`, before the update for the `OnUpdate` observers is
+  encoded, where Yjs merges. A GC struct is never split.
+  `EncodeStateFromSnapshot` cuts a struct at the snapshot's clock when a later
+  transaction merged into it. The full state of a replayed editing session, of
+  a document that receives its updates, and of 300 random single-client
+  sessions is now byte-identical to Yjs in V1 and V2, with garbage collection
+  on or off. An undo that traces a neighbour's restored copy splits that copy
+  at the unit the `redone` link names, so the six undo sessions v1.57.2
+  matched only in content now write Yjs's bytes. Deleting from a run now
+  splits it, as in Yjs: `BenchmarkYText_Delete` is about 40% slower, while
+  over three 5,000-transaction editing sessions the encoded state is about 89%
+  smaller and loading it about 93% faster. A document edited by this version
+  encodes differently from one edited by an earlier version; decoded content
+  is unchanged and both directions interoperate.
+- **`crdt`: the GC turns the items under a collected nested type into GC
+  structs, as Yjs does, so a document that is rewritten often no longer grows
+  past the decoder's limit (#413).** A document whose nested content was
+  deleted and recreated again and again kept one deleted item per child, and
+  grew past the 1,048,576 structs the decoder accepts. With the merge above,
+  a server that only applies its clients' updates now holds it in as many
+  structs as Yjs, and `RunGC` merges neighbouring GC structs too. An item
+  that arrives in a collected type is stored as a GC struct. A removed
+  subdocument no longer keeps its parent in memory, and `Doc.Load` no longer
+  races with the GC, attach or undo. A stored state already over the limit
+  still fails to decode.
+- **`crdt`: an item next to a GC struct becomes a GC struct, as in Yjs.** With
+  one live neighbour ygo integrated it beside the GC struct, at the wrong
+  position or unlinked, so a replica of the room's state could show different
+  text from the room. An item whose stored prefix is a GC struct integrates
+  its suffix as a GC struct. A move that waits for a target arriving as a GC
+  struct stops waiting, and waiting moves no longer cost a rescan per struct.
+- **`crdt`: a Yjs `Y.XmlHook` keeps its type ref and hook name through V1 and
+  V2 encoding.** `YMap.Get` and `YArray.Get` return it as a `*YMap`,
+  `YXmlFragment.Children()` includes it, and readers give its entries.
+- **`crdt`: a subdocument's opts are written as Yjs writes them.** `{}` for a
+  subdocument with GC on, `meta` byte for byte, and no collection ID; a
+  subdocument without one takes its parent's.
+
+Thanks to @sjawhar for these fixes (#347) and @nameislocus for the report and
+reproduction (#413).
+
 ## [1.58.0] — 2026-12-03
 
 ### Added

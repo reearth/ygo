@@ -18,6 +18,7 @@ func deleteSetUpdate(client ClientID, clock uint64, length int) []byte {
 
 // Client 1 holds a deleted run at clocks 0-7 and the live "ij" at 8-9; a delete
 // set over part of the run leaves it whole, as Yjs readAndApplyDeleteSet does.
+// A newly deleted "i" continues the deleted run, so the commit merges them.
 func TestUnit_DeleteSet_DeletedItemStaysWhole(t *testing.T) {
 	t.Parallel()
 	for _, gc := range []bool{true, false} {
@@ -26,11 +27,12 @@ func TestUnit_DeleteSet_DeletedItemStaysWhole(t *testing.T) {
 			clock     uint64
 			length    int
 			wantItems int
+			wantAfter int
 			wantText  string
 		}{
-			{"inside the deleted run", 2, 3, 2, "ij"},
-			{"from the deleted run into a live item", 6, 3, 3, "j"},
-			{"exactly the deleted run", 0, 8, 2, "ij"},
+			{"inside the deleted run", 2, 3, 2, 2, "ij"},
+			{"from the deleted run into a live item", 6, 3, 3, 2, "j"},
+			{"exactly the deleted run", 0, 8, 2, 2, "ij"},
 		} {
 			t.Run(fmt.Sprintf("%s/gc=%t", tc.name, gc), func(t *testing.T) {
 				t.Parallel()
@@ -49,7 +51,7 @@ func TestUnit_DeleteSet_DeletedItemStaysWhole(t *testing.T) {
 					during = len(doc.store.clients[1])
 				})
 				require.Equal(t, tc.wantItems, during, "items before the commit merges any")
-				require.Len(t, doc.store.clients[1], tc.wantItems)
+				require.Len(t, doc.store.clients[1], tc.wantAfter)
 				require.Equal(t, tc.wantText, txt.ToString())
 				require.Empty(t, doc.store.pendingDs.clients)
 			})

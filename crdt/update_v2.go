@@ -265,6 +265,11 @@ func (d *v2Decoder) readString() (string, error) {
 
 func (d *v2Decoder) readTypeRef() (byte, error) {
 	v, err := d.typeRefDec.Read()
+	if v > math.MaxUint8 {
+		// A ref past a byte names no type; truncating it could alias a known
+		// ref, such as 261 to the hook's 5, and read a name it does not have.
+		return math.MaxUint8, err
+	}
 	return byte(v), err
 }
 
@@ -515,10 +520,10 @@ func encodeContentV2(enc *v2Encoder, c Content, offset int) {
 		enc.writeKey(ct.Key)
 		enc.restEnc.WriteAny(ct.Val)
 	case *ContentType:
-		tc, nodeName := typeClassOf(ct)
+		tc, name := typeClassOf(ct)
 		enc.writeTypeRef(tc)
-		if tc == 3 { // YXmlElement
-			enc.writeKey(nodeName)
+		if typeRefHasName(tc) {
+			enc.writeKey(name)
 		}
 	case *ContentAny:
 		vals := ct.Vals[offset:]
@@ -532,7 +537,7 @@ func encodeContentV2(enc *v2Encoder, c Content, offset int) {
 			guid = ct.Doc.GUID()
 		}
 		enc.writeString(guid)
-		enc.restEnc.WriteAny(subdocOpts(ct.Doc))
+		writeSubdocOpts(enc.restEnc, ct.Doc)
 	case *ContentMove:
 		enc.restEnc.WriteVarUint(uint64(ct.Target.Client))
 		enc.restEnc.WriteVarUint(ct.Target.Clock)
@@ -758,6 +763,8 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 					item.Content = item.Content.Splice(offset)
 				}
 				txn.doc.store.Append(item)
+				// A deferred move whose target is in this GC struct stops waiting.
+				txn.doc.store.resolvePendingMoves(txn, item.ID.Client)
 				existingEnd = itemEnd
 				clock = itemEnd
 				continue
@@ -1096,11 +1103,11 @@ func decodeContentV2(dec *v2Decoder, doc *Doc, tag byte) (Content, error) {
 		if err != nil {
 			return nil, err
 		}
-		optsAny, err := dec.readAny()
+		optsAny, meta, err := readSubdocOpts(dec.restDec)
 		if err != nil {
 			return nil, err
 		}
-		return NewContentDoc(newSubdocFromOpts(guid, optsAny)), nil
+		return NewContentDoc(newSubdocFromOpts(guid, optsAny, meta)), nil
 
 	case wireMove:
 		clientU, err := dec.restDec.ReadVarUint()
@@ -1162,15 +1169,14 @@ func decodeTypeContentV2(dec *v2Decoder, doc *Doc, typeRef byte) (*abstractType,
 		frag.owner = frag
 		return &frag.abstractType, nil
 
-	case 5: // YXmlHook — reads hook name via readKey (discard)
-		if _, err := dec.readKey(); err != nil {
+	case 5: // YXmlHook — reads hook name via readKey
+		hookName, err := dec.readKey()
+		if err != nil {
 			return nil, err
 		}
-		r := &rawType{}
-		r.doc = doc
-		r.itemMap = make(map[string]*Item)
-		r.owner = r
-		return &r.abstractType, nil
+		h := newYXmlHook(hookName)
+		h.doc = doc
+		return &h.abstractType, nil
 
 	case 6: // YXmlText
 		xt := NewYXmlText()

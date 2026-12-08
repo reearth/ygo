@@ -120,9 +120,9 @@ Given a set of items with a total order on IDs `(client, clock)`, the integratio
 
 **Why `originRight`?** If `L` is deleted before `i` arrives, a single-origin approach would have no anchor. `originRight` provides a fallback: scan forward until `R` is found, then apply the rule above relative to the reconstructed position. This is the key correctness property that distinguishes YATA from simpler list CRDTs.
 
-## Run-length squashing (YText optimisation)
+## Struct merging at transaction end
 
-When a transaction closes, consecutive `ContentString` items from the same client with no intervening deleted or formatted items are merged into a single item with a longer `length`. This keeps the linked list short for the common case of sequential typing, matching the behaviour of the JS reference implementation and its performance characteristics.
+When a transaction closes, ygo merges neighbouring structs of one client as Yjs's `cleanupTransactions` does: each struct the transaction deleted with its neighbours, and each struct it added (or split) with the struct on its left, which can come from an earlier transaction. Two structs merge when they encode as one: two GC structs, or two items that are neighbours in the list with consecutive clocks, where the right one's origin is the left one's last ID, with the same right origin, deleted state and move, neither redone, and both string, `Any`, JSON or deleted content of one kind. This keeps the linked list and the encoded state as short as Yjs's for typing and deleting one character per transaction. ygo does this in one forward pass per client: whether two neighbours merge does not depend on the merges around them, and every change that makes two neighbours mergeable (adding, deleting or splitting a struct) puts the pair among the pairs that transaction tries. A change of `MovedBy`, which Yjs does not have, is the exception: a pair it makes mergeable stays apart until a later transaction tries it.
 
 ## LRU position cache
 
@@ -132,13 +132,13 @@ The cache is invalidated (cleared) only when an item is inserted in the **middle
 
 ## Garbage collection walk
 
-When `doc.GC = true`, `RunGC` uses a two-pass algorithm:
+When GC is on (the default; `crdt.WithGC(false)` turns it off), `RunGC` uses a two-pass algorithm:
 
-**Pass 1 — tombstone replacement:** Walk the linked list of every type in the document. For each deleted item whose content is not already `ContentDeleted`, replace it with `ContentDeleted{Len: item.Content.Len()}`. This frees memory for the original content (strings, binaries, etc.) while preserving the item's position in the list so other items' `Origin` pointers remain valid.
+**Pass 1 — tombstone replacement:** Walk every client's items in the `StructStore`. For each deleted item whose content is not already `ContentDeleted`, replace it with `ContentDeleted{Len: item.Content.Len()}`. This frees memory for the original content (strings, binaries, etc.) while preserving the item's position in the list so other items' `Origin` pointers remain valid. If the item holds a nested type, every item under that type, at any depth, becomes a GC struct (no parent and no origins) and the type is left empty, as Yjs `ContentType.gc` does. Pass 1 runs on every client before pass 2.
 
-**Pass 2 — tombstone merging:** Scan the per-client slice in `StructStore`. Adjacent `ContentDeleted` items that are contiguous in both the linked list (`prev.Right == item`) and clock space are collapsed into a single item, reducing list length.
+**Pass 2 — tombstone merging:** Scan the per-client slice in `StructStore`. Adjacent `ContentDeleted` items that are contiguous in both the linked list (`prev.Right == item`) and clock space are collapsed into a single item, reducing list length. So are neighbouring GC structs with consecutive clocks, as Yjs `GC.mergeWith` merges them.
 
-GC is skipped for items whose clock falls within the state vector of an active `Snapshot`.
+GC does not look at snapshots. A snapshot can restore a state only while the content it needs is not yet collected, so a document whose history must stay restorable runs with `crdt.WithGC(false)`.
 
 ## Known divergences from JS reference
 

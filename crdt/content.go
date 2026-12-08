@@ -1,6 +1,13 @@
 package crdt
 
-import "unicode/utf8"
+import (
+	"bytes"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/reearth/ygo/encoding"
+	"github.com/reearth/ygo/internal/anycodec"
+)
 
 // Content is the payload carried by an Item.
 // Every concrete content type must implement this interface.
@@ -97,6 +104,10 @@ func (c *ContentDeleted) Splice(offset int) Content {
 type ContentString struct {
 	Str      string
 	utf16Len int
+	// grow holds Str's bytes with room to append, so a run that merges one
+	// transaction at a time costs amortised linear time. It is used only while
+	// its contents are exactly Str.
+	grow *strings.Builder
 }
 
 func NewContentString(s string) *ContentString {
@@ -117,6 +128,18 @@ func (c *ContentString) Splice(offset int) Content {
 	c.Str = left
 	c.utf16Len = offset
 	return &ContentString{Str: right, utf16Len: rightLen}
+}
+
+// append adds r's text to the end of c.
+func (c *ContentString) append(r *ContentString) {
+	if c.grow == nil || c.grow.String() != c.Str {
+		c.grow = &strings.Builder{}
+		c.grow.Grow(len(c.Str) + len(r.Str))
+		c.grow.WriteString(c.Str)
+	}
+	c.grow.WriteString(r.Str)
+	c.Str = c.grow.String()
+	c.utf16Len += r.utf16Len
 }
 
 // ContentBinary holds raw bytes (e.g. binary file attachments).
@@ -297,6 +320,8 @@ func (t *abstractType) emptyCopy() *abstractType {
 		f := &YXmlFragment{}
 		f.owner = f
 		at = &f.abstractType
+	case *yxmlHook:
+		at = &newYXmlHook(v.hookName).abstractType
 	case *YXmlText:
 		at = &NewYXmlText().abstractType
 	default:
@@ -320,16 +345,19 @@ func (c *ContentDoc) IsCountable() bool { return true }
 // Copy returns a ContentDoc wrapping a FRESH Doc with the same guid and opts. A
 // Doc may be embedded only once (its item back-reference is single-valued), so
 // item copies during split/merge must not alias one inner Doc. Mirrors Yjs
-// ContentDoc.copy / createDocFromOpts.
+// ContentDoc.copy / createDocFromOpts, which derives shouldLoad from autoLoad,
+// so a copy reads no state that a concurrent Load changes.
 func (c *ContentDoc) Copy() Content {
 	if c.Doc == nil {
 		return &ContentDoc{nil}
 	}
 	s := c.Doc
-	return &ContentDoc{New(
+	copied := New(
 		WithGUID(s.guid), WithGC(s.gc), WithAutoLoad(s.autoLoad),
-		WithShouldLoad(s.shouldLoad), WithCollectionID(s.collectionID),
-	)}
+		WithShouldLoad(s.autoLoad),
+	)
+	copied.meta = s.meta
+	return &ContentDoc{copied}
 }
 
 func (c *ContentDoc) Splice(_ int) Content { panic("crdt: ContentDoc is not splittable") }
@@ -375,27 +403,88 @@ func (s *contentSkip) Splice(_ int) Content {
 	panic("crdt: contentSkip is not splittable")
 }
 
-// subdocOpts builds the opts map written after a ContentDoc guid. Yjs: always
-// gc; autoLoad when true; collectionId when non-empty. shouldLoad is NOT on the
-// wire (a decoder derives it from autoLoad). {gc:true} for a nil doc.
-func subdocOpts(d *Doc) map[string]any {
+// writeSubdocOpts writes a subdocument's opts after its guid as Yjs
+// ContentDoc.write does: gc:false, autoLoad:true and meta in that order, each
+// only when set, so a gc-enabled doc writes {}. shouldLoad and the
+// collection ID are not written.
+func writeSubdocOpts(enc *encoding.Encoder, d *Doc) {
+	n := 0
+	if d != nil {
+		if !d.gc {
+			n++
+		}
+		if d.autoLoad {
+			n++
+		}
+		if d.meta != nil {
+			n++
+		}
+	}
+	enc.WriteUint8(118) // lib0 Any object
+	enc.WriteVarUint(uint64(n))
 	if d == nil {
-		return map[string]any{"gc": true}
+		return
 	}
-	m := map[string]any{"gc": d.gc}
+	if !d.gc {
+		enc.WriteVarString("gc")
+		enc.WriteAny(false)
+	}
 	if d.autoLoad {
-		m["autoLoad"] = true
+		enc.WriteVarString("autoLoad")
+		enc.WriteAny(true)
 	}
-	if d.collectionID != "" {
-		m["collectionId"] = d.collectionID
+	if d.meta != nil {
+		enc.WriteVarString("meta")
+		enc.WriteRaw(d.meta)
 	}
-	return m
+}
+
+// readSubdocOpts reads a ContentDoc's opts and the encoded bytes of its meta
+// value, which a decoded map cannot give back: Yjs keeps object keys in
+// insertion order and undefined as undefined.
+func readSubdocOpts(dec *encoding.Decoder) (opts any, meta []byte, err error) {
+	raw := dec.RemainingBytes()
+	if opts, err = dec.ReadAny(); err != nil {
+		return nil, nil, err
+	}
+	return opts, subdocMetaBytes(raw[:len(raw)-dec.Remaining()]), nil
+}
+
+// subdocMetaBytes returns a copy of the encoded value of the last meta key in
+// an encoded opts object, or nil. raw has already decoded as one Any value.
+func subdocMetaBytes(raw []byte) []byte {
+	d := encoding.NewDecoder(raw)
+	if tag, err := d.ReadUint8(); err != nil || tag != 118 {
+		return nil
+	}
+	n, err := d.ReadVarUint()
+	if err != nil {
+		return nil
+	}
+	var meta []byte
+	for range n {
+		key, err := d.ReadVarString()
+		if err != nil {
+			return nil
+		}
+		rest := d.RemainingBytes()
+		k, err := anycodec.Skip(rest)
+		if err != nil {
+			return nil
+		}
+		if key == "meta" {
+			meta = bytes.Clone(rest[:k])
+		}
+		d = encoding.NewDecoder(rest[k:])
+	}
+	return meta
 }
 
 // newSubdocFromOpts builds an embedded Doc from a decoded guid + opts map. Per
-// Yjs, shouldLoad is derived as opts.autoLoad. Unknown keys and a non-map value
+// Yjs, shouldLoad is derived as opts.autoLoad. A collectionId key, which
+// earlier ygo versions wrote, is still read. Unknown keys and a non-map value
 // are ignored (robust decode).
-func newSubdocFromOpts(guid string, optsAny any) *Doc {
+func newSubdocFromOpts(guid string, optsAny any, meta []byte) *Doc {
 	gc, autoLoad, collectionID := true, false, ""
 	if m, ok := optsAny.(map[string]any); ok {
 		if v, ok := m["gc"].(bool); ok {
@@ -408,6 +497,8 @@ func newSubdocFromOpts(guid string, optsAny any) *Doc {
 			collectionID = v
 		}
 	}
-	return New(WithGUID(guid), WithGC(gc), WithAutoLoad(autoLoad),
+	d := New(WithGUID(guid), WithGC(gc), WithAutoLoad(autoLoad),
 		WithShouldLoad(autoLoad), WithCollectionID(collectionID))
+	d.meta = meta
+	return d
 }

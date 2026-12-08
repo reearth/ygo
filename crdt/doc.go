@@ -87,7 +87,7 @@ func WithGUID(guid string) DocOption {
 func WithAutoLoad(v bool) DocOption { return func(d *Doc) { d.autoLoad = v } }
 
 // WithShouldLoad controls whether a provider should sync this doc now. Default
-// true; a decoded/remote subdocument starts false until Load().
+// true; a decoded subdocument starts with its autoLoad value, as in Yjs.
 func WithShouldLoad(v bool) DocOption { return func(d *Doc) { d.shouldLoad = v } }
 
 // WithCollectionID sets an optional subdocument collection identifier.
@@ -148,13 +148,20 @@ type subdocsSub struct {
 // Doc is the root of a Yjs collaborative document.
 // All shared types (YArray, YMap, YText, …) live inside a Doc.
 type Doc struct {
-	clientID        ClientID
-	gc              bool
-	guid            string // guid identifies this document (for subdocument embedding). Defaults to a random uuidv4 (see New) unless set with WithGUID.
+	clientID ClientID
+	gc       bool
+	guid     string // guid identifies this document (for subdocument embedding). Defaults to a random uuidv4 (see New) unless set with WithGUID.
+	// linkMu guards shouldLoad, collectionID, item, parent and detached. It is a leaf lock:
+	// no other lock is taken while it is held, so a parent's transaction can
+	// take it, also for a document embedded in itself.
+	linkMu          sync.Mutex
 	shouldLoad      bool
 	autoLoad        bool
 	collectionID    string
-	item            *Item // set on integrate when this Doc is embedded as a subdocument (#63)
+	meta            []byte // encoded meta value from Yjs opts, written back byte for byte
+	item            *Item  // set on integrate when this Doc is embedded as a subdocument (#63)
+	parent          *Doc   // document that owns item
+	detached        bool   // true once an embedded Doc is removed or destroyed
 	subdocs         map[string]*Doc
 	onSubdocs       []subdocsSub
 	maxPendingItems int // 0 = use defaultMaxPendingItems; see WithMaxPendingItems and #46
@@ -208,45 +215,78 @@ func (d *Doc) AutoLoad() bool {
 
 // ShouldLoad returns whether a provider should sync this doc now.
 func (d *Doc) ShouldLoad() bool {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
+	d.linkMu.Lock()
+	defer d.linkMu.Unlock()
 	return d.shouldLoad
 }
 
-// CollectionID returns the optional subdocument collection identifier.
+// CollectionID returns the optional subdocument collection identifier. A
+// subdocument without one takes its parent's when it is added, as in Yjs.
 func (d *Doc) CollectionID() string {
+	d.linkMu.Lock()
+	defer d.linkMu.Unlock()
 	return d.collectionID
+}
+
+// inheritCollectionID gives d the collection ID id when d has none, as Yjs
+// cleanupTransactions does for each added subdocument.
+func (d *Doc) inheritCollectionID(id string) {
+	d.linkMu.Lock()
+	defer d.linkMu.Unlock()
+	if d.collectionID == "" {
+		d.collectionID = id
+	}
 }
 
 // Load signals that this subdocument's data should be synced. On a subdocument
 // it sets shouldLoad=true and emits a subdocs "loaded" event on the parent; on a
 // root doc it just sets shouldLoad=true. Safe to call multiple times.
 //
-// Load opens a transaction on the PARENT document, so it MUST NOT be called from
-// inside a Transact closure (re-entrant lock — same footgun as GetText-in-Transact).
+// On an embedded subdocument, Load opens a transaction on the PARENT document,
+// so it MUST NOT be called from inside the parent's Transact closure
+// (re-entrant lock — same footgun as GetText-in-Transact).
 func (d *Doc) Load() {
-	d.mu.Lock()
+	d.linkMu.Lock()
 	if d.shouldLoad {
-		d.mu.Unlock()
+		d.linkMu.Unlock()
 		return
 	}
 	d.shouldLoad = true
-	item := d.item
-	d.mu.Unlock()
-	if item == nil || item.Parent == nil {
+	item, parent := d.item, d.parent
+	d.linkMu.Unlock()
+	if item == nil {
 		return
 	}
-	item.Parent.doc.Transact(func(txn *Transaction) {
-		// A detached/overwritten subdoc leaves item tombstoned but d.item still
-		// pointing at it; reporting it as loaded would be spurious (the doc is
-		// no longer resident in the parent's registry). item.Deleted is read
-		// here — inside the parent's transaction — so the parent lock guards it.
-		// Mirrors Yjs, where a removed subdoc is destroyed and load() is a no-op.
+	parent.Transact(func(txn *Transaction) {
+		// item can be deleted after Load copied it under linkMu and before this
+		// parent transaction starts. Do not report a loaded event for that
+		// removed item. A detached subdocument clears d.item and returns above.
 		if item.Deleted {
 			return
 		}
 		txn.addSubdocLoaded(d)
 	})
+}
+
+// attachSubdoc records the item and parent together under linkMu and returns
+// the load request that integration must report.
+func (d *Doc) attachSubdoc(item *Item, parent *Doc) bool {
+	d.linkMu.Lock()
+	defer d.linkMu.Unlock()
+	if d.item != nil || d.detached {
+		panic(ErrSubdocAlreadyIntegrated)
+	}
+	d.item, d.parent = item, parent
+	return d.shouldLoad
+}
+
+// detachSubdoc drops links that would otherwise retain the former parent.
+func (d *Doc) detachSubdoc(item *Item) {
+	d.linkMu.Lock()
+	defer d.linkMu.Unlock()
+	if d.item == item {
+		d.item, d.parent, d.detached = nil, nil, true
+	}
 }
 
 // maxPendingItemsLimit returns the effective cap on the pending queue depth.
@@ -563,7 +603,9 @@ func buildPhase2(d *Doc, txn *Transaction) func(update []byte) {
 	hasSubdocs := len(txn.subdocsAdded)+len(txn.subdocsRemoved)+len(txn.subdocsLoaded) > 0
 	var subdocsEv SubdocsEvent
 	if hasSubdocs {
+		parentCollectionID := d.CollectionID()
 		for sd := range txn.subdocsAdded {
+			sd.inheritCollectionID(parentCollectionID)
 			d.subdocs[sd.guid] = sd
 			subdocsEv.Added = append(subdocsEv.Added, sd)
 		}
@@ -624,23 +666,15 @@ func callAll[T any](xs []T, fn func(T)) {
 	}
 }
 
-// collectAndEncodeLocked runs txn's GC and then encodes txn's update for the
-// OnUpdate observers, as Yjs cleanupTransactions encodes the update after
-// tryGcDeleteSet, so content txn both inserted and deleted is sent as
-// ContentDeleted. As in Yjs, the update carries only txn's deletions, sorted
-// and merged, and a transaction that adds and deletes nothing has none.
-// Caller must hold d.mu.
-//
-// When an UndoManager is attached we skip auto-GC: undoing a deletion
-// re-inserts a COPY of the deleted item's content (applyStackItem →
-// redoItem), which only works if that original content is still present.
-// Yjs handles this with a per-item keep flag; we take the conservative
-// position of disabling auto-GC entirely while any UndoManager is
-// registered. RunGC remains available as the explicit manual entry point.
+// collectAndEncodeLocked runs txn's GC, merges its structs and then encodes
+// txn's update for the OnUpdate observers, as Yjs cleanupTransactions encodes
+// the update after tryGcDeleteSet and the merge, so content txn both inserted
+// and deleted is sent as ContentDeleted and a merged run is one struct. As in
+// Yjs, the update carries only txn's deletions, sorted and merged, and a
+// transaction that adds and deletes nothing has none. cleanupTxnLocked says
+// when the GC is skipped; the merge runs either way. Caller must hold d.mu.
 func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte) {
-	if d.gc && d.undoManagerCount == 0 {
-		gcTxnDeleteSet(d, txn)
-	}
+	cleanupTxnLocked(d, txn)
 	if len(d.onUpdate) > 0 && txn.changesDoc() {
 		update = encodeV1Locked(d, txn.beforeState, cloneDeleteSet(txn.deleteSet))
 	}
@@ -759,10 +793,7 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 	txn.afterState = d.store.StateVector()
 
 	squashRuns(txn)
-	// #78 H2 — Re-merge transient splits. Must run after squashRuns so any
-	// new-item run that squash-collapsed disappears from tryMergeWithLefts's
-	// view (its left.Right == item check filters out absorbed items).
-	tryMergeWithLefts(txn)
+	mergeSplitHalves(txn)
 	return retErr
 }
 
@@ -1121,4 +1152,7 @@ func (d *Doc) Destroy() {
 	d.onAfterTxn = nil
 	d.share = make(map[string]sharedType)
 	d.store = newStructStore()
+	d.linkMu.Lock()
+	d.item, d.parent, d.detached = nil, nil, true
+	d.linkMu.Unlock()
 }
