@@ -10,15 +10,15 @@ import (
 // Tests for issue #72 — delete-path correctness gaps surfaced by the
 // cross-reference audit against Yjs JS and yrs.
 
-// countTombstones returns how many items in the store carry Deleted=true.
-// Used to verify that Item.delete propagates into nested ContentType children
-// per #72 vector B1.
+// countTombstones returns how many clock units of the store are deleted. It
+// counts units, not structs, because the GC and the transaction-end merge
+// fold the deleted children of a type into one GC struct.
 func countTombstones(doc *Doc) int {
 	count := 0
 	for _, items := range doc.store.clients {
 		for _, item := range items {
 			if item.Deleted {
-				count++
+				count += item.Content.Len()
 			}
 		}
 	}
@@ -66,7 +66,7 @@ func TestUnit_Item_Delete_CascadesIntoContentTypeChildren(t *testing.T) {
 	})
 
 	assert.GreaterOrEqual(t, countTombstones(doc), 4,
-		"Item.delete must cascade into ContentType children: expected ≥4 tombstones "+
+		"Item.delete must cascade into ContentType children: expected ≥4 deleted units "+
 			"(1 outer + 3 nested entries), pre-fix only the outer is marked")
 }
 

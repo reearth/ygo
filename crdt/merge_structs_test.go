@@ -351,10 +351,10 @@ func TestUnit_ApplyUpdate_MoveTargetInsideGCStructKeepsIt(t *testing.T) {
 	assert.Equal(t, 3, seven[1].Content.Len())
 }
 
-// A merged GC struct takes over the links of the GC struct it absorbs, so no
-// item keeps a pointer to a struct that left the store. Crafted input: item
-// 9:0 follows GC 7:3+1, which a later update brings; GC 7:1+2, which
-// arrived before it, absorbs it.
+// When GC structs merge, no struct keeps a link to one that left the store.
+// Crafted input: item 9:0 follows GC 7:3+1, which a later update brings; GC
+// 7:1+2, which arrived before it, absorbs it. 9:0's origin is a GC struct, so
+// it is a GC struct too, as Yjs getMissing makes it.
 func TestUnit_MergeTxnStructs_GCAbsorbKeepsLinks(t *testing.T) {
 	doc := New(WithClientID(999))
 	for _, u := range []string{"0101080008010172017d0100", "01010900c807030800017d0500", "01020700010101610100020107010003", "0101070300010107010301"} {
@@ -362,8 +362,16 @@ func TestUnit_MergeTxnStructs_GCAbsorbKeepsLinks(t *testing.T) {
 	}
 	x := doc.store.Find(ID{Client: 9, Clock: 0})
 	require.NotNil(t, x)
-	require.NotNil(t, x.Left)
-	assert.Same(t, doc.store.Find(x.Left.ID), x.Left, "x.Left must be a struct in the store")
+	assert.True(t, x.isGCOrphan(), "an item whose origin is a GC struct is a GC struct")
+	for _, items := range doc.store.clients {
+		for _, it := range items {
+			for _, n := range []*Item{it.Left, it.Right} {
+				if n != nil {
+					assert.Same(t, doc.store.Find(n.ID), n, "%v links to %v, which is not in the store", it.ID, n.ID)
+				}
+			}
+		}
+	}
 }
 
 // findStructIndex guesses from evenly growing clocks first; it must give the
