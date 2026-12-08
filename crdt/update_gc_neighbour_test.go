@@ -492,7 +492,7 @@ func TestUnit_ApplyUpdate_SuffixAfterAStoredGCStructBecomesGCStruct(t *testing.T
 
 	replica := New(WithClientID(2))
 	require.NoError(t, ApplyUpdateV1(replica, EncodeStateAsUpdateV1(room, nil), nil))
-	require.Equal(t, rt.Len(), len([]rune(rt.ToString())), "length counter must match rendered text")
+	require.Len(t, []rune(rt.ToString()), rt.Len(), "length counter must match rendered text")
 	require.Equal(t, rt.ToString(), replica.GetText("t").ToString())
 	require.Equal(t, rt.Len(), replica.GetText("t").Len())
 }
