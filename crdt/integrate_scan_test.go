@@ -150,3 +150,29 @@ func TestKeystrokesInOneUpdateReadAsWhenEachIsAppliedAlone(t *testing.T) {
 		}
 	}
 }
+
+// A transaction whose fn panics after its conflict scans still drops their
+// marks before its observers run, as one whose fn returns does.
+func TestScanMarksAreDroppedWhenFnPanics(t *testing.T) {
+	doc := chainedList(t, 50)
+	var seen *Transaction
+	doc.OnAfterTransaction(func(txn *Transaction) { seen = txn })
+	func() {
+		defer func() { _ = recover() }()
+		doc.Transact(func(txn *Transaction) {
+			if err := applyV1Txn(txn, originAtTheStart(5)); err != nil {
+				t.Error(err)
+			}
+			if txn.scanMarks == nil {
+				t.Error("the apply left no scan marks, so this test checks nothing")
+			}
+			panic("fn panics after its scans")
+		})
+	}()
+	if seen == nil {
+		t.Fatal("OnAfterTransaction did not run")
+	}
+	if seen.scanMarks != nil {
+		t.Fatalf("the observer's transaction keeps %d scan marks, want none", len(seen.scanMarks))
+	}
+}
