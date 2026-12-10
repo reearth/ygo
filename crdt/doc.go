@@ -690,6 +690,7 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte) {
 func (d *Doc) commitAndUnlock(txn *Transaction, panicking bool) (phase2 func([]byte), update []byte, cleanup bool) {
 	defer func() {
 		txn.done = true
+		txn.scanMarks = nil // observers may keep txn; they must not keep the marks
 		d.mu.Unlock()
 	}()
 	return commitLocked(d, txn, panicking)

@@ -1,3 +1,24 @@
+## v1.59.1
+
+**Who is affected: servers that apply updates from peers they do not trust.**
+
+**One small update could allocate gigabytes and hold a document's lock for
+seconds.** YATA places an item by scanning right from its left origin. An item
+that names an early left origin and no right origin scans to the end of the
+list, and each scan built two new sets of the items it passed. So an update of
+many such items allocated the list's size once per item: 2,000 of them (about
+10 KB) into a 40,000-item list allocated 4,511 MiB and held the document lock
+for about 5 s. The scans of one transaction now share one map, so the same
+update allocates 2.7 MiB and takes 55% less time. The time that remains is
+the scan itself, which Yjs performs too. Where items go is unchanged.
+Contributed by @sjawhar (#380).
+
+**Upgrading.** No API change.
+
+```sh
+go get github.com/reearth/ygo@v1.59.1
+```
+
 ## v1.59.0
 
 **Who is affected: everyone storing documents. Documents that have been typed

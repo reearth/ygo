@@ -211,3 +211,7 @@ func BenchmarkUndoManager_UndoTracesRestoredRun(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkApplyUpdateV1_ConflictScan_40k is BenchmarkApplyUpdateV1_ConflictScan
+// with 2,000 items scanning a 40,000-item list.
+func BenchmarkApplyUpdateV1_ConflictScan_40k(b *testing.B) { benchConflictScan(b, 40_000, 2_000) }

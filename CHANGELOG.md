@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.59.1] — 2026-12-10
+
+### Performance
+
+- **`crdt`: a transaction's conflict scans share one map.** YATA places an
+  item by scanning right from its left origin, and each scan built two new
+  sets of the items it passed. An item that names an early left origin and no
+  right origin scans to the end of the list, so an update of many such items
+  allocated the list's size once per item. One 10 KB update of 2,000 such
+  items into a 40,000-item list allocated 4,511 MiB and held the document lock
+  for about 5 s. The scans now mark the items they pass in one map per
+  transaction: the same apply allocates 2.7 MiB in 55% less time. An update
+  whose scans pass a few items makes two more allocations, for the map.
+  Placement is unchanged. Contributed by @sjawhar (#380).
+
 ## [1.59.0] — 2026-12-08
 
 ### Security
