@@ -153,7 +153,11 @@ func (d *Doc) formattingCleanupLocked(remote *Transaction) (phase2 func([]byte),
 	if len(txn.changed) == 0 {
 		return afterTxnPhase(d, txn), nil, panicked
 	}
-	phase2, update, _ = commitLocked(d, txn, panicked != nil)
+	var firePanic any
+	phase2, update, _, firePanic = commitLocked(d, txn, panicked != nil)
+	if panicked == nil {
+		panicked = firePanic
+	}
 	return phase2, update, panicked
 }
 

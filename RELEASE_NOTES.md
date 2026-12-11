@@ -1,3 +1,30 @@
+## v1.59.2
+
+**Who is affected: anyone who observes a `YText` or `YXmlText` with `Observe`
+while its formats can hold maps or slices, as link, comment and colour marks
+from y-prosemirror, Tiptap or Quill do.**
+
+The next edit of such a text, local or applied from a peer, panicked while
+the commit built the observer's delta: "comparing uncomparable type
+map[string]interface {}". The panic also cut the commit short, so `OnUpdate`
+never fired: a server applied the peer's edit but neither persisted nor
+relayed it, and the peer's `ApplyUpdate` panicked.
+
+- The delta now compares format values as the rest of the formatting code
+  does (Yjs's `equalAttrs`, nested values by content), so a map- or
+  slice-valued format diffs like any other.
+- When one type's observer event cannot be built, only that type's observers
+  are skipped. The commit completes, every other observer fires, `OnUpdate`
+  and `OnAfterTransaction` included, and then the panic reaches the caller.
+
+Contributed by @sjawhar (#335).
+
+**Upgrading.** No API or wire format change.
+
+```sh
+go get github.com/reearth/ygo@v1.59.2
+```
+
 ## v1.59.1
 
 **Who is affected: servers that apply updates from peers they do not trust.**
