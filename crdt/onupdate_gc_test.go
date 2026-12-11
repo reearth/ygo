@@ -152,6 +152,8 @@ func TestUnit_Doc_PanickingTransactionWhoseEncodeFails(t *testing.T) {
 	fired := 0
 	doc.OnUpdate(func([]byte, any) { fired++ })
 	doc.OnAfterTransaction(func(*Transaction) { fired++ })
+	var seqs []uint64
+	doc.OnCommit(func(c CommittedUpdate) { seqs = append(seqs, c.Seq) })
 	// A value WriteAny cannot encode: the encode panics, the state vector does not.
 	bad := &Item{ID: ID{Client: 9}, Parent: &text.abstractType, Content: &ContentAny{Vals: []any{make(chan int)}}}
 	require.PanicsWithValue(t, "boom", func() {
@@ -168,6 +170,7 @@ func TestUnit_Doc_PanickingTransactionWhoseEncodeFails(t *testing.T) {
 	doc.Transact(func(txn *Transaction) { text.Insert(txn, 1, "b", nil) })
 	require.Equal(t, "ab", text.ToString())
 	require.Equal(t, 2, fired)
+	require.Equal(t, []uint64{1}, seqs, "a commit whose encode failed takes no number")
 }
 
 // liveFormatMarkers counts the live format markers in txt.

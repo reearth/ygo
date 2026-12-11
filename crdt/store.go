@@ -40,6 +40,9 @@ type StructStore struct {
 	pendingMoveCount    int
 	deletedPendingMoves int
 	pendingMoveMapCap   int
+	// appended counts Append calls, the only way a new clock enters the
+	// store, so a transaction tells in O(1) whether it added a struct.
+	appended uint64
 }
 
 // pendingMove is a move that waits for its target, keyed by the target clock.
@@ -118,6 +121,7 @@ func newStructStore() *StructStore {
 // Append adds item to the store. Items must be appended in Clock order per client.
 func (s *StructStore) Append(item *Item) {
 	s.clients[item.ID.Client] = append(s.clients[item.ID.Client], item)
+	s.appended++
 }
 
 // Find returns the Item that contains the given ID, or nil if not found.

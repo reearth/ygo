@@ -11,6 +11,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// waitFor fails t when ch is not closed within a few seconds, so a mutation
+// that stops OnCommit firing fails instead of hanging.
+func waitFor(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
 func seqs(cs []CommittedUpdate) []uint64 {
 	out := make([]uint64, len(cs))
 	for i, c := range cs {
@@ -93,10 +104,10 @@ func TestUnit_OnCommit_SeqOrdersCommitsDeliveredOutOfOrder(t *testing.T) {
 		defer close(done)
 		doc.Transact(func(txn *Transaction) { txt.Insert(txn, 0, "first", nil) }, "first")
 	}()
-	<-firstCalled
+	waitFor(t, firstCalled, "the first commit's OnCommit")
 	doc.Transact(func(txn *Transaction) { txt.Insert(txn, 5, " second", nil) }, "second")
 	close(release)
-	<-done
+	waitFor(t, done, "the first commit to return")
 
 	require.Len(t, delivered, 2)
 	assert.Equal(t, "second", delivered[0].Origin, "delivered out of commit order")
@@ -114,13 +125,17 @@ func TestUnit_OnCommit_SeqOrdersCommitsDeliveredOutOfOrder(t *testing.T) {
 }
 
 // A reader registers, takes a base with its number, and replays the updates
-// numbered after it: it holds the document, whatever ran concurrently.
+// numbered after it: it holds the document. One base is taken at a fixed
+// point mid-stream; up to 15 more are taken while the writers run, and each must hold
+// exactly the commits numbered up to its own number.
 func TestUnit_OnCommit_BaseThenReplayMatchesTheDoc(t *testing.T) {
 	doc := newTestDoc(1)
 	m := doc.GetMap("m")
 	for i := 0; i < 5; i++ {
 		doc.Transact(func(txn *Transaction) { m.Set(txn, fmt.Sprint("pre", i), i) })
 	}
+	pre, preSeq := doc.EncodeStateAsUpdateWithSeq()
+	require.Equal(t, uint64(5), preSeq)
 
 	var mu sync.Mutex
 	var got []CommittedUpdate
@@ -130,25 +145,46 @@ func TestUnit_OnCommit_BaseThenReplayMatchesTheDoc(t *testing.T) {
 		mu.Unlock()
 	})
 
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	const writers, perWriter = 4, 25
+	type base struct {
+		update []byte
+		seq    uint64
+	}
+	var bases []base
+	const writers, perWriter = 4, 100
+	var halfway, all sync.WaitGroup
+	resume := make(chan struct{})
 	for w := 0; w < writers; w++ {
-		wg.Add(1)
+		halfway.Add(1)
+		all.Add(1)
 		go func() {
-			defer wg.Done()
-			<-start
+			defer all.Done()
 			for i := 0; i < perWriter; i++ {
+				if i == perWriter/2 {
+					halfway.Done()
+					<-resume
+				}
 				doc.Transact(func(txn *Transaction) { m.Set(txn, fmt.Sprintf("w%d-%d", w, i), i) })
 			}
 		}()
 	}
-	close(start)
-	time.Sleep(time.Millisecond)
-	base, baseSeq := doc.EncodeStateAsUpdateWithSeq()
-	wg.Wait()
+	halfway.Wait()
+	u, s := doc.EncodeStateAsUpdateWithSeq()
+	require.Equal(t, uint64(5+writers*perWriter/2), s, "the fixed base counts every commit before it")
+	bases = append(bases, base{u, s})
+	close(resume)
+	finished := make(chan struct{})
+	go func() { all.Wait(); close(finished) }()
+	for running := true; running && len(bases) < 16; {
+		select {
+		case <-finished:
+			running = false
+		default:
+			u, s := doc.EncodeStateAsUpdateWithSeq()
+			bases = append(bases, base{u, s})
+		}
+	}
+	waitFor(t, finished, "the writers")
 
-	assert.GreaterOrEqual(t, baseSeq, uint64(5), "the base counts the commits before the reader")
 	mu.Lock()
 	defer mu.Unlock()
 	sort.Slice(got, func(i, j int) bool { return got[i].Seq < got[j].Seq })
@@ -157,16 +193,30 @@ func TestUnit_OnCommit_BaseThenReplayMatchesTheDoc(t *testing.T) {
 		require.Equal(t, uint64(6+i), c.Seq, "numbers have no gaps")
 	}
 
-	replica := newTestDoc(2)
-	require.NoError(t, replica.ApplyUpdate(base))
-	for _, c := range got {
-		if c.Seq <= baseSeq {
-			continue
+	for _, b := range bases {
+		fromBase := newTestDoc(2)
+		require.NoError(t, fromBase.ApplyUpdate(b.update))
+		// The commits numbered up to the base's number, replayed in order,
+		// give the same state the base holds.
+		fromStream := newTestDoc(3)
+		require.NoError(t, fromStream.ApplyUpdate(pre))
+		for _, c := range got {
+			if c.Seq > b.seq {
+				break
+			}
+			require.NoError(t, fromStream.ApplyUpdate(c.Update))
 		}
-		require.NoError(t, replica.ApplyUpdate(c.Update))
-		require.Zero(t, replica.PendingStats().Items, "seq %d applied in order parks nothing", c.Seq)
+		require.Equal(t, fromStream.GetMap("m").Entries(), fromBase.GetMap("m").Entries(), "base numbered %d", b.seq)
+
+		for _, c := range got {
+			if c.Seq <= b.seq {
+				continue
+			}
+			require.NoError(t, fromBase.ApplyUpdate(c.Update))
+			require.Zero(t, fromBase.PendingStats().Items, "seq %d applied in order parks nothing", c.Seq)
+		}
+		require.Equal(t, doc.GetMap("m").Entries(), fromBase.GetMap("m").Entries(), "base numbered %d, replayed", b.seq)
 	}
-	assert.Equal(t, doc.GetMap("m").Entries(), replica.GetMap("m").Entries())
 }
 
 // The format cleanup a remote change starts is a commit of its own, with a

@@ -819,11 +819,12 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 	d.mu.Lock()
 
 	txn := &Transaction{
-		doc:         d,
-		Origin:      orig,
-		Local:       true,
-		deleteSet:   newOrderedDeleteSet(),
-		beforeState: d.store.StateVector(),
+		doc:            d,
+		Origin:         orig,
+		Local:          true,
+		deleteSet:      newOrderedDeleteSet(),
+		beforeState:    d.store.StateVector(),
+		appendedBefore: d.store.appended,
 		// Pre-size changed to common-case capacity (#54 A): most transactions
 		// touch 1-3 types, and the zero-hint alloc forces immediate rehashing
 		// on the very first append. newItems is left nil — pre-sizing it here
@@ -1019,6 +1020,8 @@ func (d *Doc) OnUpdate(fn func(update []byte, origin any)) func() {
 // Numbers count commits from the Doc's creation and are not persisted. An
 // update whose structs all wait for a missing predecessor changes nothing
 // and takes no number; the update that later fills the gap carries them.
+// A commit whose GC or encode panics, which only a library bug causes, takes
+// no number either, and no update carries what it changed, as with OnUpdate.
 func (d *Doc) OnCommit(fn func(CommittedUpdate)) func() {
 	d.mu.Lock()
 	defer d.mu.Unlock()

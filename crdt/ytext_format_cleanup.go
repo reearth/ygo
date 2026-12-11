@@ -134,12 +134,13 @@ func (d *Doc) prepareRemoteCleanup(txn *Transaction) bool {
 // emits the deletions it made.
 func (d *Doc) formattingCleanupLocked(remote *Transaction) (phase2 func([]byte), update []byte, panicked any) {
 	txn := &Transaction{
-		doc:         d,
-		Local:       true,
-		deleteSet:   newOrderedDeleteSet(),
-		beforeState: d.store.StateVector(),
-		changed:     make(map[*abstractType]changedType, 1),
-		ctx:         context.Background(),
+		doc:            d,
+		Local:          true,
+		deleteSet:      newOrderedDeleteSet(),
+		beforeState:    d.store.StateVector(),
+		appendedBefore: d.store.appended,
+		changed:        make(map[*abstractType]changedType, 1),
+		ctx:            context.Background(),
 	}
 	func() {
 		defer func() { panicked = recover() }()

@@ -20,12 +20,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EncodeStateAsUpdateWithSeq` returns the document's state and the number
   of the last commit it includes, read under one lock, so a reader registers
   `OnCommit`, takes that base, and applies the updates numbered after it in
-  order. A number is taken only once the update is encoded, so every number
-  reaches the observers registered at its commit; numbers advance with no
-  observer registered, so a reader that took its base too early sees a gap.
+  order. A number is taken last, after the encode when there is one, so every
+  number reaches the observers registered at its commit; numbers advance with
+  no observer registered, so a reader that took its base too early sees a
+  gap.
   The format cleanup a remote change starts is a commit of its own, with a
   nil origin. Use case, design discussion and the ordering test idea by
   @sjawhar (#332).
+
+### Performance
+
+- **`crdt`: a commit tells whether it changed the document in O(1).** With an
+  `OnUpdate` observer registered, every commit compared each client's clock
+  against the transaction's start, so a keystroke into a document that had
+  seen 10,000 clients paid a pass over all of them. The store now counts the
+  structs it appends, and a commit compares that count instead: about 13%
+  less time per keystroke with 1,000 or 10,000 clients (725 µs to 637 µs at
+  10,000). The commit still reads the state vector twice, which is the rest.
 ## [1.59.2] — 2026-12-11
 
 ### Fixed
