@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.59.2] — 2026-12-11
+
+### Fixed
+
+- **`crdt`: an observed `YText` whose format value is a map or a slice no
+  longer panics on its next edit.** A `YText.Observe` observer makes the
+  commit build a delta, and `attrDiff` compared format values with `!=`, so a
+  format whose value is a map or a slice (a link mark's attributes, as
+  y-prosemirror, Tiptap and Quill write them) panicked with "comparing
+  uncomparable type map[string]interface {}" on the next local or remote edit
+  of that text. It now compares them with `attrEqual`, as Yjs's `YTextEvent`
+  does with `equalAttrs`. `YXmlText` was affected too.
+- **`crdt`: a type whose observer event cannot be built skips only its own
+  observers.** Such a panic aborted the commit after the document was changed
+  but before its GC and update encode, so `OnUpdate`, `OnAfterTransaction`,
+  deep and subdoc observers all missed an applied edit, and a server persisted
+  and relayed nothing for it. The commit now completes, every other observer
+  fires, and then the panic reaches the caller. Contributed by @sjawhar
+  (#335).
+
 ## [1.59.1] — 2026-12-10
 
 ### Performance
