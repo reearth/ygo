@@ -144,5 +144,6 @@ GC does not look at snapshots. A snapshot can restore a state only while the con
 
 - **ClientID range:** ygo generates client IDs using `rand.Uint32()` (32-bit), while the JS reference uses `Math.random() * 2^32` (also 32-bit effective range). IDs are encoded as VarUint on the wire; the 53-bit limit imposed by `ReadVarUint` is never exceeded.
 - **`OnUpdate` callback:** ygo passes `(update []byte, origin any)` — the incremental binary update is included. The JS `doc.on('update', handler)` also receives the update bytes; this matches that behaviour.
+- **`OnCommit` and `EncodeStateAsUpdateWithSeq`:** ygo additions with no Yjs counterpart. JS runs one transaction at a time, so its update events arrive in commit order. ygo fires observers after the document lock is released, so concurrent commits can reach them out of order; the sequence number restores that order.
 
 Any other divergence is a bug. The `TestCompat_*` suite is the authoritative check.

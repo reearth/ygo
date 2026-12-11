@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.60.0] — 2026-12-11
+
+### Added
+
+- **`crdt`: `Doc.OnCommit` and `Doc.EncodeStateAsUpdateWithSeq` give each
+  commit a sequence number.** Observers run after the document lock is
+  released, so when transactions commit concurrently (two peers' updates on a
+  server, say), `OnUpdate` can see the second commit before the first. A
+  reader that renders the document after each commit then credits one commit
+  with another's change. Each commit that adds or deletes something now takes
+  the next number under the lock, with no gaps, and `OnCommit` receives it
+  with the update and the origin as a `CommittedUpdate`.
+  `EncodeStateAsUpdateWithSeq` returns the document's state and the number
+  of the last commit it includes, read under one lock, so a reader registers
+  `OnCommit`, takes that base, and applies the updates numbered after it in
+  order. A number is taken only once the update is encoded, so every number
+  reaches the observers registered at its commit; numbers advance with no
+  observer registered, so a reader that took its base too early sees a gap.
+  The format cleanup a remote change starts is a commit of its own, with a
+  nil origin. Use case, design discussion and the ordering test idea by
+  @sjawhar (#332).
 ## [1.59.2] — 2026-12-11
 
 ### Fixed

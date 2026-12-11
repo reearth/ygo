@@ -1,3 +1,41 @@
+## v1.60.0
+
+**Who is affected: anyone who follows a document's commits in order, to
+render or index it after each commit, or to credit each commit's author.**
+
+`OnUpdate` observers run after the document lock is released, as they must,
+since an observer may call back into the document. So when two transactions
+commit concurrently, for example two peers' updates on a server, the second
+commit's observers can run before the first's. A reader that applies each
+update to a copy and renders it then credits the first commit with both
+changes, and nothing in the callbacks told it the order.
+
+- **`Doc.OnCommit(func(CommittedUpdate))`** receives each commit that adds or
+  deletes something: its `Seq`, its `Update` (the bytes `OnUpdate` gets) and
+  its `Origin`. Numbers are taken under the lock, in commit order, with no
+  gaps. Callbacks can still run out of order; sort by `Seq`.
+- **`Doc.EncodeStateAsUpdateWithSeq()`** returns the whole state and the
+  number of the last commit it includes, read under one lock.
+
+A reader registers `OnCommit`, takes the base, drops updates numbered at or
+below it, and applies the rest in order:
+
+```go
+doc.OnCommit(func(c crdt.CommittedUpdate) { queue <- c })
+base, seq := doc.EncodeStateAsUpdateWithSeq()
+// Apply base to the copy, drop queued updates numbered seq or lower,
+// then apply the rest in Seq order: seq+1, seq+2, ...
+```
+
+Numbers count from the `Doc`'s creation and are not persisted. An update
+whose structs all wait for a missing predecessor changes nothing and takes no
+number; the update that fills the gap carries them, and the base includes
+them. Thanks to @sjawhar for the use case and the design discussion (#332).
+
+**Upgrading.** New API only; nothing else changes.
+
+```sh
+go get github.com/reearth/ygo@v1.60.0
 ## v1.59.2
 
 **Who is affected: anyone who observes a `YText` or `YXmlText` with `Observe`
