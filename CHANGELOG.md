@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   y-prosemirror, Tiptap and Quill write them) panicked with "comparing
   uncomparable type map[string]interface {}" on the next local or remote edit
   of that text. It now compares them with `attrEqual`, as Yjs's `YTextEvent`
-  does with `equalAttrs`. `YXmlText` was affected too.
+  does with `equalAttrs`, comparing nested values by content as the rest of
+  the formatting code has since 1.57.1. `YXmlText` was affected too.
 - **`crdt`: a type whose observer event cannot be built skips only its own
   observers.** Such a panic aborted the commit after the document was changed
   but before its GC and update encode, so `OnUpdate`, `OnAfterTransaction`,

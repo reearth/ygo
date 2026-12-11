@@ -89,9 +89,16 @@ func (txt *YText) flushPrelim(txn *Transaction) {
 // computeDelta is called here (under the lock) so it sees a consistent view of
 // the item list; calling it outside the lock after releasing would risk racing
 // with the next transaction.
+// textFireTestHook, when set by a test, runs before an observed text builds
+// its event.
+var textFireTestHook func(*YText, *Transaction)
+
 func (txt *YText) prepareFire(txn *Transaction, _ map[string]struct{}) func() {
 	if len(txt.observers) == 0 {
 		return nil
+	}
+	if textFireTestHook != nil {
+		textFireTestHook(txt, txn)
 	}
 	delta := txt.computeDelta(txn)
 	snap := make([]textSub, len(txt.observers))

@@ -222,3 +222,92 @@ func TestUnit_Transact_PanicBuildingOneTypesEventFiresTheOtherObservers(t *testi
 	v, _ := replica.GetMap("m").Get("k")
 	assert.Equal(t, "v", v, "the update OnUpdate received")
 }
+
+// A remote text whose event cannot be built takes no part in the format
+// cleanup, as a text whose own observer throws takes none in Yjs.
+func TestUnit_Transact_PanicBuildingTextEventSkipsItsFormatCleanup(t *testing.T) {
+	for _, alsoObserveT2 := range []bool{false, true} {
+		t.Run(map[bool]string{false: "only t1 observed", true: "t2 observed too"}[alsoObserveT2], func(t *testing.T) {
+			a, b := newTestDoc(1), newTestDoc(2)
+			a.Transact(func(txn *Transaction) {
+				txn.GetText("t1").Insert(txn, 0, "abc", nil)
+				txn.GetText("t2").Insert(txn, 0, "abc", nil)
+			})
+			syncText(t, a, b, nil)
+			b.Transact(func(txn *Transaction) { txn.GetText("t1").Format(txn, 2, 1, Attributes{"bold": true}) })
+			a.Transact(func(txn *Transaction) {
+				txn.GetText("t1").Delete(txn, 0, 3)
+				txn.GetText("t2").Delete(txn, 0, 1)
+			})
+			var origins []any
+			b.OnUpdate(func(_ []byte, o any) { origins = append(origins, o) })
+			t1 := b.GetText("t1")
+			t1.Observe(func(YTextEvent) {})
+			if alsoObserveT2 {
+				b.GetText("t2").Observe(func(YTextEvent) {})
+			}
+			textFireTestHook = func(txt *YText, txn *Transaction) {
+				if txt == t1 && !txn.Local {
+					panic("build")
+				}
+			}
+			defer func() { textFireTestHook = nil }()
+
+			assert.Equal(t, "build", recoverPanic(func() { syncText(t, a, b, "remote") }))
+			assert.Equal(t, []any{"remote"}, origins, "no cleanup transaction runs")
+			assert.Equal(t, []string{"bold=true", "bold=null"}, liveItems(t, t1), "the markers stay")
+		})
+	}
+}
+
+// A panic building an event in the format cleanup's own transaction reaches
+// the caller after the cleanup's update is emitted.
+func TestUnit_Transact_PanicBuildingCleanupEventReachesCaller(t *testing.T) {
+	a, b := newTestDoc(1), newTestDoc(2)
+	a.Transact(func(txn *Transaction) { txn.GetText("t1").Insert(txn, 0, "abc", nil) })
+	syncText(t, a, b, nil)
+	b.Transact(func(txn *Transaction) { txn.GetText("t1").Format(txn, 2, 1, Attributes{"bold": true}) })
+	a.Transact(func(txn *Transaction) { txn.GetText("t1").Delete(txn, 0, 3) })
+	var origins []any
+	b.OnUpdate(func(_ []byte, o any) { origins = append(origins, o) })
+	t1 := b.GetText("t1")
+	t1.Observe(func(YTextEvent) {})
+	textFireTestHook = func(_ *YText, txn *Transaction) {
+		if txn.Local {
+			panic("cleanup build")
+		}
+	}
+	defer func() { textFireTestHook = nil }()
+
+	got := recoverPanic(func() { syncText(t, a, b, "remote") })
+	textFireTestHook = nil
+	assert.Equal(t, "cleanup build", got)
+	assert.Equal(t, []any{"remote", nil}, origins, "the cleanup's update is still emitted")
+	assert.Equal(t, []string{"bold=null"}, liveItems(t, t1))
+	require.True(t, b.mu.TryLock(), "d.mu is released")
+	b.mu.Unlock()
+}
+
+// When two types' events cannot be built, the last panic reaches the caller,
+// as the last throw does in lib0's callAll.
+func TestUnit_Transact_PanicBuildingTwoEventsLastWins(t *testing.T) {
+	doc := newTestDoc(1)
+	t1, t2 := doc.GetText("t1"), doc.GetText("t2")
+	t1.Observe(func(YTextEvent) {})
+	t2.Observe(func(YTextEvent) {})
+	textFireTestHook = func(txt *YText, _ *Transaction) {
+		if txt == t1 {
+			panic("t1")
+		}
+		panic("t2")
+	}
+	defer func() { textFireTestHook = nil }()
+
+	got := recoverPanic(func() {
+		doc.Transact(func(txn *Transaction) {
+			t1.Insert(txn, 0, "a", nil)
+			t2.Insert(txn, 0, "b", nil)
+		})
+	})
+	assert.Equal(t, "t2", got)
+}

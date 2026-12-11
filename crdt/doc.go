@@ -529,7 +529,7 @@ func (d *Doc) GetText(name string) *YText {
 // observers run only when it is not nil.
 //
 // Returns nil only if there is nothing to fire (no observers of any kind).
-// A type whose event cannot be built is skipped, and the first such panic is
+// A type whose event cannot be built is skipped, and the last such panic is
 // returned for the caller to re-raise once the other observers have fired.
 func buildPhase2(d *Doc, txn *Transaction) (phase2 func(update []byte), panicked any) {
 	// Snapshot per-type observer closures and deep-observer chains while the
@@ -568,9 +568,7 @@ func buildPhase2(d *Doc, txn *Transaction) (phase2 func(update []byte), panicked
 				// Its observers never run, so, as in Yjs, it takes no part in
 				// the format cleanup.
 				txn.skipCleanup(t)
-				if panicked == nil {
-					panicked = p
-				}
+				panicked = p // the last wins, as in lib0's callAll
 			}
 			if fn != nil {
 				fireFns = append(fireFns, fn)
@@ -887,7 +885,9 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 //   - A type whose observer event cannot be built skips only its own
 //     observers. The transaction still commits and every other observer
 //     fires, OnUpdate included; then that panic reaches the caller, unless fn
-//     or an observer panicked too.
+//     or an observer panicked too. Yjs builds a text's delta lazily, inside
+//     its observer's slot, so there an earlier observer's panic would not
+//     replace it.
 func (d *Doc) Transact(fn func(*Transaction), origin ...any) {
 	_ = d.transactInternal(context.Background(), func(t *Transaction) error {
 		fn(t)

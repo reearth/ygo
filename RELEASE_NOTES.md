@@ -10,8 +10,9 @@ map[string]interface {}". The panic also cut the commit short, so `OnUpdate`
 never fired: a server applied the peer's edit but neither persisted nor
 relayed it, and the peer's `ApplyUpdate` panicked.
 
-- The delta now compares format values as Yjs does (`equalAttrs`), so a map-
-  or slice-valued format diffs like any other.
+- The delta now compares format values as the rest of the formatting code
+  does (Yjs's `equalAttrs`, nested values by content), so a map- or
+  slice-valued format diffs like any other.
 - When one type's observer event cannot be built, only that type's observers
   are skipped. The commit completes, every other observer fires, `OnUpdate`
   and `OnAfterTransaction` included, and then the panic reaches the caller.
