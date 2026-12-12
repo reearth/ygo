@@ -80,6 +80,76 @@ func TestUnit_OnCommit_ParkedUpdateTakesNoNumber(t *testing.T) {
 	assert.Equal(t, "hello world", replica.GetText("t").ToString())
 }
 
+// A parked update that also deletes an item the doc holds commits that
+// deletion, so it takes a number.
+func TestUnit_OnCommit_ParkedUpdateWithADeletionIsNumbered(t *testing.T) {
+	src := newTestDoc(1)
+	srcTxt := src.GetText("t")
+	src.Transact(func(txn *Transaction) { srcTxt.Insert(txn, 0, "hello", nil) })
+	first := src.EncodeStateAsUpdate()
+	sv := src.StateVector()
+	src.Transact(func(txn *Transaction) { srcTxt.Insert(txn, 5, "X", nil) })
+	gap := EncodeStateAsUpdateV1(src, sv)
+	sv = src.StateVector()
+	src.Transact(func(txn *Transaction) {
+		srcTxt.Delete(txn, 0, 1)
+		srcTxt.Insert(txn, 5, "Y", nil)
+	})
+	parkedWithDelete := EncodeStateAsUpdateV1(src, sv)
+
+	doc := newTestDoc(2)
+	require.NoError(t, doc.ApplyUpdate(first))
+	var got []CommittedUpdate
+	doc.OnCommit(func(c CommittedUpdate) { got = append(got, c) })
+	require.NoError(t, doc.ApplyUpdate(parkedWithDelete))
+	require.Equal(t, []uint64{2}, seqs(got))
+	assert.Equal(t, "ello", doc.GetText("t").ToString())
+
+	require.NoError(t, doc.ApplyUpdate(gap))
+	require.Equal(t, []uint64{2, 3}, seqs(got))
+	assert.Equal(t, srcTxt.ToString(), doc.GetText("t").ToString())
+}
+
+// An empty array insert stores nothing, as in Yjs, and the decoder drops a
+// peer's zero-length struct: neither takes a number.
+func TestUnit_OnCommit_EmptyContentTakesNoNumber(t *testing.T) {
+	doc := newTestDoc(1)
+	var got []CommittedUpdate
+	doc.OnCommit(func(c CommittedUpdate) { got = append(got, c) })
+	updates := 0
+	doc.OnUpdate(func([]byte, any) { updates++ })
+	arr := doc.GetArray("a")
+	events := 0
+	arr.Observe(func(YArrayEvent) { events++ })
+
+	doc.Transact(func(txn *Transaction) {
+		arr.Push(txn, nil)
+		arr.Insert(txn, 0, []any{})
+	})
+	assert.Empty(t, doc.store.clients[doc.clientID], "an empty insert stores no item")
+	assert.Zero(t, events)
+
+	// One struct from client 7 at clock 0 in root "a": a ContentAny of
+	// length zero, and an empty delete set.
+	zeroLength := []byte{1, 1, 7, 0, wireAny, 1, 1, 'a', 0, 0}
+	require.NoError(t, doc.ApplyUpdate(zeroLength))
+	assert.Empty(t, doc.store.clients[7])
+	assert.Empty(t, got)
+	assert.Zero(t, updates)
+	_, seq := doc.EncodeStateAsUpdateWithSeq()
+	assert.Zero(t, seq)
+}
+
+// A struct of length zero advances no clock, so it does not count as a
+// change.
+func TestUnit_StructStore_AppendCountsStructsThatAdvanceAClock(t *testing.T) {
+	s := newStructStore()
+	s.Append(&Item{ID: ID{Client: 1, Clock: 0}, Content: NewContentAny()})
+	assert.Zero(t, s.appended)
+	s.Append(&Item{ID: ID{Client: 1, Clock: 0}, Content: NewContentAny(1)})
+	assert.Equal(t, uint64(1), s.appended)
+}
+
 // Observers run after the unlock, so a slow observer of one commit can see
 // the next commit's observers run first. The numbers still give the order.
 func TestUnit_OnCommit_SeqOrdersCommitsDeliveredOutOfOrder(t *testing.T) {

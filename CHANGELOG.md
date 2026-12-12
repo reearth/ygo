@@ -28,13 +28,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nil origin. Use case, design discussion and the ordering test idea by
   @sjawhar (#332).
 
+### Fixed
+
+- **`crdt`: an empty `YArray.Push` or `YArray.Insert` is a no-op.** It stored
+  an item of length zero in the document, which Yjs never creates: Yjs builds
+  an item only for non-empty content. Nothing reached the wire, but the item
+  stayed in the store, and an array observer saw an event with no change.
+
 ### Performance
 
 - **`crdt`: a commit tells whether it changed the document in O(1).** With an
   `OnUpdate` observer registered, every commit compared each client's clock
   against the transaction's start, so a keystroke into a document that had
   seen 10,000 clients paid a pass over all of them. The store now counts the
-  structs it appends, and a commit compares that count instead: about 13%
+  non-empty structs it appends, and a commit compares that count instead: about 13%
   less time per keystroke with 1,000 or 10,000 clients (725 µs to 637 µs at
   10,000). The commit still reads the state vector twice, which is the rest.
 ## [1.59.2] — 2026-12-11

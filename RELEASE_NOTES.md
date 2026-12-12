@@ -28,14 +28,19 @@ base, seq := doc.EncodeStateAsUpdateWithSeq()
 ```
 
 Numbers count from the `Doc`'s creation and are not persisted. An update
-whose structs all wait for a missing predecessor changes nothing and takes no
-number; the update that fills the gap carries them, and the base includes
-them. Thanks to @sjawhar for the use case and the design discussion (#332).
+whose structs all wait for a missing predecessor, and that deletes nothing the
+`Doc` holds, changes nothing and takes no number; the update that fills the gap
+carries them, and the base includes them. Thanks to @sjawhar for the use case
+and the design discussion (#332).
 
-**Upgrading.** New API only; nothing else changes.
+**Upgrading.** New API, and no wire format change. An empty `YArray.Push` or
+`YArray.Insert` is now a no-op, as in Yjs: it stored an empty item, which an
+array observer saw as an event with no change.
 
 ```sh
 go get github.com/reearth/ygo@v1.60.0
+```
+
 ## v1.59.2
 
 **Who is affected: anyone who observes a `YText` or `YXmlText` with `Observe`

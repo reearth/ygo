@@ -1018,8 +1018,10 @@ func (d *Doc) OnUpdate(fn func(update []byte, origin any)) func() {
 // base's, and applies the rest in sequence order.
 //
 // Numbers count commits from the Doc's creation and are not persisted. An
-// update whose structs all wait for a missing predecessor changes nothing
-// and takes no number; the update that later fills the gap carries them.
+// update whose structs all wait for a missing predecessor, and that deletes
+// nothing the Doc holds, changes nothing and takes no number; the update
+// that later fills the gap carries them. A deletion of an item the Doc holds
+// applies at once, and gives its commit a number.
 // A commit whose GC or encode panics, which only a library bug causes, takes
 // no number either, and no update carries what it changed, as with OnUpdate.
 func (d *Doc) OnCommit(fn func(CommittedUpdate)) func() {
