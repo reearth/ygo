@@ -83,6 +83,7 @@ func TestUnit_GCTransaction_SeekSkipsPrefix(t *testing.T) {
 	target := &Item{ID: ID{Client: 1, Clock: 512}, Content: NewContentString("abcd"), Deleted: true}
 	doc.store.Append(target)
 	txn.deleteSet.clients[1] = []DeleteRange{{Clock: 513, Len: 1}}
+	prefix.lenCalls = 0 // Append reads Len; count only the GC's reads.
 	gcTxnDeleteSet(doc, txn)
 	require.Zero(t, prefix.lenCalls, "seek must not inspect content preceding the range")
 	require.IsType(t, &ContentDeleted{}, target.Content)

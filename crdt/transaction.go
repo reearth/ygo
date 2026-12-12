@@ -81,21 +81,16 @@ type Transaction struct {
 	// markers this remote transaction deleted, recorded for the format
 	// cleanup before the GC.
 	deletedFormats map[ClientID][]uint64
+	// appendedBefore is the store's appended count when the transaction
+	// began.
+	appendedBefore uint64
 }
 
 // changesDoc reports whether t deleted something or added structs, the
 // condition under which Yjs emits a transaction's update. It reads the
-// store, so it holds inside the transaction as well as at commit.
+// store, so it holds inside the transaction as well as at commit, in O(1).
 func (t *Transaction) changesDoc() bool {
-	if len(t.deleteSet.clients) > 0 {
-		return true
-	}
-	for client := range t.doc.store.clients {
-		if t.doc.store.NextClock(client) != t.beforeState.Clock(client) {
-			return true
-		}
-	}
-	return false
+	return len(t.deleteSet.clients) > 0 || t.doc.store.appended != t.appendedBefore
 }
 
 // Ctx returns the context associated with this transaction. Transactions

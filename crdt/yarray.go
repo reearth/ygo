@@ -213,6 +213,9 @@ func (a *YArray) Insert(txn *Transaction, index int, vals []any) {
 		checkAnyUTF8("YArray.Insert", fmt.Sprintf("value[%d]", i), v)
 	}
 	rejectSharedVals(vals)
+	if len(vals) == 0 {
+		return
+	}
 	if a.detached() {
 		// Any unresolvable index anchors at the tail, exactly as
 		// leftNeighbourAt does for an attached array: Insert(-1) and
@@ -291,6 +294,9 @@ func (a *YArray) Push(txn *Transaction, vals []any) {
 		checkAnyUTF8("YArray.Push", fmt.Sprintf("value[%d]", i), v)
 	}
 	rejectSharedVals(vals)
+	if len(vals) == 0 {
+		return
+	}
 	if a.detached() {
 		a.prelim = append(a.prelim, vals...)
 		return

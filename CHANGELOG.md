@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.60.0] — 2026-12-11
+
+### Added
+
+- **`crdt`: `Doc.OnCommit` and `Doc.EncodeStateAsUpdateWithSeq` give each
+  commit a sequence number.** Observers run after the document lock is
+  released, so when transactions commit concurrently (two peers' updates on a
+  server, say), `OnUpdate` can see the second commit before the first. A
+  reader that renders the document after each commit then credits one commit
+  with another's change. Each commit that adds or deletes something now takes
+  the next number under the lock, with no gaps, and `OnCommit` receives it
+  with the update and the origin as a `CommittedUpdate`.
+  `EncodeStateAsUpdateWithSeq` returns the document's state and the number
+  of the last commit it includes, read under one lock, so a reader registers
+  `OnCommit`, takes that base, and applies the updates numbered after it in
+  order. A number is taken last, after the encode when there is one, so every
+  number reaches the observers registered at its commit; numbers advance with
+  no observer registered, so a reader that took its base too early sees a
+  gap.
+  The format cleanup a remote change starts is a commit of its own, with a
+  nil origin. Use case, design discussion and the ordering test idea by
+  @sjawhar (#332).
+
+### Fixed
+
+- **`crdt`: an empty `YArray.Push` or `YArray.Insert` is a no-op.** It stored
+  an item of length zero in the document, which Yjs never creates: Yjs builds
+  an item only for non-empty content. Nothing reached the wire, but the item
+  stayed in the store, and an array observer saw an event with no change.
+
+### Performance
+
+- **`crdt`: a commit tells whether it changed the document in O(1).** With an
+  `OnUpdate` observer registered, every commit compared each client's clock
+  against the transaction's start, so a keystroke into a document that had
+  seen 10,000 clients paid a pass over all of them. The store now counts the
+  non-empty structs it appends, and a commit compares that count instead: about 13%
+  less time per keystroke with 1,000 or 10,000 clients (725 µs to 637 µs at
+  10,000). The commit still reads the state vector twice, which is the rest.
 ## [1.59.2] — 2026-12-11
 
 ### Fixed

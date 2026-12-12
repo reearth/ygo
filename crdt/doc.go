@@ -125,6 +125,25 @@ type updateSub struct {
 	fn func([]byte, any)
 }
 
+// CommittedUpdate is one committed transaction's update, as OnCommit
+// receives it. Seq numbers the document's commits: see OnCommit.
+type CommittedUpdate struct {
+	// Seq is the commit's sequence number: 1 for the document's first commit
+	// that adds or deletes something, then one more for each such commit.
+	Seq uint64
+	// Update is the transaction's incremental V1 update, the bytes OnUpdate
+	// receives. Callbacks must not modify it.
+	Update []byte
+	// Origin is the origin passed to Transact or ApplyUpdate.
+	Origin any
+}
+
+// commitSub pairs a unique subscription ID with an OnCommit callback.
+type commitSub struct {
+	id uint64
+	fn func(CommittedUpdate)
+}
+
 // transactionSub pairs a unique subscription ID with a post-transaction callback.
 type transactionSub struct {
 	id uint64
@@ -183,6 +202,12 @@ type Doc struct {
 	// deletes something, with the encoded incremental V1 update bytes and the
 	// transaction origin.
 	onUpdate []updateSub
+
+	// onCommit observers receive each update with its sequence number;
+	// commitSeq is the last number given, counting every commit that adds or
+	// deletes something.
+	onCommit  []commitSub
+	commitSeq uint64
 
 	// onAfterTxn observers fire after each committed transaction with the full
 	// Transaction, which carries beforeState, afterState, deleteSet and Local.
@@ -689,15 +714,24 @@ func callAll[T any](xs []T, fn func(T)) {
 // Yjs, the update carries only txn's deletions, sorted and merged, and a
 // transaction that adds and deletes nothing has none. cleanupTxnLocked says
 // when the GC is skipped; the merge runs either way. Caller must hold d.mu.
-func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte) {
+//
+// A transaction that changes the doc takes the next commit sequence number
+// last, once nothing here can panic, so a number is never given to a commit
+// whose observers cannot be told.
+func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, seq uint64) {
 	cleanupTxnLocked(d, txn)
-	if len(d.onUpdate) > 0 && txn.changesDoc() {
+	changes := txn.changesDoc()
+	if changes && (len(d.onUpdate) > 0 || len(d.onCommit) > 0) {
 		update = encodeV1Locked(d, txn.beforeState, cloneDeleteSet(txn.deleteSet))
 	}
 	if txn.landed != nil {
 		*txn.landed = encodeTxnV1Locked(txn)
 	}
-	return update
+	if changes {
+		d.commitSeq++
+		seq = d.commitSeq
+	}
+	return update, seq
 }
 
 // commitAndUnlock releases d.mu however the commit exits, so a panic cannot
@@ -728,6 +762,7 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 		phase2, firePanic = buildPhase2(d, txn)
 	}()
 	cleanup = !panicking && d.prepareRemoteCleanup(txn)
+	var seq uint64
 	func() {
 		if panicking {
 			defer func() {
@@ -736,9 +771,30 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 				}
 			}()
 		}
-		update = collectAndEncodeLocked(d, txn)
+		update, seq = collectAndEncodeLocked(d, txn)
 	}()
+	phase2 = withCommitObservers(d, txn, phase2, update, seq)
 	return phase2, update, cleanup, firePanic
+}
+
+// withCommitObservers adds d's OnCommit observers, snapshotted under d.mu, to
+// the end of phase2. They run even when phase2 is nil, so every sequence
+// number a commit takes reaches the observers registered at that commit.
+func withCommitObservers(d *Doc, txn *Transaction, phase2 func([]byte), update []byte, seq uint64) func([]byte) {
+	if update == nil || len(d.onCommit) == 0 {
+		return phase2
+	}
+	snap := make([]func(CommittedUpdate), len(d.onCommit))
+	for i, s := range d.onCommit {
+		snap[i] = s.fn
+	}
+	c := CommittedUpdate{Seq: seq, Update: update, Origin: txn.Origin}
+	return func(u []byte) {
+		defer callAll(snap, func(fn func(CommittedUpdate)) { fn(c) })
+		if phase2 != nil {
+			phase2(u)
+		}
+	}
 }
 
 // transactInternal is the shared transaction entry point that Transact,
@@ -763,11 +819,12 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 	d.mu.Lock()
 
 	txn := &Transaction{
-		doc:         d,
-		Origin:      orig,
-		Local:       true,
-		deleteSet:   newOrderedDeleteSet(),
-		beforeState: d.store.StateVector(),
+		doc:            d,
+		Origin:         orig,
+		Local:          true,
+		deleteSet:      newOrderedDeleteSet(),
+		beforeState:    d.store.StateVector(),
+		appendedBefore: d.store.appended,
 		// Pre-size changed to common-case capacity (#54 A): most transactions
 		// touch 1-3 types, and the zero-hint alloc forces immediate rehashing
 		// on the very first append. newItems is left nil — pre-sizing it here
@@ -944,6 +1001,56 @@ func (d *Doc) OnUpdate(fn func(update []byte, origin any)) func() {
 			}
 		}
 	}
+}
+
+// OnCommit registers fn to receive each committed transaction that adds or
+// deletes something, with its update, its origin and its sequence number.
+// Returns an unsubscribe function.
+//
+// fn runs after the document lock is released, after the transaction's other
+// observers, as OnUpdate does. So when transactions commit concurrently, fn
+// can be called out of commit order: the sequence number gives that order.
+// The numbers have no gaps: a commit with number n reaches every OnCommit
+// observer registered when it committed, and n-1 belongs to the commit
+// before it. A reader that rebuilds the document from its updates (to render
+// each commit, say) registers fn, then takes a base from
+// EncodeStateAsUpdateWithSeq, drops each update numbered at or below the
+// base's, and applies the rest in sequence order.
+//
+// Numbers count commits from the Doc's creation and are not persisted. An
+// update whose structs all wait for a missing predecessor, and that deletes
+// nothing the Doc holds, changes nothing and takes no number; the update
+// that later fills the gap carries them. A deletion of an item the Doc holds
+// applies at once, and gives its commit a number.
+// A commit whose GC or encode panics, which only a library bug causes, takes
+// no number either, and no update carries what it changed, as with OnUpdate.
+func (d *Doc) OnCommit(fn func(CommittedUpdate)) func() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.subIDGen++
+	id := d.subIDGen
+	d.onCommit = append(d.onCommit, commitSub{id: id, fn: fn})
+	return func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for i, s := range d.onCommit {
+			if s.id == id {
+				d.onCommit = append(d.onCommit[:i], d.onCommit[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+// EncodeStateAsUpdateWithSeq encodes the whole document as a V1 update, as
+// EncodeStateAsUpdate does, together with the sequence number of the last
+// commit that update includes, both read under one lock. See OnCommit. The
+// update includes structs still waiting for a missing predecessor, which no
+// committed update has carried yet.
+func (d *Doc) EncodeStateAsUpdateWithSeq() (update []byte, seq uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return encodeStateAsUpdateV1Locked(d, nil), d.commitSeq
 }
 
 // OnAfterTransaction registers a callback that fires after every committed
@@ -1177,6 +1284,7 @@ func (d *Doc) Destroy() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.onUpdate = nil
+	d.onCommit = nil
 	d.onAfterTxn = nil
 	d.share = make(map[string]sharedType)
 	d.store = newStructStore()
