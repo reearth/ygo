@@ -3,10 +3,11 @@ package crdt
 // SharedType is the public interface satisfied by every exported CRDT type
 // (YArray, YMap, YText, YXmlFragment, …). It exists so external callers can
 // name the element type of NewUndoManager's scope slice
-// (`[]crdt.SharedType{txt, arr}`). Its methods are unexported, so only ygo's own
-// types can satisfy it — external code can pass and hold values, but not
-// implement it. It is a type alias for the internal sharedType, so existing
-// in-package call sites are unaffected.
+// (`[]crdt.SharedType{txt, arr}`) and of Transaction.ChangedTypes, and walk a
+// type's containers with Parent. Its other methods are unexported, so only
+// ygo's own types can satisfy it — external code can pass and hold values, but
+// not implement it. It is a type alias for the internal sharedType, so
+// existing in-package call sites are unaffected.
 type SharedType = sharedType
 
 // sharedType is implemented by every exported CRDT type (YArray, YMap, YText).
@@ -22,6 +23,8 @@ type sharedType interface {
 	// This pattern eliminates the data race between concurrent Observe() calls
 	// and the observer fire loop (N-C1).
 	prepareFire(txn *Transaction, keysChanged map[string]struct{}) func()
+	// Parent returns the containing type; see abstractType.Parent.
+	Parent() SharedType
 }
 
 // deepSub pairs a unique subscription ID with an ObserveDeep callback.
@@ -41,6 +44,7 @@ type abstractType struct {
 	itemMap map[string]*Item // last live item per key; non-nil only for map-based types
 	length  int              // logical length (non-deleted, countable items only)
 	item    *Item            // the Item containing this type when nested
+	parent  *abstractType    // item.Parent at integration; GC clears item.Parent, not this
 	owner   sharedType       // back-pointer to the concrete wrapper
 	name    string           // root type name; used during V1 update encoding
 
@@ -134,6 +138,30 @@ type prelimFlusher interface {
 // parents, so Y.applyUpdate crashes on such an update). (#yxml-wire)
 func (t *abstractType) detached() bool {
 	return t.item == nil && t.name == ""
+}
+
+// Parent returns the shared type that contains this one, as Yjs `type.parent`
+// does: the YXmlElement a YXmlText is a child of, the YMap a nested YArray is a
+// value of. It returns nil for a root, a detached type, and a type whose
+// container is an internal placeholder (a root not yet opened by name, or a
+// nested type of an unknown class); once that root is opened, it returns the
+// type Get* returned. A deleted type keeps its container, also after GC.
+//
+// Parent does not take the document lock: walking it outside a Transact
+// callback, including in OnAfterTransaction, races any other goroutine that
+// writes the document.
+func (t *abstractType) Parent() SharedType {
+	p := t.parent
+	if t.item != nil && t.item.Parent != nil {
+		p = t.item.Parent
+	}
+	if p == nil {
+		return nil
+	}
+	if r, ok := p.owner.(*rawType); ok {
+		return r.upgraded
+	}
+	return p.owner
 }
 
 // firstLiveFromStart returns the first non-deleted item reachable from t.start

@@ -5,6 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.61.0] — 2026-12-14
+
+### Added
+
+- **`crdt`: `(*Transaction).ChangedTypes()` and `Parent()` on every shared
+  type.** `ChangedTypes` returns each shared type an item was integrated into
+  or deleted from in the transaction, once, in the order they first changed.
+  `Parent()`, also on the `SharedType` interface, returns the containing type
+  as Yjs `type.parent` does, or nil for a root or a detached type. Together
+  they let an owner that applies remote updates learn which nested types an
+  apply changed, and which top-level blocks they sit in, without a
+  subscription on every node.
+  - Unlike Yjs `transaction.changed`, `ChangedTypes` also names types the
+    transaction created or deleted, and a deleted type a concurrent remote
+    change still writes into until GC collects it (with GC off, or while an
+    `UndoManager` is attached). A deleted type no longer appears among its
+    `Parent()`'s children or values, which is how a caller drops those; a
+    created type does, so leaving those out needs the caller to know what
+    existed before.
+  - A deleted type keeps its `Parent()` after the garbage collector frees the
+    subtree, including inside the transaction that deleted it.
+  - Neither names an internal placeholder (a root not yet opened by name, or a
+    nested type of an unknown class). Once the root is opened, both name the
+    type `Get*` returned.
+  - Neither takes the document lock. `ChangedTypes` is safe in an
+    `OnAfterTransaction` observer; walking `Parent()` outside a `Transact`
+    callback races any other goroutine that writes the document.
+  By @sjawhar (#336).
+- **`crdt.NewXmlFragmentPrelim()`** returns a detached `YXmlFragment` to nest
+  in a `YMap` or `YArray`, as `NewMapPrelim`, `NewArrayPrelim` and
+  `NewTextPrelim` do for theirs: a y-prosemirror body inside a map, such as a
+  slide element's text. Its children are staged until it attaches, it attaches
+  once, and the update it builds is byte-identical with Yjs (prelim fixture
+  `xml_fragment_nested_in_map`). By @arditgjeloshaj (#337).
+
+### Fixed
+
+- **`provider/websocket`: awareness keeps its sender connected.**
+  `@hocuspocus/provider` and the `y-websocket` client renew awareness every
+  15 seconds and reconnect after 30 seconds without a received message. ygo
+  sent a read-write peer's awareness only to the other peers and dropped a
+  read-only peer's, so a lone idle editor or viewer reconnected every 30
+  seconds. Now each awareness update the room applies goes to every peer,
+  the sender included, as `@hocuspocus/server` and `y-websocket-server` do; a
+  entry the room refused or found stale is echoed to no one. A read-only peer's
+  awareness update still changes nothing and reaches no other peer, and gets
+  an empty awareness reply (`01 01 00`). Document updates still skip their
+  sender. By @sjawhar (#338).
+
 ## [1.60.0] — 2026-12-11
 
 ### Added

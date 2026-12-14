@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Generates cross-language conformance fixtures for PRELIM construction of the
- * core types (Y.Map / Y.Text / Y.Array), from the Yjs reference implementation
+ * core types (Y.Map / Y.Text / Y.Array / Y.XmlFragment), from the Yjs reference implementation
  * (yjs@13.6.x).
  *
  * Usage:
@@ -237,6 +237,26 @@ const fixtures = [
         const inner = new Y.Array()
         inner.push(['one', 'two'])
         outer.set('outputs', inner)
+        root.push([outer])
+      })
+    }
+  ),
+  authored(
+    'xml_fragment_nested_in_map',
+    'Y.Map holding a Y.XmlFragment (a paragraph with an attribute and text), built detached: a rich-text body inside a map, as a slide element holds one.',
+    (doc) => {
+      const root = doc.getArray('root')
+      doc.transact(() => {
+        const outer = new Y.Map()
+        const body = new Y.XmlFragment()
+        const p = new Y.XmlElement('paragraph')
+        p.setAttribute('blockId', 'b1')
+        const t = new Y.XmlText()
+        t.insert(0, 'hello')
+        p.insert(0, [t])
+        body.insert(0, [p])
+        outer.set('kind', 'text')
+        outer.set('body', body)
         root.push([outer])
       })
     }

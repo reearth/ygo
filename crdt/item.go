@@ -346,6 +346,7 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 	// no-op on the apply path. (#yxml-wire)
 	if ct, ok := item.Content.(*ContentType); ok {
 		ct.Type.item = item
+		ct.Type.parent = item.Parent
 		if ct.Type.doc == nil {
 			ct.Type.doc = txn.doc
 		}

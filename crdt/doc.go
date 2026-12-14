@@ -386,6 +386,7 @@ func newScratchDoc() *Doc {
 // transparently the first time the user calls GetArray/GetMap/GetText/etc.
 type rawType struct {
 	abstractType
+	upgraded sharedType // the wrapper that replaced it, for links upgradeRawType cannot reach
 }
 
 func (r *rawType) baseType() *abstractType { return &r.abstractType }
@@ -428,6 +429,7 @@ func (d *Doc) upgradeRawType(raw *rawType, dst sharedType, name string) {
 			}
 		}
 	}
+	raw.upgraded = dst
 	d.share[name] = dst
 }
 

@@ -105,6 +105,37 @@ func (t *Transaction) Ctx() context.Context {
 	return t.ctx
 }
 
+// ChangedTypes returns each shared type an item was integrated into or deleted
+// from in the transaction, once, in the order they first changed. A change under
+// a nested type names that type; walk Parent to find its containers.
+//
+// Unlike the keys of Yjs `transaction.changed`, it also names types the
+// transaction created or deleted, and a deleted type a concurrent remote change
+// still writes into until GC collects it (GC off or an UndoManager defers
+// that). A deleted type is no longer among its Parent's children or values,
+// which is how a caller drops those; a created type is, so leaving those out
+// needs the caller to know what existed before. It never names an internal
+// placeholder (a root not yet opened by name, or a nested type of an unknown
+// class).
+//
+// It reads only the committed transaction, so it is safe in OnAfterTransaction;
+// see Parent for walking from an entry. Each call returns a new slice.
+func (t *Transaction) ChangedTypes() []SharedType {
+	ordered := make([]*abstractType, len(t.changed))
+	for at, c := range t.changed {
+		ordered[c.order] = at
+	}
+	types := make([]SharedType, 0, len(ordered))
+	for _, at := range ordered {
+		switch at.owner.(type) {
+		case nil, *rawType:
+			continue
+		}
+		types = append(types, at.owner)
+	}
+	return types
+}
+
 // Transaction-scoped root accessors (issue #138).
 //
 // The Doc-level GetText/GetMap/GetArray/GetXmlFragment take the document

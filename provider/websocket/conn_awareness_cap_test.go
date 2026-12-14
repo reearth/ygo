@@ -692,3 +692,61 @@ func nullIDsIn(t *testing.T, payload []byte) map[uint64]bool {
 	}
 	return out
 }
+
+// nextAwarenessEntries reads frames until an awareness frame with entries and
+// returns them as (id, clock) pairs, skipping sync frames and the empty
+// awareness frame of the handshake.
+func nextAwarenessEntries(t *testing.T, conn *gws.Conn) [][2]uint64 {
+	t.Helper()
+	for {
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+		_, data, err := conn.ReadMessage()
+		require.NoError(t, err)
+		dec := encoding.NewDecoder(data)
+		typ, err := dec.ReadVarUint()
+		require.NoError(t, err)
+		if typ != 1 {
+			continue
+		}
+		payload, err := dec.ReadVarBytes()
+		require.NoError(t, err)
+		in := encoding.NewDecoder(payload)
+		n, err := in.ReadVarUint()
+		require.NoError(t, err)
+		out := make([][2]uint64, 0, n)
+		for range n {
+			id, err := in.ReadVarUint()
+			require.NoError(t, err)
+			clock, err := in.ReadVarUint()
+			require.NoError(t, err)
+			_, err = in.ReadVarString()
+			require.NoError(t, err)
+			out = append(out, [2]uint64{id, clock})
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+}
+
+// The sender's echo is what the room applied: a stale repeat, an introduction
+// past the cap and a claim on the room's own client produce none.
+func TestConnAwarenessCap_EchoOnlyWhatTheRoomApplied(t *testing.T) {
+	s, ts := newConnCapServer(t, 1)
+	conn := dialRoomInternal(t, ts, "room")
+
+	sendAwFrame(t, conn, awFrame(liveEntry(7, 1)))
+	require.Equal(t, [][2]uint64{{7, 1}}, nextAwarenessEntries(t, conn))
+
+	rm, _, err := s.getOrCreateRoom(context.Background(), "room")
+	require.NoError(t, err)
+	localID := rm.awareness.ClientID()
+	s.releaseInflight(rm)
+
+	sendAwFrame(t, conn, awFrame(liveEntry(7, 1)))       // stale
+	sendAwFrame(t, conn, awFrame(liveEntry(8, 1)))       // past the cap
+	sendAwFrame(t, conn, awFrame(liveEntry(localID, 9))) // the room's own client
+	sendAwFrame(t, conn, awFrame(liveEntry(7, 2)))
+	require.Equal(t, [][2]uint64{{7, 2}}, nextAwarenessEntries(t, conn),
+		"frames are handled in order, so any echo of the three before would come first")
+}

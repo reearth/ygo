@@ -1,3 +1,50 @@
+## v1.61.0
+
+**Who is affected: a `provider/websocket` server with a lone idle editor or
+viewer on `@hocuspocus/provider` or the `y-websocket` client.** Both clients
+reconnect after 30 seconds without a received message, and ygo sent nothing
+back to a peer that was alone in its room. Each awareness update the room
+applies now goes to every peer, the sender included, as `@hocuspocus/server`
+and `y-websocket-server` do. A read-only peer's awareness update still
+changes nothing and reaches no one, and gets a 3-byte empty awareness reply.
+Thanks to @sjawhar (#338).
+
+**Who is affected: owners that apply remote updates and want to know where an
+update landed**, for example a server that re-renders only the blocks of a
+ProseMirror document an update touched.
+
+- **`(*Transaction).ChangedTypes()`** returns each shared type an item was
+  integrated into or deleted from, once, in the order they first changed. It
+  also names types the transaction created or deleted, which Yjs
+  `transaction.changed` leaves out. A deleted type is no longer among its
+  `Parent()`'s children or values, which is how a caller drops those.
+- **`Parent()`**, on every shared type and on `SharedType`, returns the
+  containing type as Yjs `type.parent` does. A deleted type keeps it after
+  garbage collection.
+- Neither takes the document lock. Reading `ChangedTypes()` in an
+  `OnAfterTransaction` observer is safe; walking `Parent()` outside a
+  `Transact` callback races other writers.
+
+Thanks to @sjawhar (#336).
+
+**`crdt.NewXmlFragmentPrelim()`** builds a detached `YXmlFragment` to nest in
+a map or array, such as a y-prosemirror body inside a slide element, with the
+same staging and attach-once rules as the other prelim constructors, and
+byte-identical with Yjs. Thanks to @arditgjeloshaj (#337).
+
+**Upgrading.** New API, and no wire format change. Behaviour change: a peer
+now receives its own awareness updates back, and a read-only peer gets an empty
+awareness reply to each one it sends. y-protocols clients, including ygo's own
+`provider/client` and `mobile.SyncClient`, apply their own entry as a no-op; a
+custom client that assumes every awareness frame comes from another peer
+should skip its own client ID. `SharedType` gains the exported method
+`Parent()`; its other methods stay unexported, so no type outside ygo
+implemented it.
+
+```sh
+go get github.com/reearth/ygo@v1.61.0
+```
+
 ## v1.60.0
 
 **Who is affected: anyone who follows a document's commits in order, to
