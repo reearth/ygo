@@ -420,6 +420,9 @@ func (d *Doc) upgradeRawType(raw *rawType, dst sharedType, name string) {
 	at.cleanFormatting = false
 	for item := at.start; item != nil; item = item.Right {
 		item.Parent = at
+		if ct, ok := item.Content.(*ContentType); ok && ct.Type != nil && ct.Type.parent == &raw.abstractType {
+			ct.Type.parent = at
+		}
 	}
 	if d.store.pending != nil {
 		for _, item := range d.store.pending.items {

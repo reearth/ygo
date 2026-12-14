@@ -18,8 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   apply changed, and which top-level blocks they sit in, without a
   subscription on every node.
   - Unlike Yjs `transaction.changed`, `ChangedTypes` also names types the
-    transaction created or deleted and, with GC off, a deleted type a
-    concurrent remote change still writes into. A type whose own item is
+    transaction created or deleted, and a deleted type a concurrent remote
+    change still writes into until GC collects it (with GC off, or while an
+    `UndoManager` is attached). A type whose own item is
     deleted no longer appears among its `Parent()`'s children or values, which
     is how a caller filters these out.
   - A deleted type keeps its `Parent()` after the garbage collector frees the
@@ -47,7 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read-only peer's, so a lone idle editor or viewer reconnected every 30
   seconds. Now each awareness update the room applies goes to every peer,
   the sender included, as `@hocuspocus/server` and `y-websocket-server` do; a
-  refused or stale update is still echoed to no one. A read-only peer's
+  entry the room refused or found stale is echoed to no one. A read-only peer's
   awareness update still changes nothing and reaches no other peer, and gets
   an empty awareness reply (`01 01 00`). Document updates still skip their
   sender. By @sjawhar (#338).

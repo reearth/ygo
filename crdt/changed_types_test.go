@@ -513,8 +513,9 @@ func TestUnit_ChangedTypes_NamesCreatedAndDeletedTypes(t *testing.T) {
 
 // TestUnit_ChangedTypes_NamesATypeDeletedBeforeAConcurrentWrite pins the third
 // kind of entry Yjs `transaction.changed` leaves out: a type deleted before
-// the transaction that a concurrent remote write still reaches. That needs GC
-// off on the receiver; a collected type takes no writes, as in Yjs. Its own
+// the transaction that a concurrent remote write still reaches before GC
+// collects it, so GC is off on the receiver; a collected type takes no writes,
+// as in Yjs. Its own
 // item is deleted, so it no longer appears among its Parent's children, which
 // is how a caller filters it.
 func TestUnit_ChangedTypes_NamesATypeDeletedBeforeAConcurrentWrite(t *testing.T) {
