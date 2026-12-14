@@ -69,19 +69,25 @@ func newItemView(item *Item, content Content) ItemView {
 // when the update carries it, or carries the origin it is inherited from.
 // GC'd ranges come back as Deleted items holding ContentDeleted.
 func ItemsFromUpdateV1(update []byte) ([]ItemView, DeleteSet, error) {
-	perClient, ds, store, err := buildMergeStore([][]byte{update}, decodeStructsV1)
+	perClient, ds, err := buildMergeStore([][]byte{update}, decodeStructsV1)
 	if err != nil {
 		return nil, DeleteSet{}, err
 	}
-	nested := map[*Item]*Item{}
+	store := &StructStore{clients: perClient}
+	resolved := map[*Item]*Item{}
 	var out []ItemView
 	for _, c := range clientsSorted(perClient) {
 		for _, item := range perClient[c] {
 			v := newItemView(item, item.Content)
-			if v.ParentName == "" && v.ParentID == nil {
-				if src := nestedParentSource(store, item, nested); src != nil {
-					id := *src.parentID
-					v.ParentID = &id
+			if item.Parent == nil && v.ParentID == nil {
+				if src := parentSource(store, item, resolved); src != nil {
+					switch {
+					case src.Parent != nil:
+						v.ParentName = src.Parent.name
+					case src.parentID != nil:
+						id := *src.parentID
+						v.ParentID = &id
+					}
 					if v.ParentSub == nil && src.ParentSub != nil {
 						s := *src.ParentSub
 						v.ParentSub = &s
@@ -94,24 +100,23 @@ func ItemsFromUpdateV1(update []byte) ([]ItemView, DeleteSet, error) {
 	return out, ds, nil
 }
 
-// nestedParentSource follows item's origin chain to the item that carries a
-// nested parent's ID. resolveParents stops at such items because a merge store
-// never resolves a nested container to a type. Results, including misses, are
+// parentSource follows item's origin chain to the item that carries its parent:
+// a named root type or a nested container's ID. Results, including misses, are
 // cached in memo for every item walked, and a chain that revisits an item ends.
-func nestedParentSource(store *StructStore, item *Item, memo map[*Item]*Item) *Item {
+func parentSource(store *StructStore, item *Item, memo map[*Item]*Item) *Item {
 	var chain []*Item
 	seen := map[*Item]bool{}
 	var src *Item
-	for it := item; it != nil; it = parentRef(store, it) {
+	for it := item; it != nil; it = originParentRef(store, it) {
 		if s, ok := memo[it]; ok {
 			src = s
 			break
 		}
-		if it.parentID != nil {
+		if it.Parent != nil || it.parentID != nil {
 			src = it
 			break
 		}
-		if it.Parent != nil || seen[it] {
+		if seen[it] {
 			break
 		}
 		seen[it] = true
@@ -121,6 +126,16 @@ func nestedParentSource(store *StructStore, item *Item, memo map[*Item]*Item) *I
 		memo[it] = src
 	}
 	return src
+}
+
+func originParentRef(store *StructStore, it *Item) *Item {
+	switch {
+	case it.Origin != nil:
+		return store.Find(*it.Origin)
+	case it.OriginRight != nil:
+		return store.Find(*it.OriginRight)
+	}
+	return nil
 }
 
 // Item returns a view of the integrated item containing id. Must not be called
