@@ -307,7 +307,7 @@ func claimXMLNodes(t *abstractType, nodes []xmlNode) {
 			}
 		}
 		if !bt.detached() {
-			panic("crdt: Insert requires a detached node (use NewYXmlElement/NewYXmlText)")
+			panic("crdt: Insert requires a detached node (use NewYXmlElement/NewYXmlText/NewXmlFragmentPrelim)")
 		}
 		switch {
 		case staging && bt.stagedOn == t:

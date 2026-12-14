@@ -35,6 +35,8 @@ package crdt
 // a multi-call build emits what Yjs emits, and reads (Len, Get, Keys, ToJSON)
 // report the staged content before attach.
 //
+// YXmlFragment stages its children the same way, as a YXmlElement does.
+//
 // YText is the exception, and deliberately so: Yjs stages Y.Text as deferred
 // operations (_pending) rather than as content, so YText buffers calls and
 // replays them at attach. Its detached reads are empty until then.
@@ -65,9 +67,8 @@ func NewArrayPrelim() *YArray {
 	return a
 }
 
-// NewXmlFragmentPrelim returns a DETACHED YXmlFragment. Children inserted before it attaches are
-// staged and materialised at attach, as a YXmlElement's are, so a Y.XmlFragment can be nested in a
-// YMap or YArray (a rich-text body inside a map, as y-prosemirror editors embed one).
+// NewXmlFragmentPrelim returns a DETACHED YXmlFragment, to nest in a YMap or
+// YArray (a y-prosemirror body inside a map). Children are staged until attached.
 func NewXmlFragmentPrelim() *YXmlFragment {
 	f := &YXmlFragment{}
 	f.owner = f
@@ -90,7 +91,7 @@ func NewXmlFragmentPrelim() *YXmlFragment {
 func (a *YArray) PushType(txn *Transaction, st sharedType) {
 	bt := st.baseType()
 	if !bt.detached() {
-		panic("crdt: PushType requires a detached type (use NewMapPrelim/NewTextPrelim)")
+		panic("crdt: PushType requires a detached type (use NewMapPrelim/NewArrayPrelim/NewTextPrelim/NewXmlFragmentPrelim)")
 	}
 	if a.detached() {
 		rejectAlreadyStaged(a.prelim, st, "PushType")
@@ -206,7 +207,7 @@ func releaseStaged(v any) {
 func (a *YArray) InsertType(txn *Transaction, index int, st sharedType) {
 	bt := st.baseType()
 	if !bt.detached() {
-		panic("crdt: InsertType requires a detached type (use NewMapPrelim/NewTextPrelim)")
+		panic("crdt: InsertType requires a detached type (use NewMapPrelim/NewArrayPrelim/NewTextPrelim/NewXmlFragmentPrelim)")
 	}
 	if a.detached() {
 		// Splice into the staged content; flushPrelim splits plain-value runs

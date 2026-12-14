@@ -3,6 +3,7 @@ package crdt
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 	"unicode/utf8"
 )
@@ -716,5 +717,90 @@ func TestUnit_NewXmlFragmentPrelim_NestedInMap(t *testing.T) {
 	}
 	if got := read(dst); got != want {
 		t.Fatalf("replayed = %q, want %q", got, want)
+	}
+}
+
+// A fragment pushed or inserted into an array reads back as a live fragment
+// through V1 and V2.
+func TestUnit_NewXmlFragmentPrelim_NestedInArray(t *testing.T) {
+	doc := New()
+	arr := doc.GetArray("bodies")
+	doc.Transact(func(txn *Transaction) {
+		for i, tag := range []string{"a", "b"} {
+			f := NewXmlFragmentPrelim()
+			f.InsertElement(txn, 0, NewYXmlElement(tag))
+			if i == 0 {
+				arr.PushType(txn, f)
+			} else {
+				arr.InsertType(txn, 0, f)
+			}
+		}
+	})
+	read := func(d *Doc) []string {
+		t.Helper()
+		a := d.GetArray("bodies")
+		out := make([]string, 0, a.Len())
+		for i := 0; i < a.Len(); i++ {
+			v := a.Get(i)
+			f, ok := v.(*YXmlFragment)
+			if !ok {
+				t.Fatalf("index %d is %T, want *YXmlFragment", i, v)
+			}
+			out = append(out, f.ToXML())
+		}
+		return out
+	}
+	want := []string{"<b></b>", "<a></a>"}
+	if got := read(doc); !slices.Equal(got, want) {
+		t.Fatalf("live = %q, want %q", got, want)
+	}
+	v1 := New()
+	if err := v1.ApplyUpdate(doc.EncodeStateAsUpdate()); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(v1); !slices.Equal(got, want) {
+		t.Fatalf("V1 replay = %q, want %q", got, want)
+	}
+	v2 := New()
+	if err := ApplyUpdateV2(v2, EncodeStateAsUpdateV2(doc, nil), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(v2); !slices.Equal(got, want) {
+		t.Fatalf("V2 replay = %q, want %q", got, want)
+	}
+}
+
+// A fragment attaches once, whichever family of container claims it first.
+func TestUnit_NewXmlFragmentPrelim_AttachesOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		want  string
+		first func(txn *Transaction, f *YXmlFragment)
+		again func(txn *Transaction, f *YXmlFragment)
+	}{
+		{"two detached maps", "Set",
+			func(txn *Transaction, f *YXmlFragment) { NewMapPrelim().Set(txn, "k", f) },
+			func(txn *Transaction, f *YXmlFragment) { NewMapPrelim().Set(txn, "k", f) }},
+		{"detached map then detached array", "PushType",
+			func(txn *Transaction, f *YXmlFragment) { NewMapPrelim().Set(txn, "k", f) },
+			func(txn *Transaction, f *YXmlFragment) { NewArrayPrelim().PushType(txn, f) }},
+		{"detached element then detached map", "staged on another container",
+			func(txn *Transaction, f *YXmlFragment) { NewYXmlElement("p").Insert(txn, 0, f) },
+			func(txn *Transaction, f *YXmlFragment) { NewMapPrelim().Set(txn, "k", f) }},
+		{"detached map then attached fragment", "staged on another parent",
+			func(txn *Transaction, f *YXmlFragment) { NewMapPrelim().Set(txn, "k", f) },
+			func(txn *Transaction, f *YXmlFragment) { txn.GetXmlFragment("x").Insert(txn, 0, f) }},
+		{"attached map then attached array", "requires a detached type",
+			func(txn *Transaction, f *YXmlFragment) { txn.GetMap("m").Set(txn, "k", f) },
+			func(txn *Transaction, f *YXmlFragment) { txn.GetArray("a").PushType(txn, f) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := newTestDoc(1)
+			f := NewXmlFragmentPrelim()
+			doc.Transact(func(txn *Transaction) {
+				tc.first(txn, f)
+				mustPanicContaining(t, tc.want, func() { tc.again(txn, f) })
+			})
+		})
 	}
 }

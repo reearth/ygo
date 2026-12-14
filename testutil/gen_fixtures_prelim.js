@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Generates cross-language conformance fixtures for PRELIM construction of the
- * core types (Y.Map / Y.Text / Y.Array), from the Yjs reference implementation
+ * core types (Y.Map / Y.Text / Y.Array / Y.XmlFragment), from the Yjs reference implementation
  * (yjs@13.6.x).
  *
  * Usage:
