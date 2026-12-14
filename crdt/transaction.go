@@ -112,10 +112,11 @@ func (t *Transaction) Ctx() context.Context {
 // Unlike the keys of Yjs `transaction.changed`, it also names types the
 // transaction created or deleted, and a deleted type a concurrent remote change
 // still writes into until GC collects it (GC off or an UndoManager defers
-// that). To keep only live types that existed before the transaction, drop
-// entries no longer among their Parent's children or values. It never names an
-// internal placeholder (a root not yet opened by name, or a nested type of an
-// unknown class).
+// that). A deleted type is no longer among its Parent's children or values,
+// which is how a caller drops those; a created type is, so leaving those out
+// needs the caller to know what existed before. It never names an internal
+// placeholder (a root not yet opened by name, or a nested type of an unknown
+// class).
 //
 // It reads only the committed transaction, so it is safe in OnAfterTransaction;
 // see Parent for walking from an entry. Each call returns a new slice.

@@ -158,8 +158,8 @@ func (t *abstractType) Parent() SharedType {
 	if p == nil {
 		return nil
 	}
-	if _, ok := p.owner.(*rawType); ok {
-		return nil
+	if r, ok := p.owner.(*rawType); ok {
+		return r.upgraded
 	}
 	return p.owner
 }

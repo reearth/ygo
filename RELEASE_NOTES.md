@@ -16,8 +16,8 @@ ProseMirror document an update touched.
 - **`(*Transaction).ChangedTypes()`** returns each shared type an item was
   integrated into or deleted from, once, in the order they first changed. It
   also names types the transaction created or deleted, which Yjs
-  `transaction.changed` leaves out; drop entries no longer among their
-  `Parent()`'s children or values to keep only live, pre-existing types.
+  `transaction.changed` leaves out. A deleted type is no longer among its
+  `Parent()`'s children or values, which is how a caller drops those.
 - **`Parent()`**, on every shared type and on `SharedType`, returns the
   containing type as Yjs `type.parent` does. A deleted type keeps it after
   garbage collection.

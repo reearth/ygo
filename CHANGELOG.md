@@ -20,9 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Unlike Yjs `transaction.changed`, `ChangedTypes` also names types the
     transaction created or deleted, and a deleted type a concurrent remote
     change still writes into until GC collects it (with GC off, or while an
-    `UndoManager` is attached). A type whose own item is
-    deleted no longer appears among its `Parent()`'s children or values, which
-    is how a caller filters these out.
+    `UndoManager` is attached). A deleted type no longer appears among its
+    `Parent()`'s children or values, which is how a caller drops those; a
+    created type does, so leaving those out needs the caller to know what
+    existed before.
   - A deleted type keeps its `Parent()` after the garbage collector frees the
     subtree, including inside the transaction that deleted it.
   - Neither names an internal placeholder (a root not yet opened by name, or a

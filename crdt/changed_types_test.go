@@ -860,3 +860,44 @@ func TestUnit_ChangedTypes_FirstChangedOrder(t *testing.T) {
 		}
 	}
 }
+
+// TestUnit_ChangedTypes_ParentOfAbsorbedRootChildAfterOpen: a type under an
+// unopened root whose item GC merged into its neighbour, so opening the root
+// cannot reach it, still names the opened root.
+func TestUnit_ChangedTypes_ParentOfAbsorbedRootChildAfterOpen(t *testing.T) {
+	w := New(WithClientID(1))
+	wFrag := w.GetXmlFragment("f")
+	r := New(WithClientID(2))
+	var changed []SharedType
+	r.OnAfterTransaction(func(txn *Transaction) { changed = txn.ChangedTypes() })
+	w.Transact(func(txn *Transaction) {
+		a, b := NewYXmlElement("a"), NewYXmlElement("b")
+		wFrag.InsertElement(txn, 0, a)
+		wFrag.InsertElement(txn, 1, b)
+		b.SetAttributeValue(txn, "k", "v")
+	})
+	if err := ApplyUpdateV1(r, EncodeStateAsUpdateV1(w, nil), nil); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	var rB *YXmlElement
+	for _, c := range changed {
+		if e, ok := c.(*YXmlElement); ok && e.NodeName == "b" {
+			rB = e
+		}
+	}
+	if rB == nil {
+		t.Fatalf("ChangedTypes %v misses <b>", changed)
+	}
+	sv := r.StateVector()
+	w.Transact(func(txn *Transaction) { wFrag.Delete(txn, 0, 2) })
+	if err := ApplyUpdateV1(r, EncodeStateAsUpdateV1(w, sv), nil); err != nil {
+		t.Fatalf("delete apply: %v", err)
+	}
+	if p := rB.Parent(); p != nil {
+		t.Fatalf("before open: Parent() = %T, want nil", p)
+	}
+	frag := r.GetXmlFragment("f")
+	if p := rB.Parent(); p != SharedType(frag) {
+		t.Fatalf("after open: Parent() = %T, want the fragment", p)
+	}
+}
