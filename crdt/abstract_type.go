@@ -8,15 +8,6 @@ package crdt
 // ygo's own types can satisfy it — external code can pass and hold values, but
 // not implement it. It is a type alias for the internal sharedType, so
 // existing in-package call sites are unaffected.
-//
-// Parent returns the type that contains this one, or nil for a root, a
-// detached type, or a type whose container is a root not yet opened by name
-// or a type of a class ygo does not know. It does not take the document lock.
-// Walking it inside a Transact callback is safe. OnAfterTransaction observers
-// run after the transaction released the lock, so walking Parent there, or
-// anywhere else outside a Transact callback, races any other goroutine
-// writing the document; it is safe there only in a document no other
-// goroutine writes, for example a copy one goroutine applies updates to.
 type SharedType = sharedType
 
 // sharedType is implemented by every exported CRDT type (YArray, YMap, YText).
@@ -32,9 +23,7 @@ type sharedType interface {
 	// This pattern eliminates the data race between concurrent Observe() calls
 	// and the observer fire loop (N-C1).
 	prepareFire(txn *Transaction, keysChanged map[string]struct{}) func()
-	// Parent returns the shared type that contains this one (see SharedType
-	// and abstractType.Parent, also for the locking rules). Exported so it can
-	// be called on a SharedType value.
+	// Parent returns the containing type; see abstractType.Parent.
 	Parent() SharedType
 }
 
@@ -55,6 +44,7 @@ type abstractType struct {
 	itemMap map[string]*Item // last live item per key; non-nil only for map-based types
 	length  int              // logical length (non-deleted, countable items only)
 	item    *Item            // the Item containing this type when nested
+	parent  *abstractType    // item.Parent at integration; GC clears item.Parent, not this
 	owner   sharedType       // back-pointer to the concrete wrapper
 	name    string           // root type name; used during V1 update encoding
 
@@ -150,35 +140,28 @@ func (t *abstractType) detached() bool {
 	return t.item == nil && t.name == ""
 }
 
-// Parent returns the shared type that contains this one: the YXmlElement a
-// YXmlText is a child of, the YMap a nested YArray is a value of, and so on.
-// It returns nil for a root type (Doc.GetXmlFragment, Doc.GetMap, …), for a
-// detached type that is not yet inserted into a document, and for a type
-// whose container ygo holds as an internal placeholder: a root nobody has
-// opened by name yet, or a nested type of a class ygo does not know (a Yjs
-// YXmlHook, say). Once that root is opened by name, Parent returns the type
-// its Get* returned. Otherwise it matches Yjs `type.parent`. A Parent walk
-// ends at nil: past a root, or below a placeholder.
+// Parent returns the shared type that contains this one, as Yjs `type.parent`
+// does: the YXmlElement a YXmlText is a child of, the YMap a nested YArray is a
+// value of. It returns nil for a root, a detached type, and a type whose
+// container is an internal placeholder (a root not yet opened by name, or a
+// nested type of an unknown class); once that root is opened, it returns the
+// type Get* returned. A deleted type keeps its container, also after GC.
 //
-// The container link is set when the type is integrated and never cleared:
-// a type deleted from the document, also one whose container item the
-// garbage collector has since freed, still returns the type it was deleted
-// from.
-//
-// Parent does not take the document lock. Walking it inside a Transact
-// callback is safe. OnAfterTransaction observers run after the transaction
-// released the lock, so walking Parent there, or anywhere else outside a
-// Transact callback, races any other goroutine writing the document; it is
-// safe there only in a document no other goroutine writes, for example a copy
-// one goroutine applies updates to.
+// Parent does not take the document lock: walking it outside a Transact
+// callback, including in OnAfterTransaction, races any other goroutine that
+// writes the document.
 func (t *abstractType) Parent() SharedType {
-	if t.item == nil || t.item.Parent == nil {
+	p := t.parent
+	if t.item != nil && t.item.Parent != nil {
+		p = t.item.Parent
+	}
+	if p == nil {
 		return nil
 	}
-	if _, ok := t.item.Parent.owner.(*rawType); ok {
+	if _, ok := p.owner.(*rawType); ok {
 		return nil
 	}
-	return t.item.Parent.owner
+	return p.owner
 }
 
 // firstLiveFromStart returns the first non-deleted item reachable from t.start
