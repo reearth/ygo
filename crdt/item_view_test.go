@@ -238,3 +238,100 @@ func TestUnit_Doc_Item_Neighbours(t *testing.T) {
 		assert.Nil(t, v.Right)
 	}
 }
+
+func TestUnit_ItemsFromUpdateV1_DeletedFlag(t *testing.T) {
+	for _, gc := range []bool{false, true} {
+		d := New(WithClientID(1), WithGC(gc))
+		txt := d.GetText("t")
+		d.Transact(func(tx *Transaction) { txt.Insert(tx, 0, "hello", nil) })
+		d.Transact(func(tx *Transaction) { txt.Delete(tx, 1, 3) })
+
+		views, _, err := ItemsFromUpdateV1(d.EncodeStateAsUpdate())
+		require.NoError(t, err)
+		for clock := uint64(0); clock < 5; clock++ {
+			var covered *ItemView
+			for i := range views {
+				v := &views[i]
+				if v.ID.Clock <= clock && clock < v.ID.Clock+v.Length {
+					covered = v
+					break
+				}
+			}
+			require.NotNil(t, covered, "clock %d", clock)
+			if clock == 0 || clock == 4 {
+				assert.False(t, covered.Deleted, "clock %d", clock)
+			} else {
+				assert.True(t, covered.Deleted, "clock %d", clock)
+			}
+		}
+	}
+}
+
+func TestUnit_ItemsFromUpdateV1_RightOriginFallback(t *testing.T) {
+	c1 := New(WithClientID(1))
+	t1 := c1.GetText("t")
+	c1.Transact(func(tx *Transaction) { t1.Insert(tx, 0, "a", nil) })
+	u1 := c1.EncodeStateAsUpdate()
+
+	c2 := New(WithClientID(2))
+	t2 := c2.GetText("t")
+	c2.Transact(func(tx *Transaction) { t2.Insert(tx, 0, "R", nil) })
+	u2 := c2.EncodeStateAsUpdate()
+
+	c3 := New(WithClientID(3))
+	require.NoError(t, ApplyUpdateV1(c3, u1, nil))
+	require.NoError(t, ApplyUpdateV1(c3, u2, nil))
+	t3 := c3.GetText("t")
+	require.Equal(t, "aR", t3.ToString())
+	c3.Transact(func(tx *Transaction) { t3.Insert(tx, 1, "X", nil) })
+	require.Equal(t, "aXR", t3.ToString())
+
+	merged, err := MergeUpdatesV1(u2, c3.EncodeStateAsUpdate())
+	require.NoError(t, err)
+	views, _, err := ItemsFromUpdateV1(merged)
+	require.NoError(t, err)
+	for _, v := range views {
+		if v.ID.Client == 3 {
+			assert.Equal(t, "t", v.ParentName)
+		}
+	}
+}
+
+func TestUnit_Doc_Item_NestedAndSubdocContent(t *testing.T) {
+	d := New(WithClientID(1))
+	arr := d.GetArray("a")
+	sub := New(WithClientID(99))
+	subTxt := sub.GetText("s")
+	sub.Transact(func(tx *Transaction) { subTxt.Insert(tx, 0, "subdoc text", nil) })
+
+	d.Transact(func(tx *Transaction) {
+		arr.PushType(tx, NewMapPrelim())
+	})
+	m := arr.Get(0).(*YMap)
+	d.Transact(func(tx *Transaction) {
+		m.Set(tx, "k", "v")
+		m.Set(tx, "sub", sub)
+	})
+
+	v0, ok := d.Item(ID{Client: 1, Clock: 0})
+	require.True(t, ok)
+	ct, ok := v0.Content.(*ContentType)
+	require.True(t, ok)
+	got, ok := ct.Type.owner.(*YMap).Get("k")
+	require.True(t, ok)
+	assert.Equal(t, "v", got)
+
+	var v1 ItemView
+	for clock := uint64(1); clock < 10; clock++ {
+		candidate, found := d.Item(ID{Client: 1, Clock: clock})
+		if found {
+			if _, isDoc := candidate.Content.(*ContentDoc); isDoc {
+				v1 = candidate
+				break
+			}
+		}
+	}
+	require.NotNil(t, v1.Content)
+	cd := v1.Content.(*ContentDoc)
+	assert.Equal(t, "subdoc text", cd.Doc.GetText("s").ToString())
+}

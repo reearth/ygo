@@ -25,10 +25,11 @@ type ItemView struct {
 }
 
 func newItemView(item *Item, content Content) ItemView {
+	_, isTombstone := item.Content.(*ContentDeleted)
 	v := ItemView{
 		ID:      item.ID,
 		Length:  uint64(item.Content.Len()),
-		Deleted: item.Deleted,
+		Deleted: item.Deleted || isTombstone,
 		Content: content,
 	}
 	if item.Origin != nil {
@@ -79,6 +80,9 @@ func ItemsFromUpdateV1(update []byte) ([]ItemView, DeleteSet, error) {
 	for _, c := range clientsSorted(perClient) {
 		for _, item := range perClient[c] {
 			v := newItemView(item, item.Content)
+			if ds.IsDeleted(item.ID) {
+				v.Deleted = true
+			}
 			if item.Parent == nil && v.ParentID == nil {
 				if src := parentSource(store, item, resolved); src != nil {
 					switch {
@@ -129,13 +133,28 @@ func parentSource(store *StructStore, item *Item, memo map[*Item]*Item) *Item {
 }
 
 func originParentRef(store *StructStore, it *Item) *Item {
-	switch {
-	case it.Origin != nil:
-		return store.Find(*it.Origin)
-	case it.OriginRight != nil:
+	if it.Origin != nil {
+		if ref := store.Find(*it.Origin); ref != nil {
+			return ref
+		}
+	}
+	if it.OriginRight != nil {
 		return store.Find(*it.OriginRight)
 	}
 	return nil
+}
+
+// viewContentCopy keeps the type or document a wrapper points at: Copy makes
+// empty ones for re-insertion, whereas a read-only view inspects the original.
+func viewContentCopy(c Content) Content {
+	switch v := c.(type) {
+	case *ContentType:
+		return &ContentType{Type: v.Type}
+	case *ContentDoc:
+		return &ContentDoc{Doc: v.Doc}
+	default:
+		return c.Copy()
+	}
 }
 
 // Item returns a view of the integrated item containing id. Must not be called
@@ -147,7 +166,7 @@ func (d *Doc) Item(id ID) (ItemView, bool) {
 	if item == nil {
 		return ItemView{}, false
 	}
-	return newItemView(item, item.Content.Copy()), true
+	return newItemView(item, viewContentCopy(item.Content)), true
 }
 
 // IndexOf returns the rendered index of id within its parent type. It reports
