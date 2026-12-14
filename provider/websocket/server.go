@@ -816,8 +816,8 @@ func (s *Server) markIdleIfEmpty(r *room) {
 // here in a backward-compatible way.
 type ConnectionConfig struct {
 	// ReadOnly makes the peer receive broadcasts while its sync and awareness
-	// updates neither change the room nor reach other peers, and its awareness
-	// update gets an empty response.
+	// updates neither change the room nor reach other peers, and each awareness
+	// update it sends gets an empty response.
 	ReadOnly bool
 
 	// Identity is whatever the embedder uses to name who opened the

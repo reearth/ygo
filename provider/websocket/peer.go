@@ -50,8 +50,8 @@ type peer struct {
 	disconnectOnce sync.Once
 }
 
-// readOnlyAwarenessResponse is an awareness frame with no client states that
-// keeps a read-only Hocuspocus provider connected without queuing its payload.
+// readOnlyAwarenessResponse is an awareness update with no entries, sent so a
+// read-only client's provider stays connected.
 var readOnlyAwarenessResponse = [...]byte{byte(msgAwareness), 1, 0}
 
 // handleMessage decodes the outer message type and dispatches accordingly.
