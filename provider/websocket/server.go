@@ -815,9 +815,9 @@ func (s *Server) markIdleIfEmpty(r *room) {
 // Server.Authorize (issue #59). Additional per-connection settings can be added
 // here in a backward-compatible way.
 type ConnectionConfig struct {
-	// ReadOnly, when true, makes the peer read-only: it receives document and
-	// awareness broadcasts but its inbound writes are dropped server-side. See
-	// Server.Authorize for the exact semantics.
+	// ReadOnly makes the peer receive broadcasts while its sync and awareness
+	// updates neither change the room nor reach other peers, and its awareness
+	// update gets an empty response.
 	ReadOnly bool
 
 	// Identity is whatever the embedder uses to name who opened the
@@ -948,15 +948,12 @@ type Server struct {
 	// cannot be auto-detected on one endpoint.
 	HocuspocusFraming bool
 
-	// Authorize, if non-nil, is the richer alternative to AuthFunc: it both
-	// accepts/rejects the connection (second return value; false → 401) and
-	// returns a ConnectionConfig describing the accepted connection — notably
-	// whether it is read-only (issue #59). When Authorize is set it takes
-	// precedence over AuthFunc. A read-only peer receives document and awareness
-	// broadcasts but its inbound writes (SyncStep2/Update and awareness updates)
-	// are dropped; it can still request state (SyncStep1 is answered) and query
-	// awareness. Stateless signals are not gated by read-only. The returned
-	// Identity reaches OnPeerUpdate with each update the connection sends.
+	// Authorize, if non-nil, takes precedence over AuthFunc and accepts or
+	// rejects the connection (false → 401) while returning its ConnectionConfig,
+	// such as whether it is read-only. A read-only peer still gets its SyncStep1
+	// answered and can query awareness, and read-only does not gate stateless
+	// signals. The returned Identity reaches OnPeerUpdate with each update the
+	// connection sends.
 	Authorize func(r *http.Request) (ConnectionConfig, bool)
 
 	// AllowedOrigins is the list of origins permitted to open WebSocket
