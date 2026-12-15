@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -50,6 +51,7 @@ type peer struct {
 	identity          any           // ConnectionConfig.Identity, handed to OnPeerUpdate; set and read on the read loop
 	hocuspocusFraming bool          // #104: docName-prefixed framing for this connection
 	inputClosed       atomic.Bool   // set before the server closes, or starts to close, the connection while the read loop runs; the read loop drops input from then on
+	applyMu           sync.Mutex    // held across an update's apply to the room, which is refused once inputClosed is set
 	// ctx is the request context ServeHTTP served this connection on, which
 	// Server.OnTokenAuthContext receives; closeConn and ServeHTTP's return
 	// cancel it.
@@ -292,12 +294,31 @@ func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 	p.sendSyncStatus(true)
 }
 
+// errInputClosed refuses an update from a peer the server is closing.
+var errInputClosed = errors.New("ygo/websocket: peer input closed")
+
+// stopApplies refuses the peers' later updates and waits for any being applied.
+func stopApplies(peers []*peer) {
+	for _, p := range peers {
+		p.inputClosed.Store(true)
+	}
+	for _, p := range peers {
+		p.applyMu.Lock()
+		p.applyMu.Unlock() //nolint:staticcheck // a barrier: the apply holding it has finished
+	}
+}
+
 // applyToRoom applies update to the room's document and reports whether the
 // room already held all of it. ApplyUpdateV1 integrates item by item, so an
 // update that overflows MaxPendingItems can leave part of itself in the room;
 // when it fails, applyToRoom broadcasts that part, and only that part, to the
 // room's other peers.
 func (p *peer) applyToRoom(update []byte) (bool, error) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	if p.inputClosed.Load() {
+		return false, errInputClosed
+	}
 	landed, held, err := crdt.ApplyUpdateV1Held(p.room.doc, update, p)
 	if err != nil && landed != nil {
 		p.broadcastSync(ygsync.EncodeUpdate(landed))

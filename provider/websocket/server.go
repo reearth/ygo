@@ -2066,8 +2066,9 @@ func (s *Server) endReap(rm *room, done bool) (again bool) {
 }
 
 // retireLocked holds back loads of name until retireDone, for rm just removed
-// from s.rooms with peers that may still commit; s.rmu must be held. Other
-// evictions need no hold: their re-check finds nothing left to store.
+// from s.rooms with updates still to store; s.rmu must be held. Other
+// evictions need no hold: they keep the room when a flush fails, and their
+// re-check finds nothing left to store.
 func (s *Server) retireLocked(name string, rm *room) {
 	if rm.persistDone == nil {
 		return
@@ -2079,8 +2080,8 @@ func (s *Server) retireLocked(name string, rm *room) {
 	s.retiring[name] = rm
 }
 
-// retireDone releases the loads retireLocked held back, once rm's peers are
-// gone and its worker has exited.
+// retireDone releases the loads retireLocked held back, once rm's peers can no
+// longer commit and its worker has exited.
 func (s *Server) retireDone(name string, rm *room) {
 	if rm.retired == nil {
 		return
@@ -2116,12 +2117,7 @@ func (s *Server) retireDone(name string, rm *room) {
 // leak that administrative CloseRoom cannot even clear (#182 follow-up).
 func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 	if r.after != nil {
-		select {
-		case <-r.after:
-		case <-ctx.Done():
-			s.failRoomLoad(r, name, ctx.Err())
-			return
-		}
+		<-r.after // bounded like LoadDoc: an apply in flight and the worker's exit
 	}
 	loadErr := s.loadRoomDoc(r, name)
 	// #60 — fire OnLoadDocument AFTER persistence bootstrap but BEFORE the

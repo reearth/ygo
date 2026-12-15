@@ -486,7 +486,9 @@ func encodeBroadcastWire(update []byte) []byte {
 //   - force=true:  closes each peer connection, dropping input its read loop
 //     has not handled, and waits for its read loop to exit, then deletes the
 //     room. A peer that joins while CloseRoom runs is closed the same way
-//     before the CloseRoom call that deletes the room returns. A closed
+//     before the CloseRoom call that deletes the room returns, and a load of
+//     the room meanwhile waits until the edits it sent before the delete are
+//     stored. A closed
 //     peer's disconnect handler, and so OnLastPeer, can still be running when
 //     CloseRoom returns.
 //
@@ -665,12 +667,15 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	// joined meanwhile keeps the room open below, and its worker keeps running.
 	// A caller that left during a flush may have committed after it, so the
 	// close flushes again while the epoch moves.
+	var flushFailed bool
 	for pass := 1; ; pass++ {
+		flushFailed = false
 		if rm.flushReq != nil {
 			ack := make(chan bool, 1)
 			select {
 			case rm.flushReq <- ack:
 				if !<-ack {
+					flushFailed = true
 					s.log().Warn("CloseRoom flush did not fully persist", "room", name)
 				}
 			case <-rm.persistDone:
@@ -726,7 +731,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	}
 	latePeers, lateDones := peerHandles(rm)
 	delete(s.rooms, name)
-	if len(latePeers) > 0 {
+	if len(latePeers) > 0 || flushFailed {
 		s.retireLocked(name, rm)
 	}
 	if rm.persistStop != nil {
@@ -740,12 +745,14 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	rm.mu.Unlock()
 	s.rmu.Unlock()
 
-	closePeerConns(latePeers, lateDones)
-
+	// The reload waits for the late peers' applies, not their read loops, so a
+	// hook on one of them can Apply the room.
+	stopApplies(latePeers)
 	if rm.persistDone != nil {
 		<-rm.persistDone
 	}
 	s.retireDone(name, rm)
+	closePeerConns(latePeers, lateDones)
 
 	// #60 — Fire OnUnloadDocument after locks are released and the
 	// persistence drain finished. (CloseRoom does not have its own

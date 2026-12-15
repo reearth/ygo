@@ -18,11 +18,11 @@ import (
 )
 
 // logStore keeps every stored update and loads their merge; onStore, when set,
-// runs before an update is kept and onLoad before a load.
+// runs before an update is kept and can refuse it, and onLoad runs before a load.
 type logStore struct {
 	mu      sync.Mutex
 	updates [][]byte
-	onStore func()
+	onStore func() error
 	onLoad  func()
 }
 
@@ -46,12 +46,20 @@ func (l *logStore) StoreUpdate(_ string, update []byte) error {
 	f := l.onStore
 	l.mu.Unlock()
 	if f != nil {
-		f()
+		if err := f(); err != nil {
+			return err
+		}
 	}
 	l.mu.Lock()
 	l.updates = append(l.updates, append([]byte(nil), update...))
 	l.mu.Unlock()
 	return nil
+}
+
+func (l *logStore) setOnStore(f func() error) {
+	l.mu.Lock()
+	l.onStore = f
+	l.mu.Unlock()
 }
 
 // holdNextStore holds the next StoreUpdate until release, which the test's
@@ -62,55 +70,59 @@ func (l *logStore) holdNextStore(t *testing.T) (storing <-chan struct{}, release
 	var once sync.Once
 	release = func() { once.Do(func() { close(held) }) }
 	t.Cleanup(release)
-	l.mu.Lock()
-	l.onStore = func() {
-		l.mu.Lock()
-		l.onStore = nil
-		l.mu.Unlock()
+	l.setOnStore(func() error {
+		l.setOnStore(nil)
 		close(started)
 		<-held
-	}
-	l.mu.Unlock()
+		return nil
+	})
 	return started, release
 }
 
-// lateEditAtForceClose force-closes a room while a peer that joined during
-// the close's flush commits an edit, and holds the old worker's exit flush,
-// which stores that edit, until releaseExit; closed reports the close.
-func lateEditAtForceClose(t *testing.T) (s *Server, store *logStore, rm *room, releaseExit func(), closed <-chan error) {
+// loadedBefore reports, once release has run, whether a load read the store
+// before it.
+func (l *logStore) loadedBefore() (release func(), early func() bool) {
+	var released, loadedEarly atomic.Bool
+	l.mu.Lock()
+	l.onLoad = func() { loadedEarly.Store(loadedEarly.Load() || !released.Load()) }
+	l.mu.Unlock()
+	return func() { released.Store(true) }, loadedEarly.Load
+}
+
+func newLogServer(t *testing.T, configure func(*Server)) (*Server, *logStore, string) {
 	t.Helper()
-	store = &logStore{}
-	s = NewServerWithPersistence(store)
+	store := &logStore{}
+	s := NewServerWithPersistence(store)
 	s.PersistCoalesceWindow = time.Hour
 	s.PersistCoalesceMaxWait = time.Hour
+	if configure != nil {
+		configure(s)
+	}
 	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 	ts := httptest.NewServer(s)
 	t.Cleanup(ts.Close)
+	return s, store, "ws" + strings.TrimPrefix(ts.URL, "http") + "/r"
+}
 
-	writeAndLeave(t, s, "r", "a")
+func residentRoom(s *Server, name string) *room {
 	s.rmu.RLock()
-	rm = s.rooms["r"]
-	s.rmu.RUnlock()
+	defer s.rmu.RUnlock()
+	return s.rooms[name]
+}
 
-	flushing, releaseFlush := store.holdNextStore(t)
-	done := make(chan error, 1)
-	go func() { done <- s.CloseRoom("r", true) }()
-	awaitStore(t, flushing)
-
-	c, _, err := gws.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/r", nil)
+// dialAndEdit joins url as a new client and sends it an insert of text.
+func dialAndEdit(t *testing.T, url, text string, client crdt.ClientID) *gws.Conn {
+	t.Helper()
+	c, _, err := gws.DefaultDialer.Dial(url, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
-	require.True(t, waitFor(func() bool { return peerCount(s, "r") == 1 }), "the late peer never registered")
-	d := crdt.New(crdt.WithClientID(1000))
-	txt := d.GetText("t")
-	d.Transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, "b", nil) })
-	require.NoError(t, c.WriteMessage(gws.BinaryMessage, encodeBroadcastWire(crdt.EncodeStateAsUpdateV1(d, nil))))
-	require.True(t, waitFor(func() bool { return len(rm.doc.GetText("t").ToString()) == 2 }), "the late peer's edit never applied")
-
-	exiting, releaseExit := store.holdNextStore(t)
-	releaseFlush()
-	awaitStore(t, exiting)
-	return s, store, rm, releaseExit, done
+	if text != "" {
+		d := crdt.New(crdt.WithClientID(client))
+		txt := d.GetText("t")
+		d.Transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, text, nil) })
+		require.NoError(t, c.WriteMessage(gws.BinaryMessage, encodeBroadcastWire(crdt.EncodeStateAsUpdateV1(d, nil))))
+	}
+	return c
 }
 
 // readRoom returns the room's text through Apply, which loads it if needed.
@@ -125,13 +137,39 @@ func readRoom(ctx context.Context, s *Server, name string) (string, error) {
 	return got, err
 }
 
-func requireClosed(t *testing.T, closed <-chan error) {
+type readResult struct {
+	text string
+	err  error
+}
+
+func readRoomAsync(s *Server, name string) <-chan readResult {
+	ch := make(chan readResult, 1)
+	go func() {
+		text, err := readRoom(context.Background(), s, name)
+		ch <- readResult{text, err}
+	}()
+	return ch
+}
+
+// awaitReloadStarted waits for a placeholder that replaces old.
+func awaitReloadStarted(t *testing.T, s *Server, old *room) {
+	t.Helper()
+	require.True(t, waitFor(func() bool {
+		cur := residentRoom(s, "r")
+		return cur != nil && cur != old
+	}), "the reload never started")
+	time.Sleep(20 * time.Millisecond) // room for an unguarded load to run early
+}
+
+func awaitResult[T any](t *testing.T, ch <-chan T, what string) T {
 	t.Helper()
 	select {
-	case err := <-closed:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the force close never returned")
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s never finished", what)
+		var zero T
+		return zero
 	}
 }
 
@@ -139,64 +177,239 @@ func requireClosed(t *testing.T, closed <-chan error) {
 // still has an edit on its way to the store. A reload of the room in that
 // window loads only once the old room has stored it.
 func TestCloseRoom_Force_ReloadWaitsForLatePeerEdit(t *testing.T) {
-	s, store, rm, releaseExit, closed := lateEditAtForceClose(t)
-	var exitDone, loadedEarly atomic.Bool
-	store.mu.Lock()
-	store.onLoad = func() { loadedEarly.Store(!exitDone.Load()) }
-	store.mu.Unlock()
+	s, store, url := newLogServer(t, nil)
+	writeAndLeave(t, s, "r", "a")
+	rm := residentRoom(s, "r")
 
-	type result struct {
-		text string
-		err  error
-	}
-	reloaded := make(chan result, 1)
-	go func() {
-		text, err := readRoom(context.Background(), s, "r")
-		reloaded <- result{text, err}
-	}()
-	require.True(t, waitFor(func() bool {
-		s.rmu.RLock()
-		defer s.rmu.RUnlock()
-		cur, ok := s.rooms["r"]
-		return ok && cur != rm
-	}), "the reload never started")
-	time.Sleep(20 * time.Millisecond) // room for an unguarded load to run early
+	flushing, releaseFlush := store.holdNextStore(t)
+	closed := make(chan error, 1)
+	go func() { closed <- s.CloseRoom("r", true) }()
+	awaitStore(t, flushing)
 
-	exitDone.Store(true)
+	dialAndEdit(t, url, "b", 1000)
+	require.True(t, waitFor(func() bool { return len(rm.doc.GetText("t").ToString()) == 2 }), "the late peer's edit never applied")
+
+	// The old worker's exit flush stores b; hold it while the room reloads.
+	exiting, releaseExit := store.holdNextStore(t)
+	releaseFlush()
+	awaitStore(t, exiting)
+	exitDone, loadedEarly := store.loadedBefore()
+	reloaded := readRoomAsync(s, "r")
+	awaitReloadStarted(t, s, rm)
+
+	exitDone()
 	releaseExit()
-	requireClosed(t, closed)
-	select {
-	case got := <-reloaded:
-		require.NoError(t, got.err)
-		assert.False(t, loadedEarly.Load(), "the reload read the store before the old room stored its last edit")
-		assert.Equal(t, rm.doc.GetText("t").ToString(), got.text, "the reloaded room lost the late peer's edit")
-	case <-time.After(5 * time.Second):
-		t.Fatal("the reload never finished")
+	require.NoError(t, awaitResult(t, closed, "the force close"))
+	got := awaitResult(t, reloaded, "the reload")
+	require.NoError(t, got.err)
+	assert.False(t, loadedEarly(), "the reload read the store before the old room stored its last edit")
+	assert.Equal(t, rm.doc.GetText("t").ToString(), got.text, "the reloaded room lost the late peer's edit")
+}
+
+// A close whose flush failed deletes the room with the batch still to store,
+// which the old worker retries as it exits; a reload waits for that retry.
+func TestCloseRoom_ReloadWaitsForFailedFlushRetry(t *testing.T) {
+	s, store, _ := newLogServer(t, nil)
+	writeAndLeave(t, s, "r", "a")
+	rm := residentRoom(s, "r")
+
+	started, held := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	releaseExit := func() { releaseOnce.Do(func() { close(held) }) }
+	t.Cleanup(releaseExit)
+	var calls atomic.Int32
+	store.setOnStore(func() error {
+		switch calls.Add(1) {
+		case 1:
+			return errors.New("store unavailable")
+		case 2:
+			close(started)
+			<-held
+		}
+		return nil
+	})
+	closed := make(chan error, 1)
+	go func() { closed <- s.CloseRoom("r", false) }()
+	awaitStore(t, started)
+	exitDone, loadedEarly := store.loadedBefore()
+	reloaded := readRoomAsync(s, "r")
+	awaitReloadStarted(t, s, rm)
+
+	exitDone()
+	releaseExit()
+	require.NoError(t, awaitResult(t, closed, "the close"))
+	got := awaitResult(t, reloaded, "the reload")
+	require.NoError(t, got.err)
+	assert.False(t, loadedEarly(), "the reload read the store before the old room retried its failed flush")
+	assert.Equal(t, "a", got.text)
+}
+
+// A hook running on a late peer's connection can Apply its own room after a
+// force close deleted it: the reload does not wait for that connection to end.
+func TestCloseRoom_Force_LatePeerHookCanApplyItsRoom(t *testing.T) {
+	for _, hookName := range []string{"OnPeerUpdate", "OnFirstPeer"} {
+		t.Run(hookName, func(t *testing.T) {
+			var (
+				old     atomic.Pointer[room]
+				srv     atomic.Pointer[Server]
+				applied = make(chan struct{})
+				result  = make(chan readResult, 1)
+			)
+			// applyAfterDelete waits for the force close to delete the room,
+			// then reads it through Apply, which loads a new one.
+			applyAfterDelete := func() {
+				s := srv.Load()
+				if !waitFor(func() bool { return residentRoom(s, "r") != old.Load() }) {
+					result <- readResult{err: errors.New("the room was never deleted")}
+					return
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				text, err := readRoom(ctx, s, "r")
+				result <- readResult{text, err}
+			}
+			s, store, url := newLogServer(t, func(s *Server) {
+				switch hookName {
+				case "OnPeerUpdate":
+					s.OnPeerUpdate = func(_ PeerUpdateInfo, apply func() error) error {
+						err := apply()
+						close(applied)
+						applyAfterDelete()
+						return err
+					}
+				case "OnFirstPeer":
+					s.OnFirstPeer = func(context.Context, string) {
+						if old.Load() != nil {
+							applyAfterDelete()
+						}
+					}
+				}
+			})
+			srv.Store(s)
+			writeAndLeave(t, s, "r", "a")
+			rm := residentRoom(s, "r")
+			old.Store(rm)
+
+			flushing, releaseFlush := store.holdNextStore(t)
+			closed := make(chan error, 1)
+			go func() { closed <- s.CloseRoom("r", true) }()
+			awaitStore(t, flushing)
+
+			want := "a"
+			if hookName == "OnPeerUpdate" {
+				dialAndEdit(t, url, "b", 1000)
+				awaitResult(t, applied, "the late peer's edit")
+				want = rm.doc.GetText("t").ToString()
+			} else {
+				dialAndEdit(t, url, "", 0)
+				require.True(t, waitFor(func() bool { return peerCount(s, "r") == 1 }), "the late peer never registered")
+			}
+			releaseFlush()
+
+			got := awaitResult(t, result, "the hook's Apply")
+			require.NoError(t, got.err, "the hook's Apply waited on its own connection")
+			assert.Equal(t, want, got.text)
+			require.NoError(t, awaitResult(t, closed, "the force close"))
+		})
 	}
 }
 
-// A reload whose context ends while it waits on the old room returns the
-// context's error and leaves no room behind; a later reload sees the edit.
-func TestCloseRoom_Force_CancelledReloadStopsWaiting(t *testing.T) {
-	s, _, rm, releaseExit, closed := lateEditAtForceClose(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	errc := make(chan error, 1)
-	go func() {
-		_, err := readRoom(ctx, s, "r")
-		errc <- err
-	}()
-	select {
-	case err := <-errc:
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the cancelled reload kept waiting on the old room")
-	}
-	assert.Equal(t, 0, roomCount(s), "the cancelled reload left its room behind")
+// A late peer's update applied once the reload may load is refused, so it
+// never lands in the old room behind the reload's back.
+func TestCloseRoom_Force_LateApplyAfterReloadMayLoadIsRefused(t *testing.T) {
+	var (
+		old      atomic.Pointer[room]
+		srv      atomic.Pointer[Server]
+		entered  = make(chan struct{})
+		applyErr = make(chan error, 1)
+	)
+	s, store, url := newLogServer(t, func(s *Server) {
+		s.OnPeerUpdate = func(_ PeerUpdateInfo, apply func() error) error {
+			close(entered)
+			rm := old.Load()
+			if !waitFor(func() bool {
+				s := srv.Load()
+				s.rmu.RLock()
+				defer s.rmu.RUnlock()
+				return rm.retired != nil
+			}) {
+				applyErr <- errors.New("the room never retired")
+				return nil
+			}
+			select {
+			case <-rm.retired:
+			case <-time.After(5 * time.Second):
+			}
+			err := apply()
+			applyErr <- err
+			return err
+		}
+	})
+	srv.Store(s)
+	writeAndLeave(t, s, "r", "a")
+	rm := residentRoom(s, "r")
+	old.Store(rm)
 
-	releaseExit()
-	requireClosed(t, closed)
-	got, err := readRoom(context.Background(), s, "r")
-	require.NoError(t, err)
-	assert.Equal(t, rm.doc.GetText("t").ToString(), got)
+	flushing, releaseFlush := store.holdNextStore(t)
+	closed := make(chan error, 1)
+	go func() { closed <- s.CloseRoom("r", true) }()
+	awaitStore(t, flushing)
+	dialAndEdit(t, url, "b", 1000)
+	awaitResult(t, entered, "the late peer's update")
+	releaseFlush()
+	// Reload as soon as the room is gone, so the reload waits on the old one.
+	require.True(t, waitFor(func() bool { return residentRoom(s, "r") != rm }), "the room was never deleted")
+	reloaded := readRoomAsync(s, "r")
+
+	err := awaitResult(t, applyErr, "the late apply")
+	require.NoError(t, awaitResult(t, closed, "the force close"))
+	got := awaitResult(t, reloaded, "the reload")
+	require.NoError(t, got.err)
+	require.ErrorIs(t, err, errInputClosed, "an update was applied to the old room after the reload could load")
+	assert.NotContains(t, got.text, "b", "a refused update reached the store")
+}
+
+// A late peer's update still being applied when the force close deletes the
+// room, and stored only after the old worker exited, is stored before the
+// reload reads the store.
+func TestCloseRoom_Force_ReloadWaitsForApplyInFlight(t *testing.T) {
+	s, store, url := newLogServer(t, nil)
+	writeAndLeave(t, s, "r", "a")
+	rm := residentRoom(s, "r")
+	var armed atomic.Bool
+	blocked, unblock := make(chan struct{}), make(chan struct{})
+	var unblockOnce sync.Once
+	release := func() { unblockOnce.Do(func() { close(unblock) }) }
+	t.Cleanup(release)
+	// Type observers fire before the persistence observer, so this holds the
+	// late peer's apply before its update reaches the store.
+	rm.doc.GetText("t").Observe(func(crdt.YTextEvent) {
+		if armed.CompareAndSwap(true, false) {
+			close(blocked)
+			<-unblock
+		}
+	})
+
+	flushing, releaseFlush := store.holdNextStore(t)
+	closed := make(chan error, 1)
+	go func() { closed <- s.CloseRoom("r", true) }()
+	awaitStore(t, flushing)
+	armed.Store(true)
+	dialAndEdit(t, url, "b", 1000)
+	awaitResult(t, blocked, "the late peer's apply")
+
+	releaseFlush()
+	require.True(t, waitFor(func() bool { return residentRoom(s, "r") != rm }), "the room was never deleted")
+	awaitResult(t, rm.persistDone, "the old worker's exit")
+	applied, loadedEarly := store.loadedBefore()
+	reloaded := readRoomAsync(s, "r")
+	awaitReloadStarted(t, s, rm)
+
+	applied()
+	release()
+	require.NoError(t, awaitResult(t, closed, "the force close"))
+	got := awaitResult(t, reloaded, "the reload")
+	require.NoError(t, got.err)
+	assert.False(t, loadedEarly(), "the reload read the store before the late peer's apply finished")
+	assert.Equal(t, rm.doc.GetText("t").ToString(), got.text, "the reloaded room lost the late peer's edit")
 }

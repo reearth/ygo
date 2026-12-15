@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.62.1] — 2026-12-15
+
+### Fixed
+
+- **`provider/websocket`: a reload after `CloseRoom` no longer misses edits
+  the old room had yet to store.** A forced close removed the room before
+  closing peers that joined during its flush, and any close removed it even
+  when its flush failed, leaving the old persistence worker to store the rest
+  on exit. A reload of the room in that window read the store first, so the
+  new room came up without those edits. A load of that room now waits until
+  the old room's worker has exited and the late peers' updates already being
+  applied have finished; a late peer's later updates are refused, as the
+  close already dropped its unread input. A hook running on a late peer's
+  connection can still `Apply` the room. Closes that store everything before
+  removing the room, and every other eviction, are unchanged (#455).
+
 ## [1.62.0] — 2026-12-15
 
 ### Added
