@@ -2119,8 +2119,6 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 		<-r.after // the old worker's exit; no peer's apply is in flight by then
 	}
 	loadErr := s.loadRoomDoc(r, name)
-	// Cap only after the stored state is in, since it can hold more than the cap.
-	r.doc.SetMaxPendingItems(s.MaxPendingItems)
 	// #60 — fire OnLoadDocument AFTER persistence bootstrap but BEFORE the
 	// persistence worker starts, so a hook returning an error fails room creation
 	// cleanly. Runs off-lock now (#182), so a slow hook no longer stalls other
@@ -2137,6 +2135,9 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 			}
 		}
 	}
+	// Cap only once the stored state is in, from the store or from
+	// OnLoadDocument, since it can hold more than the cap.
+	r.doc.SetMaxPendingItems(s.MaxPendingItems)
 
 	if loadErr != nil {
 		s.failRoomLoad(r, name, loadErr)

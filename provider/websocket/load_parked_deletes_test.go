@@ -89,3 +89,28 @@ func TestUnit_LoadRoom_StoredStateOverThePendingCapLoads(t *testing.T) {
 		t.Fatalf("after the refusal the room parks %d delete ranges, want %d", got, limit+5)
 	}
 }
+
+// State that OnLoadDocument applies, such as a store decrypted at rest, loads
+// before the cap applies, like state from the persistence adapter.
+func TestUnit_LoadRoom_OnLoadDocumentStateOverThePendingCapLoads(t *testing.T) {
+	const limit = 10
+	stored := crdt.New(crdt.WithClientID(1), crdt.WithMaxPendingItems(math.MaxInt))
+	if err := crdt.ApplyUpdateV1(stored, parkedDeletesV1(98, limit+5), nil); err != nil {
+		t.Fatal(err)
+	}
+	state := crdt.EncodeStateAsUpdateV1(stored, nil)
+	s := NewServer()
+	s.MaxPendingItems = limit
+	s.OnLoadDocument = func(_ context.Context, _ string, doc *crdt.Doc) error {
+		return crdt.ApplyUpdateV1(doc, state, nil)
+	}
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	r, _, err := s.getOrCreateRoom(context.Background(), "room")
+	if err != nil {
+		t.Fatalf("room did not load: %v", err)
+	}
+	defer s.releaseInflight(r)
+	if got := r.doc.PendingStats().DeleteRanges; got != limit+5 {
+		t.Fatalf("parked delete ranges = %d, want %d", got, limit+5)
+	}
+}
