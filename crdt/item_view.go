@@ -78,11 +78,10 @@ func ItemsFromUpdateV1(update []byte) ([]ItemView, DeleteSet, error) {
 	resolved := map[*Item]*Item{}
 	var out []ItemView
 	for _, c := range clientsSorted(perClient) {
+		ranges := ds.clients[c]
+		ri := 0
 		for _, item := range perClient[c] {
 			v := newItemView(item, item.Content)
-			if ds.IsDeleted(item.ID) {
-				v.Deleted = true
-			}
 			if item.Parent == nil && v.ParentID == nil {
 				if src := parentSource(store, item, resolved); src != nil {
 					switch {
@@ -98,10 +97,62 @@ func ItemsFromUpdateV1(update []byte) ([]ItemView, DeleteSet, error) {
 					}
 				}
 			}
-			out = append(out, v)
+			pieces, next := splitAtDeletes(item, v, ranges, ri)
+			out = append(out, pieces...)
+			ri = next
 		}
 	}
 	return out, ds, nil
+}
+
+// splitAtDeletes splits item at delete-range boundaries so each view is wholly
+// live or wholly deleted, as integration would leave it. ranges for one client
+// are sorted and non-overlapping, so a cursor walks them once per client.
+func splitAtDeletes(item *Item, base ItemView, ranges []DeleteRange, ri int) ([]ItemView, int) {
+	start, end := item.ID.Clock, item.ID.Clock+base.Length
+	for ri < len(ranges) && ranges[ri].Clock+ranges[ri].Len <= start {
+		ri++
+	}
+	var cuts []uint64
+	for i := ri; i < len(ranges) && ranges[i].Clock < end; i++ {
+		r := ranges[i]
+		if r.Clock > start {
+			cuts = append(cuts, r.Clock)
+		}
+		if stop := r.Clock + r.Len; stop < end {
+			cuts = append(cuts, stop)
+		}
+	}
+	if len(cuts) == 0 {
+		if ri < len(ranges) && ranges[ri].Clock <= start && start < ranges[ri].Clock+ranges[ri].Len {
+			base.Deleted = true
+		}
+		return []ItemView{base}, ri
+	}
+	cuts = append([]uint64{start}, cuts...)
+	cuts = append(cuts, end)
+	out := make([]ItemView, 0, len(cuts)-1)
+	for i := 0; i+1 < len(cuts); i++ {
+		for ri < len(ranges) && ranges[ri].Clock+ranges[ri].Len <= cuts[i] {
+			ri++
+		}
+		piece := base
+		piece.ID.Clock = cuts[i]
+		piece.Length = cuts[i+1] - cuts[i]
+		if ri < len(ranges) && ranges[ri].Clock <= cuts[i] && cuts[i] < ranges[ri].Clock+ranges[ri].Len {
+			piece.Deleted = true
+		}
+		if i > 0 {
+			piece.Origin = &ID{Client: item.ID.Client, Clock: cuts[i] - 1}
+		}
+		if i+2 < len(cuts) {
+			piece.Content = item.Content.Splice(int(piece.Length))
+		} else {
+			piece.Content = item.Content
+		}
+		out = append(out, piece)
+	}
+	return out, ri
 }
 
 // parentSource follows item's origin chain to the item that carries its parent:

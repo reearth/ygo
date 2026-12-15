@@ -286,15 +286,19 @@ func TestUnit_ItemsFromUpdateV1_RightOriginFallback(t *testing.T) {
 	c3.Transact(func(tx *Transaction) { t3.Insert(tx, 1, "X", nil) })
 	require.Equal(t, "aXR", t3.ToString())
 
-	merged, err := MergeUpdatesV1(u2, c3.EncodeStateAsUpdate())
+	diff := EncodeStateAsUpdateV1(c3, StateVector{1: 1})
+	views, _, err := ItemsFromUpdateV1(diff)
 	require.NoError(t, err)
-	views, _, err := ItemsFromUpdateV1(merged)
-	require.NoError(t, err)
-	for _, v := range views {
+	var x *ItemView
+	for i := range views {
+		v := &views[i]
+		assert.NotEqual(t, ID{Client: 1, Clock: 0}, v.ID, "left origin item must be absent")
 		if v.ID.Client == 3 {
-			assert.Equal(t, "t", v.ParentName)
+			x = v
 		}
 	}
+	require.NotNil(t, x)
+	assert.Equal(t, "t", x.ParentName)
 }
 
 func TestUnit_Doc_Item_NestedAndSubdocContent(t *testing.T) {
@@ -334,4 +338,65 @@ func TestUnit_Doc_Item_NestedAndSubdocContent(t *testing.T) {
 	require.NotNil(t, v1.Content)
 	cd := v1.Content.(*ContentDoc)
 	assert.Equal(t, "subdoc text", cd.Doc.GetText("s").ToString())
+}
+
+func TestUnit_ItemsFromUpdateV1_PartialDelete(t *testing.T) {
+	cases := []struct {
+		name string
+		from int
+		to   int
+		want []ItemView
+	}{
+		{
+			name: "prefix",
+			from: 0, to: 3,
+			want: []ItemView{
+				{ID: ID{Client: 1, Clock: 0}, Length: 3, Deleted: true},
+				{ID: ID{Client: 1, Clock: 3}, Length: 2, Origin: &ID{Client: 1, Clock: 2}},
+			},
+		},
+		{
+			name: "interior",
+			from: 1, to: 3,
+			want: []ItemView{
+				{ID: ID{Client: 1, Clock: 0}, Length: 1},
+				{ID: ID{Client: 1, Clock: 1}, Length: 2, Origin: &ID{Client: 1, Clock: 0}, Deleted: true},
+				{ID: ID{Client: 1, Clock: 3}, Length: 2, Origin: &ID{Client: 1, Clock: 2}},
+			},
+		},
+		{
+			name: "suffix",
+			from: 2, to: 5,
+			want: []ItemView{
+				{ID: ID{Client: 1, Clock: 0}, Length: 2},
+				{ID: ID{Client: 1, Clock: 2}, Length: 3, Origin: &ID{Client: 1, Clock: 1}, Deleted: true},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d1 := New(WithClientID(1))
+			t1 := d1.GetText("t")
+			d1.Transact(func(tx *Transaction) { t1.Insert(tx, 0, "hello", nil) })
+			uInsert := d1.EncodeStateAsUpdate()
+
+			d2 := New(WithClientID(2))
+			require.NoError(t, ApplyUpdateV1(d2, uInsert, nil))
+			t2 := d2.GetText("t")
+			d2.Transact(func(tx *Transaction) { t2.Delete(tx, tc.from, tc.to-tc.from) })
+			uDelete := EncodeStateAsUpdateV1(d2, d2.StateVector())
+
+			merged, err := MergeUpdatesV1(uInsert, uDelete)
+			require.NoError(t, err)
+			views, _, err := ItemsFromUpdateV1(merged)
+			require.NoError(t, err)
+			require.Len(t, views, len(tc.want))
+			for i, want := range tc.want {
+				assert.Equal(t, want.ID, views[i].ID)
+				assert.Equal(t, want.Length, views[i].Length)
+				assert.Equal(t, want.Deleted, views[i].Deleted)
+				assert.Equal(t, want.Origin, views[i].Origin)
+			}
+		})
+	}
 }
