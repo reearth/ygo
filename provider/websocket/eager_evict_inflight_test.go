@@ -304,3 +304,117 @@ func TestCloseRoomWithin_NotInApplyBeforePeerCheck(t *testing.T) {
 
 	assert.ErrorIs(t, s.CloseRoomWithin("r", doc, false), ErrNotInApply)
 }
+
+// newHookServer returns a server whose batches wait for a flush, on hookStore.
+func newHookServer(t *testing.T) (*Server, *hookStore) {
+	t.Helper()
+	store := &hookStore{}
+	s := NewServerWithPersistence(store)
+	s.PersistCoalesceWindow = time.Hour
+	s.PersistCoalesceMaxWait = time.Hour
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	return s, store
+}
+
+// writeAndLeave commits text to room as a caller that then leaves, as Apply.
+func writeAndLeave(t *testing.T, s *Server, room, text string) {
+	t.Helper()
+	rm, _, err := s.getOrCreateRoom(context.Background(), room)
+	require.NoError(t, err)
+	txt := rm.doc.GetText("t")
+	rm.doc.Transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, text, nil) })
+	s.releaseInflight(rm)
+}
+
+// blockNextStore holds the next StoreUpdate until release closes; storing
+// closes when it starts.
+func blockNextStore(store *hookStore) (storing, release chan struct{}) {
+	storing, release = make(chan struct{}), make(chan struct{})
+	store.set(func() {
+		store.set(nil)
+		close(storing)
+		<-release
+	})
+	return storing, release
+}
+
+// residentAtNextStore reports the room count when the next StoreUpdate starts.
+func residentAtNextStore(s *Server, store *hookStore) chan int {
+	ch := make(chan int, 1)
+	store.set(func() {
+		store.set(nil)
+		ch <- roomCount(s)
+	})
+	return ch
+}
+
+func requireResidentAtStore(t *testing.T, ch chan int) {
+	t.Helper()
+	select {
+	case n := <-ch:
+		assert.Equal(t, 1, n, "the room left the server before the edit made during its flush was stored")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the edit made during the flush was never stored")
+	}
+}
+
+// CloseRoom stores an edit a caller committed during its flush before the
+// room leaves the server.
+func TestCloseRoom_EditDuringFlushIsStoredBeforeDelete(t *testing.T) {
+	s, store := newHookServer(t)
+	writeAndLeave(t, s, "r", "a")
+	storing, release := blockNextStore(store)
+	closed := make(chan error, 1)
+	go func() { closed <- s.CloseRoom("r", false) }()
+	<-storing
+
+	writeAndLeave(t, s, "r", "b")
+	resident := residentAtNextStore(s, store)
+	close(release)
+	requireResidentAtStore(t, resident)
+	require.NoError(t, <-closed)
+}
+
+// The last peer's leave does not delete a room a caller committed to during
+// its flush before that edit is stored.
+func TestEagerEvict_EditDuringLastPeerFlushIsStoredBeforeEviction(t *testing.T) {
+	s, store := newHookServer(t)
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	conn := dialRoomInternal(t, ts, "r")
+	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 5*time.Second, 5*time.Millisecond)
+	writeAndLeave(t, s, "r", "a")
+
+	storing, release := blockNextStore(store)
+	_ = conn.Close()
+	<-storing // the last peer's flush of "a"
+
+	writeAndLeave(t, s, "r", "b")
+	resident := residentAtNextStore(s, store)
+	close(release)
+	requireResidentAtStore(t, resident)
+	require.Eventually(t, func() bool { return roomCount(s) == 0 }, 5*time.Second, 5*time.Millisecond,
+		"the room was never evicted")
+}
+
+// An eager eviction that runs out of flush passes hands the room on, so it is
+// still evicted once the writes stop.
+func TestEagerEvict_ExhaustedPassesHandTheRoomOn(t *testing.T) {
+	s, store := newHookServer(t)
+	writeAndLeave(t, s, "r", "a")
+	s.rmu.RLock()
+	rm := s.rooms["r"]
+	s.rmu.RUnlock()
+
+	var writes atomic.Int32
+	store.set(func() { // each flush sees a new edit, for the first passes
+		if writes.Add(1) <= maxEvictFlushes {
+			writeAndLeave(t, s, "r", "x")
+			return
+		}
+		store.set(nil)
+	})
+	require.False(t, s.evictIdleRoom("r", rm, time.Time{}), "the eviction finished despite an edit in every pass")
+	require.Eventually(t, func() bool { return roomCount(s) == 0 }, 5*time.Second, 5*time.Millisecond,
+		"the room an exhausted eviction gave up on was never evicted")
+}

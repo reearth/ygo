@@ -2003,9 +2003,13 @@ func (rm *room) enter(join bool) {
 // reap on a goroutine Shutdown joins: an eviction tears the room's relay down,
 // which must not run inside a relay delivery.
 func (s *Server) releaseInflightAsync(name string, rm *room) {
-	if !s.releaseInflight(rm) {
-		return
+	if s.releaseInflight(rm) {
+		s.reapAsync(name, rm)
 	}
+}
+
+// reapAsync evicts rm on a goroutine Shutdown joins, unless Shutdown has begun.
+func (s *Server) reapAsync(name string, rm *room) {
 	// Counted in before the check: Shutdown closes shutdownCh before it waits.
 	s.serving.enter()
 	if s.shuttingDown() {

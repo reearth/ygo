@@ -603,6 +603,7 @@ func (p *peer) handleDisconnect() {
 		rm.mu.Lock()
 		delete(rm.peers, p)
 		empty := len(rm.peers) == 0
+		epoch := rm.epoch
 		rm.mu.Unlock()
 		p.server.rmu.Unlock()
 
@@ -670,6 +671,7 @@ func (p *peer) handleDisconnect() {
 		// evicts when stillEmpty && flushOK and no caller is inside the room.
 		stillEmpty := false
 		evict := false
+		reapLater := false
 		if empty {
 			idleTimeout := p.server.RoomIdleTimeout
 			p.server.rmu.Lock()
@@ -678,12 +680,14 @@ func (p *peer) handleDisconnect() {
 			if stillEmpty && flushOK {
 				if idleTimeout > 0 {
 					rm.idleSince = time.Now()
-				} else if rm.inflight == 0 {
+				} else if rm.inflight == 0 && rm.epoch == epoch {
 					evict = true
 				} else {
-					// A caller inside the room would lose its later writes, so the
-					// room stays resident and the last caller out evicts it.
+					// A caller inside the room would lose its later writes, and one
+					// that left during the flush may have missed it, so the last
+					// caller out, or a fresh reap, evicts the room instead.
 					rm.evictPending = true
+					reapLater = rm.inflight == 0
 				}
 			}
 			if evict {
@@ -710,6 +714,9 @@ func (p *peer) handleDisconnect() {
 			// on flush failure) and this would block forever.
 			if evict && rm.persistDone != nil {
 				<-rm.persistDone
+			}
+			if reapLater {
+				p.server.reapAsync(p.roomName, rm)
 			}
 		}
 

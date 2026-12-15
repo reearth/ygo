@@ -165,11 +165,26 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 			return evicted
 		}
 	}
+	if s.RoomIdleTimeout <= 0 {
+		s.deferEagerReap(name, rm)
+	}
 	return false
 }
 
-// maxEvictFlushes bounds evictIdleRoom's flushes; a room still busy after them
-// stays resident, and its last caller out retries.
+// deferEagerReap hands a room an eager eviction could not finish to its next
+// caller out, or to a fresh reap when nobody is inside.
+func (s *Server) deferEagerReap(name string, rm *room) {
+	rm.mu.Lock()
+	rm.evictPending = true
+	idle := rm.inflight == 0 && len(rm.peers) == 0
+	rm.mu.Unlock()
+	if idle {
+		s.reapAsync(name, rm)
+	}
+}
+
+// maxEvictFlushes bounds the flushes of one eviction; a room still busy after
+// them is handed on by deferEagerReap.
 const maxEvictFlushes = 4
 
 // evictIdleRoomOnce is one flush-and-evict pass of evictIdleRoom; retry means

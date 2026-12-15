@@ -631,6 +631,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 
 	// Collect peers and done channels for force-close.
 	peers, dones := peerHandles(rm)
+	epoch := rm.epoch
 	rm.mu.Unlock()
 	s.rmu.Unlock()
 
@@ -655,47 +656,66 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	// worker's exit-flush as the retry, so a false result here is not fatal — we
 	// only log it (best effort) and do not abort. Without force, a peer that
 	// joined meanwhile keeps the room open below, and its worker keeps running.
-	if rm.flushReq != nil {
-		ack := make(chan bool, 1)
-		select {
-		case rm.flushReq <- ack:
-			if !<-ack {
-				s.log().Warn("CloseRoom flush did not fully persist", "room", name)
+	// A caller that left during a flush may have committed after it, so the
+	// close flushes again while the epoch moves.
+	for pass := 1; ; pass++ {
+		if rm.flushReq != nil {
+			ack := make(chan bool, 1)
+			select {
+			case rm.flushReq <- ack:
+				if !<-ack {
+					s.log().Warn("CloseRoom flush did not fully persist", "room", name)
+				}
+			case <-rm.persistDone:
 			}
-		case <-rm.persistDone:
 		}
-	}
 
-	// Re-acquire locks to delete the room. Compare pointer identity so we
-	// don't delete a REPLACEMENT room that was created at the same key:
-	//   - handleDisconnect may have already deleted the original.
-	//   - A subsequent Apply or peer upgrade may have inserted a new room.
-	// In either case our work is done — return nil.
-	s.rmu.Lock()
-	fresh, ok := s.rooms[name]
-	if !ok || fresh != rm {
-		s.rmu.Unlock()
-		if rm.persistDone != nil {
-			<-rm.persistDone
+		// Re-acquire locks to delete the room. Compare pointer identity so we
+		// don't delete a REPLACEMENT room that was created at the same key:
+		//   - handleDisconnect may have already deleted the original.
+		//   - A subsequent Apply or peer upgrade may have inserted a new room.
+		// In either case our work is done — return nil.
+		s.rmu.Lock()
+		fresh, ok := s.rooms[name]
+		if !ok || fresh != rm {
+			s.rmu.Unlock()
+			if rm.persistDone != nil {
+				<-rm.persistDone
+			}
+			// #60 — handleDisconnect already evicted the room and fired
+			// OnUnloadDocument; nothing more for CloseRoom to do here.
+			return nil
 		}
-		// #60 — handleDisconnect already evicted the room and fired
-		// OnUnloadDocument; nothing more for CloseRoom to do here.
-		return nil
-	}
-	// A peer or caller may have entered during the wait or flush, since rm
-	// stayed in s.rooms. Without force, a peer keeps the room; with force, rm
-	// leaves s.rooms under s.rmu, so these are the last peers. A caller keeps
-	// the room either way, as evictIdleRoom does.
-	rm.mu.Lock()
-	if err := rm.closeInUseErr(within, force); err != nil {
+		// A peer or caller may have entered during the wait or flush, since rm
+		// stayed in s.rooms. Without force, a peer keeps the room; with force, rm
+		// leaves s.rooms under s.rmu, so these are the last peers. A caller keeps
+		// the room either way, as evictIdleRoom does.
+		rm.mu.Lock()
+		if err := rm.closeInUseErr(within, force); err != nil {
+			rm.mu.Unlock()
+			s.rmu.Unlock()
+			return err
+		}
+		if !force && len(rm.peers) > 0 {
+			rm.mu.Unlock()
+			s.rmu.Unlock()
+			return ErrRoomHasPeers
+		}
+		if rm.epoch == epoch {
+			break // both locks stay held for the delete below
+		}
+		epoch = rm.epoch
 		rm.mu.Unlock()
 		s.rmu.Unlock()
-		return err
-	}
-	if !force && len(rm.peers) > 0 {
-		rm.mu.Unlock()
-		s.rmu.Unlock()
-		return ErrRoomHasPeers
+		if pass == maxEvictFlushes {
+			if s.RoomIdleTimeout <= 0 {
+				s.deferEagerReap(name, rm)
+			}
+			if force {
+				return ErrRoomInUse
+			}
+			return ErrRoomHasPeers
+		}
 	}
 	latePeers, lateDones := peerHandles(rm)
 	delete(s.rooms, name)

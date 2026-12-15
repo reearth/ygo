@@ -293,6 +293,10 @@ func (s *Server) AttachRelay(r cluster.Relay) error {
 		if !ok {
 			continue // torn down while an earlier activation was in flight
 		}
+		if s.shuttingDown() { // as getOrCreateRoom skips it
+			st.finishActivation(rm, h, false)
+			continue
+		}
 		r.RoomActivated(h.name)
 		st.finishActivation(rm, h, true)
 	}
