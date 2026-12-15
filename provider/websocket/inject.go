@@ -508,10 +508,12 @@ func encodeBroadcastWire(update []byte) []byte {
 // While peers' updates are being applied, a force close closes the room's
 // peers, waits for each to finish the message it is handling, its hooks
 // included, and flushes again, without counting the flush, up to 64 times;
-// peers it closed stay closed if it then returns ErrRoomInUse. A peer's update that arrives once the room is deleted is
-// refused. When peers that joined during the flush sent edits, or the flush
-// failed, the persistence worker stores the rest as it exits, and a load of
-// the room meanwhile waits for it, including its Compact on unload.
+// peers it closed stay closed if it then returns ErrRoomInUse. As with the
+// peers it closes first, a hook that waits for the close blocks it. A peer's
+// update that arrives once the room is deleted is refused. When peers that
+// joined during the flush sent edits, or the flush failed, the persistence
+// worker tries to store the rest as it exits, and a load of the room meanwhile
+// waits for it to finish, including its Compact on unload.
 //
 // CloseRoom is primarily intended for releasing rooms created by Apply
 // that never accumulated peer connections. In eager-evict mode
@@ -724,12 +726,10 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 			s.rmu.Unlock()
 			return ErrRoomHasPeers
 		}
-		// A peer's update still being applied may not have reached the worker.
-		// Only registered peers apply, and only with force can they be here, so
-		// close them and wait, with the room resident (an observer of the apply
-		// can still Apply the room), until they have left: their applies have
-		// ended and their leaves moved the epoch. Then flush again. Joins bring
-		// such updates, so these flushes do not count as passes.
+		// An update still being applied may miss the flush, so close the peers
+		// (only they apply) and wait for them to leave with the room resident,
+		// where an observer of the apply can still Apply it; joins bring these,
+		// so the flushes they cost are not passes.
 		if rm.applying > 0 && applyWaits < maxCloseApplyWaits {
 			applyWaits++
 			stop, _ := peerHandles(rm)

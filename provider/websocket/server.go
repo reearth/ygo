@@ -2070,9 +2070,8 @@ func (s *Server) endReap(rm *room, done bool) (again bool) {
 }
 
 // retireLocked holds back loads of name until retireDone, for rm just removed
-// from s.rooms with updates its worker stores only on exit; s.rmu must be held. Other
-// evictions need no hold: they keep the room when a flush fails, and their
-// re-check finds nothing left to store.
+// from s.rooms with updates its worker stores only on exit (other evictions
+// keep a room their flush failed for); s.rmu must be held.
 func (s *Server) retireLocked(name string, rm *room) {
 	if rm.persistDone == nil {
 		return

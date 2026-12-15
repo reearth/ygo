@@ -17,8 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new room came up without those edits. A load of that room now waits for the
   old worker to exit. While peers' updates are being applied, a force close
   closes the room's peers, waits for them to finish the message each is
-  handling and flushes again before it removes the room, and a peer's update that arrives once the room is removed
-  is refused, as the close already drops a closed peer's unread input. Closes
+  handling and flushes again before it removes the room, and a peer's update
+  that arrives once the room is removed is refused, as the close already drops a closed peer's unread input. Closes
   that store everything before removing the room, and every other eviction,
   are unchanged (#455).
 

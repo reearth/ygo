@@ -4,14 +4,15 @@
 `CloseRoom`, `CloseRoomWithin` or `CloseRoomWithinContext`.** No API or wire
 format change.
 
-**A reload after a close keeps every edit the old room accepted.** Two closes
+**A reload after a close waits for the old room's last save.** Two closes
 removed the room with edits still to store: a force close, for edits from
 peers that joined while it was flushing, and any close whose flush failed. A
 client reconnecting in that window loaded the room from the store before the
 old room had stored those edits, and the new room never got them. Now a load
-of that room waits until the old room has stored them. **That load can now
-wait for the old room's final save**, including its `Compact` when the adapter
-compacts on unload.
+of that room waits until the old room's persistence worker has finished,
+including its retry of a failed flush; an edit its final save fails to store
+is still lost, as before. **That load can now wait for the old room's final
+save**, including its `Compact` when the adapter compacts on unload.
 
 **A force close waits for peers' updates being applied.** It closes the room's
 peers, waits for each to finish the message it is handling (its

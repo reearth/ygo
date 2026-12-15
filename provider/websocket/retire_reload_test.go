@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/rand"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -156,14 +157,58 @@ func readRoomAsync(s *Server, name string) <-chan readResult {
 	return ch
 }
 
-// awaitReloadStarted waits for a placeholder that replaces old.
-func awaitReloadStarted(t *testing.T, s *Server, old *room) {
+// awaitReloadStarted waits for a placeholder that replaces old to either wait
+// for old's worker or load early.
+func awaitReloadStarted(t *testing.T, s *Server, old *room, loadedEarly func() bool) {
 	t.Helper()
 	require.True(t, waitFor(func() bool {
 		cur := residentRoom(s, "r")
-		return cur != nil && cur != old
+		return cur != nil && cur != old && (loaderParked() || loadedEarly())
 	}), "the reload never started")
-	time.Sleep(20 * time.Millisecond) // room for an unguarded load to run early
+}
+
+// loaderParked reports whether a goroutine is blocked in loadRoom itself, which
+// receives only from its predecessor's retirement.
+func loaderParked() bool {
+	buf := make([]byte, 1<<16)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		lines := strings.Split(g, "\n")
+		if !strings.Contains(lines[0], "[chan receive") {
+			continue
+		}
+		for _, l := range lines[1:] {
+			if strings.HasPrefix(l, "\t") || strings.HasPrefix(l, "runtime.") {
+				continue
+			}
+			if strings.HasPrefix(l, "github.com/reearth/ygo/provider/websocket.(*Server).loadRoom(") {
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
+// serverClosed returns a channel closed once the server has closed c.
+func serverClosed(c *gws.Conn) <-chan struct{} {
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+	return gone
 }
 
 func awaitResult[T any](t *testing.T, ch <-chan T, what string) T {
@@ -178,9 +223,7 @@ func awaitResult[T any](t *testing.T, ch <-chan T, what string) T {
 	}
 }
 
-// A force close deletes the room while a peer that joined during its flush
-// still has an edit on its way to the store. A reload of the room in that
-// window loads only once the old room has stored it.
+// A reload after a force close waits for a late peer's edit to be stored.
 func TestCloseRoom_Force_ReloadWaitsForLatePeerEdit(t *testing.T) {
 	s, store, url := newLogServer(t, nil)
 	writeAndLeave(t, s, "r", "a")
@@ -200,7 +243,7 @@ func TestCloseRoom_Force_ReloadWaitsForLatePeerEdit(t *testing.T) {
 	awaitStore(t, exiting)
 	exitDone, loadedEarly := store.loadedBefore()
 	reloaded := readRoomAsync(s, "r")
-	awaitReloadStarted(t, s, rm)
+	awaitReloadStarted(t, s, rm, loadedEarly)
 
 	exitDone()
 	releaseExit()
@@ -238,7 +281,7 @@ func TestCloseRoom_ReloadWaitsForFailedFlushRetry(t *testing.T) {
 	awaitStore(t, started)
 	exitDone, loadedEarly := store.loadedBefore()
 	reloaded := readRoomAsync(s, "r")
-	awaitReloadStarted(t, s, rm)
+	awaitReloadStarted(t, s, rm, loadedEarly)
 
 	exitDone()
 	releaseExit()
@@ -405,14 +448,15 @@ func TestCloseRoom_Force_WaitsForApplyInFlight(t *testing.T) {
 	go func() { closed <- s.CloseRoom("r", true) }()
 	awaitStore(t, flushing)
 	armed.Store(true)
-	dialAndEdit(t, url, "b", 1000)
+	late := serverClosed(dialAndEdit(t, url, "b", 1000))
 	awaitResult(t, blocked, "the late peer's apply")
 
 	releaseFlush()
+	awaitResult(t, late, "the close of the late peer")
 	select {
 	case err := <-closed:
 		t.Fatalf("the close returned %v during an apply", err)
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 	assert.Same(t, rm, residentRoom(s, "r"), "the close removed the room during an apply")
 
@@ -454,12 +498,14 @@ func TestCloseRoom_Force_ReconnectBurstDoesNotRefuse(t *testing.T) {
 	const clients = 30
 	big := strings.Repeat("x", 4096)
 	conns := make([]*gws.Conn, clients)
+	gone := make([]<-chan struct{}, clients)
 	updates := make([][]byte, clients)
 	for i := range conns {
 		c, _, err := gws.DefaultDialer.Dial(url, nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = c.Close() })
 		conns[i] = c
+		gone[i] = serverClosed(c)
 		d := crdt.New(crdt.WithClientID(crdt.ClientID(1000 + i)))
 		txt := d.GetText("t")
 		d.Transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, big, nil) })
@@ -478,7 +524,14 @@ func TestCloseRoom_Force_ReconnectBurstDoesNotRefuse(t *testing.T) {
 	wg.Wait()
 	awaitResult(t, blocked, "the first update's apply")
 	releaseFlush()
-	time.Sleep(20 * time.Millisecond) // the close re-checks while the apply is held
+	// The close closes the peers only once it waits for the held apply.
+	select {
+	case <-gone[0]:
+	case err := <-closed:
+		t.Fatalf("the close returned %v while an apply was held", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the close never waited for the held apply")
+	}
 	release()
 
 	require.NoError(t, awaitResult(t, closed, "the force close"), "a reconnect burst refused the force close")
@@ -567,9 +620,8 @@ func TestCloseRoom_Force_ContinuousSendersDoNotHoldTheClose(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// Nor do peers that keep joining and sending: each wait is for the updates
-// already being applied when it starts. Such a stream can still make the
-// close give up with ErrRoomInUse.
+// Peers that keep joining and sending do not hold a force close, which may
+// still return ErrRoomInUse.
 func TestCloseRoom_Force_JoinStreamDoesNotHoldTheClose(t *testing.T) {
 	msg := scatteredState()
 	err := forceCloseUnderLoad(t, func(_ *Server, url string, stop <-chan struct{}, wg *sync.WaitGroup) {
