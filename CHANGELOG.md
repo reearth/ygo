@@ -5,6 +5,99 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.62.0] — 2026-12-15
+
+### Added
+
+- **`provider/websocket`: `Server.OnTokenAuthContext`, `OnTokenAuth` with the
+  connection's context.** The hook receives a context derived from the
+  `r.Context()` that `ServeHTTP` served the connection on, with the values the
+  embedder put on it, so it can tell apart two connections to one room that
+  send the same token. It is cancelled when the server closes the connection
+  (`Shutdown`, a forced `CloseRoom`, a failed write) or `ServeHTTP` returns. It
+  is called in place of `OnTokenAuth` when both are set; `OnTokenAuth` alone
+  behaves as before. By @sjawhar (#351).
+- **`provider/websocket`: `Server.PeerWriteQueueBytes` bounds the bytes
+  waiting in a peer's write queue.** `PeerWriteQueueSize` bounds that queue in
+  frames only, and the server answers each SyncStep1 with the room's full
+  state on the sender's own queue, so a peer that sent SyncStep1 and never
+  read made the server keep up to 512 copies of the document. With the budget
+  set, once the frames waiting for a peer reach it, the next frame closes the
+  peer, whatever `SlowPeerPolicy` is set, logged at Warn as
+  `peer queued bytes over budget`. The frame that crosses the budget is queued
+  whatever its size, and the connect handshake is not counted, so set it above
+  the largest room state. Zero, the default, means no budget. By @sjawhar
+  (#342).
+- **`provider/websocket`: `ErrRoomInUse`, `ErrNotInApply`,
+  `Server.CloseRoomWithin` and `Server.CloseRoomWithinContext`.**
+  `CloseRoom(name, true)` returns `ErrRoomInUse` while an `Apply` callback or
+  a relay `Inject` is inside the room, and keeps the room resident; if the
+  close had already closed the peers, with `RoomIdleTimeout == 0` the room is
+  evicted when that caller returns, so a retry can get `ErrRoomNotFound`, and
+  with `RoomIdleTimeout > 0` the idle sweeper reclaims it.
+  `CloseRoomWithin(name, doc, force)` is the close a caller makes from inside
+  its own `Apply` on the room, as the callback's last act: `doc` is the
+  document `Apply` passed to the callback, and that one caller is discounted.
+  It returns `ErrRoomNotFound` when the name holds another room instance, and
+  `ErrNotInApply` when nobody is inside the room. `CloseRoomWithinContext`
+  can cancel the room-load wait. By @sjawhar (#342).
+
+### Fixed
+
+- **`provider/websocket`: a joining peer receives the room's state once.** On
+  connect the server sent SyncStep1 and a SyncStep2 with the room's full
+  state, then answered the peer's own SyncStep1 with a second full SyncStep2,
+  so every join downloaded the document twice. It now sends SyncStep1,
+  awareness only when the room holds awareness states, and the room's state
+  only in answer to the peer's SyncStep1, as the y-websocket and Hocuspocus
+  servers do. By @sjawhar (#342).
+- **`provider/websocket`: a failed write closes the peer's connection.** The
+  writer stopped but the connection stayed open, so a peer that kept sending
+  stayed in its room and `OnLastPeer` did not fire. By @sjawhar (#342).
+- **`provider/websocket`: when the server closes a peer while its read loop
+  runs, the loop drops the input it has not handled** (a full write queue, a
+  Hocuspocus close message, a cancelled request context, `Shutdown`,
+  `CloseRoom(name, true)`). It used to answer each buffered SyncStep1 with the
+  full state and apply, and store, each buffered update after the close. A
+  client that reconnects sends those updates again. By @sjawhar (#342).
+- **`provider/websocket`: `Shutdown` waits for the connections it serves**,
+  bounded by its `ctx`, so no hook a connection runs (`OnTokenAuth`,
+  `OnPeerUpdate`, `OnLastPeer`, `OnUnloadDocument`, …) is still running when it
+  returns `nil`. Once it has begun, the server skips relay `RoomActivated` and
+  `RoomDeactivated` calls, though one whose shutdown check passed just before
+  can still start or finish after it. By @sjawhar (#342).
+- **`provider/websocket`: the last peer's leave no longer evicts a room an
+  `Apply`, a relay `Inject` or a join is inside**, in eager-evict mode
+  (`RoomIdleTimeout == 0`), where the callback's later writes went to a
+  document the server no longer held. The last of those callers to leave
+  evicts the room instead, a failed join included. By @sjawhar (#342).
+- **`provider/websocket`: `CloseRoom(name, true)` no longer evicts a room an
+  `Apply` or relay `Inject` is inside**, which lost the callback's later
+  writes; it returns `ErrRoomInUse`. A join in progress does not refuse it: the
+  joiner is closed. `CloseRoom(name, false)` returns `ErrRoomHasPeers` while a
+  peer, join, `Apply` or `Inject` is in the room, as before. By @sjawhar
+  (#342).
+- **`provider/websocket`: an eviction or `CloseRoom` no longer drops an edit
+  committed during its flush.** The last peer's leave, the idle sweep and
+  `CloseRoom` flushed the room and then removed it, missing an edit an
+  `Apply`, `Inject` or peer made during the flush and left before the
+  removal, so a reload in between came up without it. Each now flushes again
+  while callers or peers keep leaving, up to four times; a `CloseRoom` still
+  busy then returns `ErrRoomInUse` with force and `ErrRoomHasPeers` without,
+  and in eager-evict mode the room is evicted once it is quiet.
+- **`provider/websocket`: a peer closed for a full write queue or its byte
+  budget is logged once.** By @sjawhar (#342).
+- **`crdt`: the decoders refuse clocks past 2^53-1 and clients past 2^55-1.**
+  No Yjs peer holds such a clock, and V2 cannot carry such a client. ygo
+  accepted both, and a later `EncodeStateAsUpdateV2` panicked. The V1, V2 and
+  merge decoders now return `ErrInvalidUpdate` for a struct, origin, parent or
+  delete-range clock past 2^53-1 and a struct, origin or parent client past
+  2^55-1. By @sjawhar (#340).
+- **`crdt`: a non-UTF-8 subdocument guid is an error, not a panic.**
+  `EncodeStateVectorFromUpdate`, `UpdateV1ToV2` and `MergeUpdatesV1` panicked
+  on it; they now return `ErrInvalidUpdate`, as `ApplyUpdateV1` did and Yjs
+  does. By @sjawhar (#340).
+
 ## [1.61.0] — 2026-12-14
 
 ### Added

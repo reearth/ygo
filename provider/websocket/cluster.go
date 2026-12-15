@@ -293,6 +293,10 @@ func (s *Server) AttachRelay(r cluster.Relay) error {
 		if !ok {
 			continue // torn down while an earlier activation was in flight
 		}
+		if s.shuttingDown() { // as getOrCreateRoom skips it
+			st.finishActivation(rm, h, false)
+			continue
+		}
 		r.RoomActivated(h.name)
 		st.finishActivation(rm, h, true)
 	}
@@ -1009,7 +1013,11 @@ func (s *Server) teardownRelayRoom(r *room, name string) {
 	if st.takeActivation(r) {
 		return // its RoomActivated is still held back: nothing to undo
 	}
-	st.relay.RoomDeactivated(name)
+	// Skipped once Shutdown has begun, since a relay call can wait on the relay
+	// context, which Shutdown cancels only after joining the connections.
+	if !s.shuttingDown() {
+		st.relay.RoomDeactivated(name)
+	}
 }
 
 // Inject applies a remote change delivered by the relay. It satisfies
@@ -1048,7 +1056,7 @@ func (s *Server) Inject(ctx context.Context, in cluster.Inbound) error {
 		// synchronously and then returns, so a deferred release is correct
 		// (#193 review). Also protects rm from a concurrent eviction while
 		// in use.
-		defer s.releaseInflight(rm)
+		defer s.releaseInflightAsync(in.Room, rm)
 		rm.clearIdle() // #183: relay activity mutates immediately; no registration delay.
 		// see markIdleIfEmpty
 		defer s.markIdleIfEmpty(rm)
@@ -1070,7 +1078,7 @@ func (s *Server) Inject(ctx context.Context, in cluster.Inbound) error {
 		}
 		// Balance the inflight++ from getOrCreateRoom (#193 review); see the
 		// KindSync case above.
-		defer s.releaseInflight(rm)
+		defer s.releaseInflightAsync(in.Room, rm)
 		rm.clearIdle() // #183: relay activity mutates immediately; no registration delay.
 		// see markIdleIfEmpty
 		defer s.markIdleIfEmpty(rm)

@@ -110,8 +110,11 @@ http.Handle("/yjs/{room}", srv)
 - calls `relay.Start(ctx, srv)` with a context cancelled on `Server.Shutdown`;
 - wires `doc.OnUpdate` + `awareness.OnUpdate` for every room as it becomes
   resident (and calls `RoomActivated`), and unwires them on eviction (calling
-  `RoomDeactivated`). `Server.Shutdown` cancels the relay context and calls
-  `relay.Close()`.
+  `RoomDeactivated`). Once `Server.Shutdown` has begun, the server skips those
+  calls, though one whose shutdown check passed just before can still start
+  or finish after it. `Server.Shutdown` cancels the
+  relay context at its end; it does not call `relay.Close()`, which the caller
+  owns.
 
 When a remote change arrives, the relay calls `srv.Inject(ctx, Inbound)`:
 

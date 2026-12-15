@@ -660,15 +660,11 @@ func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numC
 		if totalStructs > maxV2Items {
 			return nil, ErrInvalidUpdate
 		}
-		clientU, err := dec.ReadVarUint()
+		start, err := readID(dec)
 		if err != nil {
 			return nil, err
 		}
-		client := ClientID(clientU)
-		clock, err := dec.ReadVarUint()
-		if err != nil {
-			return nil, err
-		}
+		client, clock := start.Client, start.Clock
 
 		existingEnd := sv.Clock(client)
 		drop := superseded.has(i)
@@ -678,7 +674,15 @@ func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numC
 			if err != nil {
 				return nil, err
 			}
+			// Every struct is bounded, a replaced group's too, so apply refuses
+			// what the merge decoders refuse.
+			contentLen := uint64(item.Content.Len())
+			itemEnd, err := structEnd(clock, contentLen)
+			if err != nil {
+				return nil, err
+			}
 			if drop {
+				clock = itemEnd
 				continue
 			}
 
@@ -687,12 +691,9 @@ func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numC
 			// after the skip then fall into the clock-gap branch and park until
 			// the range arrives (yjs parity, #251).
 			if _, isSkip := item.Content.(*contentSkip); isSkip {
-				clock += uint64(item.Content.Len())
+				clock = itemEnd
 				continue
 			}
-
-			contentLen := uint64(item.Content.Len())
-			itemEnd := clock + contentLen
 
 			if itemEnd <= existingEnd {
 				// Already fully integrated — skip.
@@ -934,27 +935,19 @@ func decodeItem(dec *encoding.Decoder, doc *Doc, client ClientID, clock uint64) 
 	var origin, originRight *ID
 
 	if hasOrigin {
-		oc, err := dec.ReadVarUint()
+		id, err := readID(dec)
 		if err != nil {
 			return nil, err
 		}
-		ok, err := dec.ReadVarUint()
-		if err != nil {
-			return nil, err
-		}
-		origin = &ID{Client: ClientID(oc), Clock: ok}
+		origin = &id
 	}
 
 	if hasRightOrigin {
-		rc, err := dec.ReadVarUint()
+		id, err := readID(dec)
 		if err != nil {
 			return nil, err
 		}
-		rk, err := dec.ReadVarUint()
-		if err != nil {
-			return nil, err
-		}
-		originRight = &ID{Client: ClientID(rc), Clock: rk}
+		originRight = &id
 	}
 
 	var parent *abstractType
@@ -976,15 +969,11 @@ func decodeItem(dec *encoding.Decoder, doc *Doc, client ClientID, clock uint64) 
 			parent = doc.getOrCreateType(name)
 		} else {
 			// Nested type: referenced by container item's ID.
-			pc, err := dec.ReadVarUint()
+			pid, err := readID(dec)
 			if err != nil {
 				return nil, err
 			}
-			pk, err := dec.ReadVarUint()
-			if err != nil {
-				return nil, err
-			}
-			parentItem := doc.store.Find(ID{Client: ClientID(pc), Clock: pk})
+			parentItem := doc.store.Find(pid)
 			if parentItem == nil {
 				// Container not integrated yet. EncodeStateAsUpdate writes groups
 				// descending by client, so a higher-clientID item written into a
@@ -992,7 +981,7 @@ func decodeItem(dec *encoding.Decoder, doc *Doc, client ClientID, clock uint64) 
 				// Defer instead of hard-failing (Yjs pendingStructs parity,
 				// review finding C-3): record the parent ID and let integration
 				// resolve it once the container arrives.
-				parentByID = &ID{Client: ClientID(pc), Clock: pk}
+				parentByID = &pid
 			} else if ct, ok := parentItem.Content.(*ContentType); ok {
 				parent = ct.Type
 			} else {
@@ -1002,7 +991,7 @@ func decodeItem(dec *encoding.Decoder, doc *Doc, client ClientID, clock uint64) 
 				// ends up with no parent and drops from the visible tree, matching
 				// Yjs's parent=nil handling. Aborting the whole update here would
 				// discard unrelated structs in the same batch.
-				parentByID = &ID{Client: ClientID(pc), Clock: pk}
+				parentByID = &pid
 			}
 		}
 	}
@@ -1179,7 +1168,8 @@ func decodeContent(dec *encoding.Decoder, doc *Doc, tag byte) (Content, error) {
 		return NewContentAny(vals...), nil
 
 	case wireDoc:
-		guidBytes, err := dec.ReadVarBytes()
+		// A guid that is not UTF-8 is refused here, where WithGUID would panic.
+		guid, err := dec.ReadVarString()
 		if err != nil {
 			return nil, err
 		}
@@ -1187,14 +1177,14 @@ func decodeContent(dec *encoding.Decoder, doc *Doc, tag byte) (Content, error) {
 		if err != nil {
 			return nil, err
 		}
-		return NewContentDoc(newSubdocFromOpts(string(guidBytes), optsAny, meta)), nil
+		return NewContentDoc(newSubdocFromOpts(guid, optsAny, meta)), nil
 
 	case wireMove:
 		clientU, err := dec.ReadVarUint()
 		if err != nil {
 			return nil, err
 		}
-		clock, err := dec.ReadVarUint()
+		clock, err := readClock(dec)
 		if err != nil {
 			return nil, err
 		}
@@ -1304,6 +1294,9 @@ func decodeDeleteSet(dec *encoding.Decoder) (DeleteSet, error) {
 			if err != nil {
 				return ds, err
 			}
+			if _, err := structEnd(clock, length); err != nil {
+				return ds, err
+			}
 			if _, seen := ds.clients[client]; !seen {
 				ds.order = append(ds.order, client) // Yjs applies a delete set in its encoded order
 			}
@@ -1329,6 +1322,47 @@ func clientsSorted[T any](m map[ClientID]T) []ClientID {
 	return out
 }
 
+// maxSafeInteger is the largest clock the decoders accept: no Yjs peer holds
+// one past Number.MAX_SAFE_INTEGER exactly.
+const maxSafeInteger = 1<<53 - 1
+
+// readClock reads a struct clock, refused past maxSafeInteger.
+func readClock(dec *encoding.Decoder) (uint64, error) {
+	clock, err := dec.ReadVarUint()
+	if err == nil && clock > maxSafeInteger {
+		err = ErrInvalidUpdate
+	}
+	return clock, err
+}
+
+// maxClient is the largest client ID the decoders accept, so that any update
+// they take can be re-encoded as V2, whose VarInts hold 55 bits.
+const maxClient = 1<<55 - 1
+
+// readID reads a V1 client and clock, refused past maxClient or maxSafeInteger.
+func readID(dec *encoding.Decoder) (ID, error) {
+	client, err := dec.ReadVarUint()
+	if err != nil {
+		return ID{}, err
+	}
+	if client > maxClient {
+		return ID{}, ErrInvalidUpdate
+	}
+	clock, err := readClock(dec)
+	return ID{Client: ClientID(client), Clock: clock}, err
+}
+
+// structEnd is the clock after a struct or range of length n at clock,
+// refused when the struct would reach a clock past maxSafeInteger.
+func structEnd(clock, n uint64) (uint64, error) {
+	if clock > maxSafeInteger || n > maxSafeInteger+1-clock {
+		return 0, ErrInvalidUpdate
+	}
+	return clock + n, nil
+}
+
+// wrapUpdateErr names err as an invalid update once: an error that already is
+// one is returned as it is.
 func wrapUpdateErr(err error) error {
 	if err == nil {
 		return nil

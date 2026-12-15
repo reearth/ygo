@@ -237,6 +237,51 @@ if err := server.CloseRoom("my-room", false); err != nil { /* ... */ }
 // force=true closes connected peers first.
 ```
 
+`CloseRoom(name, false)` returns `ErrRoomHasPeers` while a peer, a
+websocket join that has not yet registered its peer, an `Apply` callback or
+a relay `Inject` is in the room. `CloseRoom(name, true)` closes the peers,
+and a join in progress too, but returns `ErrRoomInUse` while an `Apply`
+callback or relay `Inject` is inside: the room stays resident, and when that
+caller was inside before the call, no peer is disconnected. A caller that
+enters while `force` is closing the peers leaves those peers closed; with
+`RoomIdleTimeout` at zero the room is then evicted when that caller
+returns, so a retry can get `ErrRoomNotFound`, and otherwise the idle
+sweeper reclaims it. Evicting such a room would take the document away from a caller still
+mutating it, and `force` exists to close connected peers rather than to
+interrupt a server-side writer. The refusal is transient; retry once that
+caller has returned.
+
+### `CloseRoomWithin(name, doc, force)`
+
+`CloseRoom` for a caller that is inside its own `Apply` on the room,
+which is how a room is closed without the idle sweeper retiring it
+between the decision to close and the close itself — the `Apply` holds
+the room resident for exactly that span:
+
+```go
+err := server.Apply(ctx, "my-room", func(doc *crdt.Doc, transact func(func(*crdt.Transaction))) {
+    // ... inspect doc, decide to close ...
+    closeErr = server.CloseRoomWithin("my-room", doc, true) // last act of fn
+})
+```
+
+`doc` is the document that `Apply` passed to `fn`: it names the room
+instance `fn` is writing, and if the name holds a different one by now —
+evicted and reloaded since — nothing is closed and the call returns
+`ErrRoomNotFound`. The one in-flight caller it discounts is that `Apply`;
+any other caller inside the room still refuses the close as it does
+`CloseRoom`. The discount
+trusts the caller: a call made outside its `Apply` while another caller
+is inside would evict that caller's room.
+
+Call it from `fn`, not from inside a `transact` callback: a `force` close
+waits for each peer's read loop to exit, and a read loop applying an
+update needs the document lock that `transact` holds. Make it `fn`'s last
+act: the room leaves the server before the call returns, so anything `fn`
+mutates afterwards lands on a detached document. Called where nobody is
+inside the room at all, a call that escaped its `Apply`, it closes
+nothing and returns `ErrNotInApply`.
+
 ### Access control: `Server.OnInject`
 
 An optional hook gates all server-side writes:
@@ -543,7 +588,8 @@ All hard-capped (semaphore-backed for connection counts):
 - `Server.MaxRooms` — total-room cap (applies to peer upgrades and `Server.Apply`).
 - `Server.MaxUpdateBytes` — per-update size cap (default 64 MiB).
 - `Server.MaxMessageBytes` — per-message size on the WebSocket read path (default 64 MiB).
-- `Server.PeerWriteQueueSize` — per-peer broadcast queue depth (default 256). When the queue fills, the peer is disconnected.
+- `Server.PeerWriteQueueSize` — per-peer broadcast queue depth (default 512). When the queue fills, the peer is disconnected.
+- `Server.PeerWriteQueueBytes` — per-peer bound on the bytes waiting in a peer's write queue (default 0: no bound). The queue depth alone lets one peer hold that many copies of the room's full state, one for each SyncStep1 it sends without reading. When the waiting frames reach the bound, the next frame closes the peer. The handshake is not counted. Set it above the largest room state the server holds.
 - `Server.MaxPendingItems` — per-document cap on items parked in the out-of-order pending queue (default 100,000). When the cap is reached, updates that would park additional items return `ErrInvalidUpdate`. Defends against a crafted update full of far-future-clock items that would otherwise grow the queue unboundedly. Same cap is available at the doc level via `crdt.WithMaxPendingItems(n)`.
 - `Server.HandshakeTimeout` — first-read deadline applied after WebSocket upgrade (default 30s). Closes connections that complete the handshake but never send a message (slow-loris defense). Cleared after the first successful read.
 - `Server.MaxAwarenessBytesPerRoom` — cap on the cumulative byte size of awareness state held in one room across all remote clients (default unlimited; suggested production value: 100 MiB). Without this cap, a single peer can claim up to 10,000 clientIDs each holding the 1 MiB per-state maximum. Forwarded to each room's `Awareness` via `awareness.Awareness.SetMaxBytes`.
@@ -595,7 +641,7 @@ server.OnPeerUpdate = func(info ygws.PeerUpdateInfo, apply func() error) error {
 
 **`Identity` names the connection that transmitted the update, not the author of the items inside it.** A reconnecting client answers sync step-1 with a step-2 carrying everything it holds, including items other users authored, and that frame reaches the hook under the reconnecting connection's identity. Treat it as "this connection sent these bytes" — for per-item authorship, read the client IDs in `info.Update`, which are the CRDT's own and are not an authenticated identity either.
 
-Two more limits worth knowing. `OnPeerUpdate` fires only for peers connected to this node: updates relayed in from other cluster nodes, and `Server.Apply`, bypass the hook and carry no identity, so what a single node records is not the whole document's history. And an in-band token accepted by `Server.OnTokenAuth` replaces the connection's `ConnectionConfig` whole — its `Identity`, and also its `ReadOnly`, which reverts to false unless the hook sets it.
+Two more limits worth knowing. `OnPeerUpdate` fires only for peers connected to this node: updates relayed in from other cluster nodes, and `Server.Apply`, bypass the hook and carry no identity, so what a single node records is not the whole document's history. And an in-band token accepted by `Server.OnTokenAuth` (or `Server.OnTokenAuthContext`) replaces the connection's `ConnectionConfig` whole — its `Identity`, and also its `ReadOnly`, which reverts to false unless the hook sets it.
 
 ### Graceful shutdown
 

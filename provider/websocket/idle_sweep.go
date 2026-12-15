@@ -157,6 +157,61 @@ func (s *Server) sweepIdleRooms(now time.Time) {
 // the retained batch is retried on the next sweep / teardown, and a reconnect
 // meanwhile finds the warm in-memory doc rather than reloading a stale store.
 func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool {
+	// Each pass flushes again when a caller left or a peer joined during the
+	// last flush, since what it committed may have missed that flush.
+	for range maxEvictFlushes {
+		evicted, retry := s.evictIdleRoomOnce(name, rm, expectIdle)
+		if !retry {
+			return evicted
+		}
+	}
+	if s.RoomIdleTimeout <= 0 {
+		s.deferEagerReap(name, rm)
+	}
+	return false
+}
+
+// deferEagerReap hands a room an eager eviction could not finish to its next
+// caller out, or to a fresh reap when nobody is inside.
+func (s *Server) deferEagerReap(name string, rm *room) {
+	rm.mu.Lock()
+	idle := len(rm.peers) == 0
+	if idle { // a peer's join would clear it; its leave evicts the room
+		rm.evictPending = true
+	}
+	idle = idle && rm.inflight == 0
+	rm.mu.Unlock()
+	if idle {
+		s.reapAsync(name, rm)
+	}
+}
+
+// handToCaller leaves the eager eviction of an empty room a caller or an
+// OnLastPeer is inside to the last of them out, since no sweeper would come
+// back for it; rm.mu must be held.
+func (s *Server) handToCaller(rm *room) {
+	if s.RoomIdleTimeout <= 0 && len(rm.peers) == 0 && (rm.inflight > 0 || rm.lastPeerHooks > 0) {
+		rm.evictPending = true
+	}
+}
+
+// maxEvictFlushes bounds the flushes of one eviction; a room still busy after
+// them is handed on by deferEagerReap.
+const maxEvictFlushes = 4
+
+// evictIdleRoomOnce is one flush-and-evict pass of evictIdleRoom; retry means
+// a caller left or a peer joined during its flush.
+func (s *Server) evictIdleRoomOnce(name string, rm *room, expectIdle time.Time) (evicted, retry bool) {
+	// A rejected join must not flush a room that still has peers or callers.
+	rm.mu.Lock()
+	eligible := len(rm.peers) == 0 && rm.inflight == 0 && rm.lastPeerHooks == 0 &&
+		rm.idleSince.Equal(expectIdle)
+	epoch := rm.epoch
+	s.handToCaller(rm)
+	rm.mu.Unlock()
+	if !eligible {
+		return false, false
+	}
 	// FLUSH-BEFORE-EVICT (#175 follow-up). Make the pending coalesced batch
 	// durable while rm is still in s.rooms and the worker is still alive. No lock
 	// is held across the send/ack; the ack is buffered (cap 1) so the worker
@@ -174,16 +229,22 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 	}
 	if !flushOK {
 		// Abort: keep room + worker alive so the retained batch is retried later.
-		return false
+		return false, false
 	}
 
-	evicted := false
 	s.rmu.Lock()
 	rm.mu.Lock()
+	if rm.epoch != epoch {
+		rm.mu.Unlock()
+		s.rmu.Unlock()
+		return false, true
+	}
+	s.handToCaller(rm)
 	// Re-check under the locks: only evict a room that is STILL empty and STILL
 	// carries the exact idle stamp we snapshotted. This mirrors handleDisconnect's
 	// own re-check and is the guarantee that we never evict on idleSince alone.
-	if len(rm.peers) == 0 && rm.idleSince.Equal(expectIdle) && rm.inflight == 0 {
+	if len(rm.peers) == 0 && rm.idleSince.Equal(expectIdle) && rm.inflight == 0 &&
+		rm.lastPeerHooks == 0 {
 		if current, ok := s.rooms[name]; ok && current == rm {
 			delete(s.rooms, name)
 			evicted = true
@@ -201,7 +262,7 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 	s.rmu.Unlock()
 
 	if !evicted {
-		return false
+		return false, false
 	}
 
 	// Wait for the persistence goroutine to drain and exit before the room
@@ -217,5 +278,5 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 			hook(context.Background(), name)
 		})
 	}
-	return true
+	return true, false
 }
