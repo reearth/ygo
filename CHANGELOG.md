@@ -77,6 +77,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   joiner is closed. `CloseRoom(name, false)` returns `ErrRoomHasPeers` while a
   peer, join, `Apply` or `Inject` is in the room, as before. By @sjawhar
   (#342).
+- **`provider/websocket`: an eviction or `CloseRoom` no longer drops an edit
+  committed during its flush.** The last peer's leave, the idle sweep and
+  `CloseRoom` flushed the room and then removed it, missing an edit an
+  `Apply`, `Inject` or peer made during the flush and left before the
+  removal, so a reload in between came up without it. Each now flushes again
+  while callers or peers keep leaving, up to four times; a `CloseRoom` still
+  busy then returns `ErrRoomInUse` with force and `ErrRoomHasPeers` without,
+  and in eager-evict mode the room is evicted once it is quiet.
 - **`provider/websocket`: a peer closed for a full write queue or its byte
   budget is logged once.** By @sjawhar (#342).
 - **`crdt`: the decoders refuse clocks past 2^53-1 and clients past 2^55-1.**

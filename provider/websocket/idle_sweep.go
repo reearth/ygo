@@ -175,8 +175,11 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 // caller out, or to a fresh reap when nobody is inside.
 func (s *Server) deferEagerReap(name string, rm *room) {
 	rm.mu.Lock()
-	rm.evictPending = true
-	idle := rm.inflight == 0 && len(rm.peers) == 0
+	idle := len(rm.peers) == 0
+	if idle { // a peer's join would clear it; its leave evicts the room
+		rm.evictPending = true
+	}
+	idle = idle && rm.inflight == 0
 	rm.mu.Unlock()
 	if idle {
 		s.reapAsync(name, rm)

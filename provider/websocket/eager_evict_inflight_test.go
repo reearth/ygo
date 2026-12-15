@@ -4,11 +4,13 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	gws "github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -417,4 +419,121 @@ func TestEagerEvict_ExhaustedPassesHandTheRoomOn(t *testing.T) {
 	require.False(t, s.evictIdleRoom("r", rm, time.Time{}), "the eviction finished despite an edit in every pass")
 	require.Eventually(t, func() bool { return roomCount(s) == 0 }, 5*time.Second, 5*time.Millisecond,
 		"the room an exhausted eviction gave up on was never evicted")
+}
+
+// A last peer's leave that hands its eviction on still fires OnLastPeer
+// before OnUnloadDocument.
+func TestEagerEvict_HandedOnEvictionFiresLastPeerFirst(t *testing.T) {
+	s, store := newHookServer(t)
+	var mu sync.Mutex
+	var order []string
+	s.OnLastPeer = func(context.Context, string) {
+		time.Sleep(200 * time.Millisecond)
+		mu.Lock()
+		order = append(order, "last")
+		mu.Unlock()
+	}
+	s.OnUnloadDocument = func(context.Context, string) {
+		mu.Lock()
+		order = append(order, "unload")
+		mu.Unlock()
+	}
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	conn := dialRoomInternal(t, ts, "r")
+	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 5*time.Second, 5*time.Millisecond)
+	writeAndLeave(t, s, "r", "a")
+
+	storing, release := blockNextStore(store)
+	_ = conn.Close()
+	<-storing
+	writeAndLeave(t, s, "r", "b") // moves the epoch during the last peer's flush
+	close(release)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(order) == 2
+	}, 5*time.Second, 5*time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"last", "unload"}, order)
+}
+
+// Peers that reconnect during each of a force close's flushes do not make it
+// refuse: they are closed with the room.
+func TestCloseRoom_Force_ReconnectingPeersDoNotRefuse(t *testing.T) {
+	s, store := newHookServer(t)
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	writeAndLeave(t, s, "r", "a")
+	s.rmu.RLock()
+	rm := s.rooms["r"]
+	s.rmu.RUnlock()
+
+	var joins atomic.Int32
+	url := "ws" + strings.TrimPrefix(ts.URL, "http") + "/r"
+	store.set(func() {
+		n := joins.Add(1)
+		if n > maxEvictFlushes {
+			return
+		}
+		c, _, err := gws.DefaultDialer.Dial(url, nil)
+		if err != nil {
+			return
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		for i := 0; i < 500 && peerCount(s, "r") == 0; i++ {
+			time.Sleep(2 * time.Millisecond)
+		}
+		// The joined peer sends an edit so the next flush has something to store.
+		d := crdt.New(crdt.WithClientID(crdt.ClientID(1000 + n)))
+		txt := d.GetText("t")
+		d.Transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, "p", nil) })
+		_ = c.WriteMessage(gws.BinaryMessage, encodeBroadcastWire(crdt.EncodeStateAsUpdateV1(d, nil)))
+		want := int(n) + 1
+		for i := 0; i < 500; i++ {
+			if len(rm.doc.GetText("t").ToString()) >= want {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	})
+	err := s.CloseRoom("r", true)
+	require.NoError(t, err, "force close refused by peer joins alone; joins=%d", joins.Load())
+	s.rmu.RLock()
+	assert.NotSame(t, rm, s.rooms["r"], "the force close left the room resident")
+	s.rmu.RUnlock()
+}
+
+// A peer that joins during CloseRoom's flush, edits and leaves before the
+// re-check has its edit stored before the room leaves the server.
+func TestCloseRoom_PeerThatEditsAndLeavesDuringFlushIsStored(t *testing.T) {
+	s, store := newHookServer(t)
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	writeAndLeave(t, s, "r", "a")
+	s.rmu.RLock()
+	rm := s.rooms["r"]
+	s.rmu.RUnlock()
+
+	storing, release := blockNextStore(store)
+	closed := make(chan error, 1)
+	go func() { closed <- s.CloseRoom("r", false) }()
+	<-storing
+
+	conn := dialRoomInternal(t, ts, "r")
+	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 5*time.Second, 5*time.Millisecond)
+	d := crdt.New(crdt.WithClientID(4242))
+	txt := d.GetText("t")
+	d.Transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, "p", nil) })
+	require.NoError(t, conn.WriteMessage(gws.BinaryMessage, encodeBroadcastWire(crdt.EncodeStateAsUpdateV1(d, nil))))
+	require.Eventually(t, func() bool { return len(rm.doc.GetText("t").ToString()) == 2 }, 5*time.Second, 5*time.Millisecond)
+	_ = conn.Close()
+	require.Eventually(t, func() bool { return peerCount(s, "r") == 0 }, 5*time.Second, 5*time.Millisecond)
+
+	resident := residentAtNextStore(s, store)
+	close(release)
+	requireResidentAtStore(t, resident)
+	require.NoError(t, <-closed)
 }

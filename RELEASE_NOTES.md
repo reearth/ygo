@@ -47,6 +47,13 @@ closing a room from inside its own `Apply` uses the new
 the callback's last act. `CloseRoom(name, false)` still returns
 `ErrRoomHasPeers` while anyone is in the room.
 
+**An eviction keeps edits made during its flush.** The last peer's leave, the
+idle sweep and `CloseRoom` flushed a room and then removed it, missing an edit
+made during the flush by a caller or peer that had left by then; a reload in
+between came up without it. Each now flushes again while that keeps happening,
+up to four times. A `CloseRoom` still busy after that returns `ErrRoomInUse`
+(force) or `ErrRoomHasPeers`; retry it.
+
 **`Server.OnTokenAuthContext`** is `OnTokenAuth` with the connection's
 context: put a value on `r.Context()` before `ServeHTTP` and read it in the
 hook, to tell apart two connections that send the same token. The context is

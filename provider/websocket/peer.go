@@ -602,6 +602,7 @@ func (p *peer) handleDisconnect() {
 		p.server.rmu.Lock()
 		rm.mu.Lock()
 		delete(rm.peers, p)
+		rm.epoch++
 		empty := len(rm.peers) == 0
 		epoch := rm.epoch
 		rm.mu.Unlock()
@@ -715,9 +716,6 @@ func (p *peer) handleDisconnect() {
 			if evict && rm.persistDone != nil {
 				<-rm.persistDone
 			}
-			if reapLater {
-				p.server.reapAsync(p.roomName, rm)
-			}
 		}
 
 		// #60 — Fire lifecycle hooks AFTER locks released and persistence
@@ -733,6 +731,9 @@ func (p *peer) handleDisconnect() {
 					hook(context.Background(), p.roomName)
 				})
 			}
+		}
+		if reapLater { // after OnLastPeer, which fires before OnUnloadDocument
+			p.server.reapAsync(p.roomName, rm)
 		}
 		if roomEvicted {
 			// Stop the awareness auto-expiry goroutine (if any) so it doesn't

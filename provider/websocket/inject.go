@@ -501,6 +501,11 @@ func encodeBroadcastWire(update []byte) []byte {
 // before the room is deleted, and refused if after. A caller inside its own
 // Apply on the room uses CloseRoomWithin.
 //
+// CloseRoom flushes again while callers or peers keep leaving the room during
+// its flush, as each may have left an edit the flush missed. If that goes on
+// past four flushes, it returns ErrRoomInUse with force and ErrRoomHasPeers
+// without, and with RoomIdleTimeout zero the room is evicted once it is quiet.
+//
 // CloseRoom is primarily intended for releasing rooms created by Apply
 // that never accumulated peer connections. In eager-evict mode
 // (RoomIdleTimeout == 0) such rooms linger until process exit without
@@ -631,7 +636,6 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 
 	// Collect peers and done channels for force-close.
 	peers, dones := peerHandles(rm)
-	epoch := rm.epoch
 	rm.mu.Unlock()
 	s.rmu.Unlock()
 
@@ -639,6 +643,9 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	// s.rmu and rm.mu, so we MUST have released both before entering this
 	// block to avoid deadlock.
 	closePeerConns(peers, dones)
+	rm.mu.Lock()
+	epoch := rm.epoch // after the leaves of the peers closed above
+	rm.mu.Unlock()
 
 	// FLUSH-BEFORE-EVICT (#175 follow-up). Make the pending coalesced batch
 	// durable while rm is still in s.rooms — before re-acquiring s.rmu to
