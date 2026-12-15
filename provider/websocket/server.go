@@ -2285,9 +2285,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.log().Debug("MaxPeersPerRoom cap reached", "room", name)
 		http.Error(w, "room full", http.StatusServiceUnavailable)
 		// Reap a room this request created, or one whose last peer left
-		// while this failed join held it.
+		// while this failed join held it, on the room's one reap goroutine.
 		if s.releaseJoin(rm) || created {
-			s.evictIdleRoom(name, rm, time.Time{})
+			s.reapAsync(name, rm)
 		}
 		return
 	}
@@ -2298,7 +2298,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.log().Debug("MaxConnections cap reached")
 		http.Error(w, "too many connections", http.StatusServiceUnavailable)
 		if s.releaseJoin(rm) || created {
-			s.evictIdleRoom(name, rm, time.Time{})
+			s.reapAsync(name, rm)
 		}
 		return
 	}
@@ -2312,7 +2312,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			sem.Release(1)
 		}
 		if s.releaseJoin(rm) || created {
-			s.evictIdleRoom(name, rm, time.Time{})
+			s.reapAsync(name, rm)
 		}
 		return
 	}

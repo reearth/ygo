@@ -98,18 +98,24 @@ func TestUnit_Server_FailedJoinReapsExistingEagerRoom(t *testing.T) {
 				case <-time.After(2 * time.Second):
 					t.Fatal("failed join did not finish")
 				}
+				// The cleanup runs on the room's reap goroutine: wait for it.
+				settled := waitFor(func() bool {
+					rm.mu.Lock()
+					defer rm.mu.Unlock()
+					return !rm.reaping
+				})
 				keep := mode == "idle" || mode == "in-use"
 				if keep {
-					if s.GetDoc("room") != rm.doc || unloaded.Load() != 0 {
+					if !settled || s.GetDoc("room") != rm.doc || unloaded.Load() != 0 {
 						t.Fatal("failed join evicted an idle-resident or in-use room")
 					}
 				} else {
-					if s.GetDoc("room") != nil || unloaded.Load() != 1 {
+					if !waitFor(func() bool { return s.GetDoc("room") == nil && unloaded.Load() == 1 }) {
 						t.Fatal("failed join left an empty eager room resident")
 					}
 					select {
 					case <-rm.persistDone:
-					default:
+					case <-time.After(5 * time.Second):
 						t.Fatal("evicted room's persistence worker did not exit")
 					}
 				}

@@ -775,3 +775,39 @@ func TestEagerEvict_SecondLastPeerWaitsForEarlierOnLastPeer(t *testing.T) {
 	require.Eventually(t, func() bool { return roomCount(s) == 0 && unloaded.Load() }, 5*time.Second, 5*time.Millisecond,
 		"the room was never evicted after both hooks returned")
 }
+
+// A rejected join leaves cleanup to a reap already flushing the room rather
+// than waiting on that flush itself.
+func TestEagerEvict_RejectedJoinDoesNotWaitOnAReap(t *testing.T) {
+	s, store := newHookServer(t)
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	writeAndLeave(t, s, "r", "a")
+	s.rmu.RLock()
+	rm := s.rooms["r"]
+	s.rmu.RUnlock()
+
+	storing, release := blockNextStore(t, store)
+	s.deferEagerReap("r", rm)
+	awaitStore(t, storing)
+	rm.mu.Lock()
+	rm.evictPending = true // as a request made during the reap leaves it
+	rm.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resp, err := http.Get(ts.URL + "/r") // not an upgrade, so the join fails
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a rejected join waited on the reap's flush")
+	}
+	release()
+	require.Eventually(t, func() bool { return roomCount(s) == 0 }, 5*time.Second, 5*time.Millisecond,
+		"the room was never evicted")
+}
