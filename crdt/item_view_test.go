@@ -342,10 +342,11 @@ func TestUnit_Doc_Item_NestedAndSubdocContent(t *testing.T) {
 
 func TestUnit_ItemsFromUpdateV1_PartialDelete(t *testing.T) {
 	cases := []struct {
-		name string
-		from int
-		to   int
-		want []ItemView
+		name     string
+		from     int
+		to       int
+		want     []ItemView
+		wantText []string
 	}{
 		{
 			name: "prefix",
@@ -354,6 +355,7 @@ func TestUnit_ItemsFromUpdateV1_PartialDelete(t *testing.T) {
 				{ID: ID{Client: 1, Clock: 0}, Length: 3, Deleted: true},
 				{ID: ID{Client: 1, Clock: 3}, Length: 2, Origin: &ID{Client: 1, Clock: 2}},
 			},
+			wantText: []string{"hel", "lo"},
 		},
 		{
 			name: "interior",
@@ -363,6 +365,7 @@ func TestUnit_ItemsFromUpdateV1_PartialDelete(t *testing.T) {
 				{ID: ID{Client: 1, Clock: 1}, Length: 2, Origin: &ID{Client: 1, Clock: 0}, Deleted: true},
 				{ID: ID{Client: 1, Clock: 3}, Length: 2, Origin: &ID{Client: 1, Clock: 2}},
 			},
+			wantText: []string{"h", "el", "lo"},
 		},
 		{
 			name: "suffix",
@@ -371,6 +374,7 @@ func TestUnit_ItemsFromUpdateV1_PartialDelete(t *testing.T) {
 				{ID: ID{Client: 1, Clock: 0}, Length: 2},
 				{ID: ID{Client: 1, Clock: 2}, Length: 3, Origin: &ID{Client: 1, Clock: 1}, Deleted: true},
 			},
+			wantText: []string{"he", "llo"},
 		},
 	}
 	for _, tc := range cases {
@@ -396,7 +400,74 @@ func TestUnit_ItemsFromUpdateV1_PartialDelete(t *testing.T) {
 				assert.Equal(t, want.Length, views[i].Length)
 				assert.Equal(t, want.Deleted, views[i].Deleted)
 				assert.Equal(t, want.Origin, views[i].Origin)
+				assert.Equal(t, tc.wantText[i], views[i].Content.(*ContentString).Str)
 			}
 		})
 	}
+
+	t.Run("multi-value array interior", func(t *testing.T) {
+		d1 := New(WithClientID(1))
+		a1 := d1.GetArray("a")
+		d1.Transact(func(tx *Transaction) { a1.Push(tx, []any{"a", "b", "c", "d", "e"}) })
+		uInsert := d1.EncodeStateAsUpdate()
+
+		d2 := New(WithClientID(2))
+		require.NoError(t, ApplyUpdateV1(d2, uInsert, nil))
+		a2 := d2.GetArray("a")
+		d2.Transact(func(tx *Transaction) { a2.Delete(tx, 1, 2) })
+		uDelete := EncodeStateAsUpdateV1(d2, d2.StateVector())
+
+		merged, err := MergeUpdatesV1(uInsert, uDelete)
+		require.NoError(t, err)
+		views, _, err := ItemsFromUpdateV1(merged)
+		require.NoError(t, err)
+		require.Len(t, views, 3)
+		assert.Equal(t, []any{"a"}, views[0].Content.(*ContentAny).Vals)
+		assert.False(t, views[0].Deleted)
+		assert.Equal(t, []any{"b", "c"}, views[1].Content.(*ContentAny).Vals)
+		assert.True(t, views[1].Deleted)
+		assert.Equal(t, []any{"d", "e"}, views[2].Content.(*ContentAny).Vals)
+		assert.False(t, views[2].Deleted)
+	})
+}
+
+func TestUnit_ItemsFromUpdateV1_SplitKeepsOriginLookup(t *testing.T) {
+	d1 := New(WithClientID(1))
+	t1 := d1.GetText("t")
+	d1.Transact(func(tx *Transaction) {
+		t1.Insert(tx, 0, "hello", nil)
+		t1.InsertEmbed(tx, 5, map[string]any{"kind": "image"}, nil)
+	})
+	uInsert := d1.EncodeStateAsUpdate()
+
+	d2 := New(WithClientID(2))
+	require.NoError(t, ApplyUpdateV1(d2, uInsert, nil))
+	t2 := d2.GetText("t")
+	d2.Transact(func(tx *Transaction) { t2.Delete(tx, 0, 3) })
+	uDelete := EncodeStateAsUpdateV1(d2, d2.StateVector())
+
+	merged, err := MergeUpdatesV1(uInsert, uDelete)
+	require.NoError(t, err)
+	views, _, err := ItemsFromUpdateV1(merged)
+	require.NoError(t, err)
+	var embed *ItemView
+	for i := range views {
+		if _, ok := views[i].Content.(*ContentEmbed); ok {
+			embed = &views[i]
+			break
+		}
+	}
+	require.NotNil(t, embed)
+	assert.Equal(t, "t", embed.ParentName)
+}
+
+func TestUnit_SplitAtDeletes_ZeroLengthRange(t *testing.T) {
+	item := &Item{ID: ID{Client: 1, Clock: 0}, Content: NewContentString("hello")}
+	base := newItemView(item, item.Content)
+	pieces, next := splitAtDeletes(item, base, []DeleteRange{{Clock: 2, Len: 0}}, 0)
+	require.Len(t, pieces, 1)
+	assert.Equal(t, uint64(5), pieces[0].Length)
+	assert.False(t, pieces[0].Deleted)
+	assert.Equal(t, "hello", pieces[0].Content.(*ContentString).Str)
+	assert.Equal(t, 1, next)
 }

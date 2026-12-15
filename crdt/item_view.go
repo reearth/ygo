@@ -110,12 +110,15 @@ func ItemsFromUpdateV1(update []byte) ([]ItemView, DeleteSet, error) {
 // are sorted and non-overlapping, so a cursor walks them once per client.
 func splitAtDeletes(item *Item, base ItemView, ranges []DeleteRange, ri int) ([]ItemView, int) {
 	start, end := item.ID.Clock, item.ID.Clock+base.Length
-	for ri < len(ranges) && ranges[ri].Clock+ranges[ri].Len <= start {
+	for ri < len(ranges) && (ranges[ri].Len == 0 || ranges[ri].Clock+ranges[ri].Len <= start) {
 		ri++
 	}
 	var cuts []uint64
 	for i := ri; i < len(ranges) && ranges[i].Clock < end; i++ {
 		r := ranges[i]
+		if r.Len == 0 {
+			continue
+		}
 		if r.Clock > start {
 			cuts = append(cuts, r.Clock)
 		}
@@ -124,7 +127,7 @@ func splitAtDeletes(item *Item, base ItemView, ranges []DeleteRange, ri int) ([]
 		}
 	}
 	if len(cuts) == 0 {
-		if ri < len(ranges) && ranges[ri].Clock <= start && start < ranges[ri].Clock+ranges[ri].Len {
+		if ri < len(ranges) && ranges[ri].Len > 0 && ranges[ri].Clock <= start && start < ranges[ri].Clock+ranges[ri].Len {
 			base.Deleted = true
 		}
 		return []ItemView{base}, ri
@@ -132,23 +135,26 @@ func splitAtDeletes(item *Item, base ItemView, ranges []DeleteRange, ri int) ([]
 	cuts = append([]uint64{start}, cuts...)
 	cuts = append(cuts, end)
 	out := make([]ItemView, 0, len(cuts)-1)
+	rem := base.Content.Copy()
 	for i := 0; i+1 < len(cuts); i++ {
-		for ri < len(ranges) && ranges[ri].Clock+ranges[ri].Len <= cuts[i] {
+		for ri < len(ranges) && (ranges[ri].Len == 0 || ranges[ri].Clock+ranges[ri].Len <= cuts[i]) {
 			ri++
 		}
 		piece := base
 		piece.ID.Clock = cuts[i]
 		piece.Length = cuts[i+1] - cuts[i]
-		if ri < len(ranges) && ranges[ri].Clock <= cuts[i] && cuts[i] < ranges[ri].Clock+ranges[ri].Len {
+		if ri < len(ranges) && ranges[ri].Len > 0 && ranges[ri].Clock <= cuts[i] && cuts[i] < ranges[ri].Clock+ranges[ri].Len {
 			piece.Deleted = true
 		}
 		if i > 0 {
 			piece.Origin = &ID{Client: item.ID.Client, Clock: cuts[i] - 1}
 		}
 		if i+2 < len(cuts) {
-			piece.Content = item.Content.Splice(int(piece.Length))
+			suffix := rem.Splice(int(piece.Length))
+			piece.Content = rem
+			rem = suffix
 		} else {
-			piece.Content = item.Content
+			piece.Content = rem
 		}
 		out = append(out, piece)
 	}
