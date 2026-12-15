@@ -672,7 +672,7 @@ func (p *peer) handleDisconnect() {
 		// evicts when stillEmpty && flushOK and no caller is inside the room.
 		stillEmpty := false
 		evict := false
-		reapLater := false
+		handOff := false
 		if empty {
 			idleTimeout := p.server.RoomIdleTimeout
 			p.server.rmu.Lock()
@@ -685,10 +685,9 @@ func (p *peer) handleDisconnect() {
 					evict = true
 				} else {
 					// A caller inside the room would lose its later writes, and one
-					// that left during the flush may have missed it, so the last
-					// caller out, or a fresh reap, evicts the room instead.
-					rm.evictPending = true
-					reapLater = rm.inflight == 0
+					// that left during the flush may have missed it, so the room is
+					// handed on once OnLastPeer has run.
+					handOff = true
 				}
 			}
 			if evict {
@@ -732,8 +731,8 @@ func (p *peer) handleDisconnect() {
 				})
 			}
 		}
-		if reapLater { // after OnLastPeer, which fires before OnUnloadDocument
-			p.server.reapAsync(p.roomName, rm)
+		if handOff { // after OnLastPeer, which fires before OnUnloadDocument
+			p.server.deferEagerReap(p.roomName, rm)
 		}
 		if roomEvicted {
 			// Stop the awareness auto-expiry goroutine (if any) so it doesn't

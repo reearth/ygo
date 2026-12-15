@@ -1013,9 +1013,8 @@ func (s *Server) teardownRelayRoom(r *room, name string) {
 	if st.takeActivation(r) {
 		return // its RoomActivated is still held back: nothing to undo
 	}
-	// Skipped once Shutdown has begun: Shutdown joins the connections before it
-	// cancels the relay context, which a relay call may wait on (cluster/redis's
-	// can, while it redials). getOrCreateRoom skips RoomActivated the same way.
+	// Skipped once Shutdown has begun, since a relay call can wait on the relay
+	// context, which Shutdown cancels only after joining the connections.
 	if !s.shuttingDown() {
 		st.relay.RoomDeactivated(name)
 	}

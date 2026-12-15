@@ -2,6 +2,8 @@ package websocket
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -328,16 +330,31 @@ func writeAndLeave(t *testing.T, s *Server, room, text string) {
 	s.releaseInflight(rm)
 }
 
-// blockNextStore holds the next StoreUpdate until release closes; storing
-// closes when it starts.
-func blockNextStore(store *hookStore) (storing, release chan struct{}) {
-	storing, release = make(chan struct{}), make(chan struct{})
+// blockNextStore holds the next StoreUpdate until release, which the test's
+// cleanup also calls; storing closes when it starts.
+func blockNextStore(t *testing.T, store *hookStore) (storing <-chan struct{}, release func()) {
+	t.Helper()
+	started, held := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	release = func() { once.Do(func() { close(held) }) }
+	t.Cleanup(release)
 	store.set(func() {
 		store.set(nil)
-		close(storing)
-		<-release
+		close(started)
+		<-held
 	})
-	return storing, release
+	return started, release
+}
+
+// awaitStore fails the test if the store blocked by blockNextStore is not
+// reached.
+func awaitStore(t *testing.T, storing <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-storing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the flush never reached the store")
+	}
 }
 
 // residentAtNextStore reports the room count when the next StoreUpdate starts.
@@ -365,14 +382,14 @@ func requireResidentAtStore(t *testing.T, ch chan int) {
 func TestCloseRoom_EditDuringFlushIsStoredBeforeDelete(t *testing.T) {
 	s, store := newHookServer(t)
 	writeAndLeave(t, s, "r", "a")
-	storing, release := blockNextStore(store)
+	storing, release := blockNextStore(t, store)
 	closed := make(chan error, 1)
 	go func() { closed <- s.CloseRoom("r", false) }()
-	<-storing
+	awaitStore(t, storing)
 
 	writeAndLeave(t, s, "r", "b")
 	resident := residentAtNextStore(s, store)
-	close(release)
+	release()
 	requireResidentAtStore(t, resident)
 	require.NoError(t, <-closed)
 }
@@ -387,13 +404,13 @@ func TestEagerEvict_EditDuringLastPeerFlushIsStoredBeforeEviction(t *testing.T) 
 	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 5*time.Second, 5*time.Millisecond)
 	writeAndLeave(t, s, "r", "a")
 
-	storing, release := blockNextStore(store)
+	storing, release := blockNextStore(t, store)
 	_ = conn.Close()
-	<-storing // the last peer's flush of "a"
+	awaitStore(t, storing) // the last peer's flush of "a"
 
 	writeAndLeave(t, s, "r", "b")
 	resident := residentAtNextStore(s, store)
-	close(release)
+	release()
 	requireResidentAtStore(t, resident)
 	require.Eventually(t, func() bool { return roomCount(s) == 0 }, 5*time.Second, 5*time.Millisecond,
 		"the room was never evicted")
@@ -444,11 +461,11 @@ func TestEagerEvict_HandedOnEvictionFiresLastPeerFirst(t *testing.T) {
 	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 5*time.Second, 5*time.Millisecond)
 	writeAndLeave(t, s, "r", "a")
 
-	storing, release := blockNextStore(store)
+	storing, release := blockNextStore(t, store)
 	_ = conn.Close()
-	<-storing
+	awaitStore(t, storing)
 	writeAndLeave(t, s, "r", "b") // moves the epoch during the last peer's flush
-	close(release)
+	release()
 
 	require.Eventually(t, func() bool {
 		mu.Lock()
@@ -471,39 +488,154 @@ func TestCloseRoom_Force_ReconnectingPeersDoNotRefuse(t *testing.T) {
 	rm := s.rooms["r"]
 	s.rmu.RUnlock()
 
-	var joins atomic.Int32
 	url := "ws" + strings.TrimPrefix(ts.URL, "http") + "/r"
-	store.set(func() {
-		n := joins.Add(1)
-		if n > maxEvictFlushes {
+	var (
+		mu     sync.Mutex
+		conns  []*gws.Conn
+		errs   []error
+		joined int
+	)
+	fail := func(err error) {
+		mu.Lock()
+		errs = append(errs, err)
+		mu.Unlock()
+	}
+	store.set(func() { // a client joins and edits during this flush
+		mu.Lock()
+		n := len(conns)
+		mu.Unlock()
+		s.rmu.RLock()
+		resident := s.rooms["r"] == rm
+		s.rmu.RUnlock()
+		if n >= maxEvictFlushes || !resident { // not the old worker's exit flush
 			return
 		}
 		c, _, err := gws.DefaultDialer.Dial(url, nil)
 		if err != nil {
+			fail(err)
 			return
 		}
-		t.Cleanup(func() { _ = c.Close() })
-		for i := 0; i < 500 && peerCount(s, "r") == 0; i++ {
-			time.Sleep(2 * time.Millisecond)
+		mu.Lock()
+		conns = append(conns, c)
+		mu.Unlock()
+		if !waitFor(func() bool { return peerCount(s, "r") >= 1 }) {
+			fail(errors.New("the reconnecting peer never registered"))
+			return
 		}
-		// The joined peer sends an edit so the next flush has something to store.
 		d := crdt.New(crdt.WithClientID(crdt.ClientID(1000 + n)))
 		txt := d.GetText("t")
 		d.Transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, "p", nil) })
-		_ = c.WriteMessage(gws.BinaryMessage, encodeBroadcastWire(crdt.EncodeStateAsUpdateV1(d, nil)))
-		want := int(n) + 1
-		for i := 0; i < 500; i++ {
-			if len(rm.doc.GetText("t").ToString()) >= want {
-				break
-			}
-			time.Sleep(2 * time.Millisecond)
+		if err := c.WriteMessage(gws.BinaryMessage, encodeBroadcastWire(crdt.EncodeStateAsUpdateV1(d, nil))); err != nil {
+			fail(err)
+			return
+		}
+		if !waitFor(func() bool { return len(rm.doc.GetText("t").ToString()) >= n+2 }) {
+			fail(errors.New("the reconnecting peer's edit was never applied"))
+			return
+		}
+		mu.Lock()
+		joined++
+		mu.Unlock()
+	})
+	t.Cleanup(func() {
+		for _, c := range conns {
+			_ = c.Close()
 		}
 	})
-	err := s.CloseRoom("r", true)
-	require.NoError(t, err, "force close refused by peer joins alone; joins=%d", joins.Load())
+	require.NoError(t, s.CloseRoom("r", true), "a force close was refused by peer joins alone")
+	store.set(nil)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Empty(t, errs)
+	require.GreaterOrEqual(t, joined, 1, "no peer reconnected during the close")
 	s.rmu.RLock()
 	assert.NotSame(t, rm, s.rooms["r"], "the force close left the room resident")
 	s.rmu.RUnlock()
+	for _, c := range conns {
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				var ne net.Error
+				assert.False(t, errors.As(err, &ne) && ne.Timeout(), "a reconnected peer was not disconnected")
+				break
+			}
+		}
+	}
+}
+
+// waitFor polls cond for up to five seconds.
+func waitFor(cond func() bool) bool {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		if cond() {
+			return true
+		}
+	}
+	return false
+}
+
+// A caller that leaves while the last peer's OnLastPeer runs does not evict
+// the room until OnLastPeer has returned.
+func TestEagerEvict_CallerLeavingDuringOnLastPeerWaitsForIt(t *testing.T) {
+	s, _ := newHookServer(t)
+	unloaded := make(chan struct{})
+	s.OnUnloadDocument = func(context.Context, string) { close(unloaded) }
+	var held atomic.Pointer[room]
+	early := make(chan bool, 1)
+	s.OnLastPeer = func(context.Context, string) {
+		s.releaseInflightAsync("r", held.Load())
+		select {
+		case <-unloaded:
+			early <- true
+		case <-time.After(300 * time.Millisecond): // only bounds the wait for a bad unload
+			early <- false
+		}
+	}
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	conn := dialRoomInternal(t, ts, "r")
+	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 5*time.Second, 5*time.Millisecond)
+	rm, _, err := s.getOrCreateRoom(context.Background(), "r") // an Apply, held inside
+	require.NoError(t, err)
+	held.Store(rm)
+	_ = conn.Close()
+	select {
+	case e := <-early:
+		assert.False(t, e, "OnUnloadDocument fired while OnLastPeer was running")
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnLastPeer never ran")
+	}
+	select {
+	case <-unloaded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the room was never evicted")
+	}
+}
+
+// Callers that leave while a reap is flushing do not start more reaps.
+func TestEagerEvict_OneReapPerRoom(t *testing.T) {
+	s, store := newHookServer(t)
+	writeAndLeave(t, s, "r", "a")
+	s.rmu.RLock()
+	rm := s.rooms["r"]
+	s.rmu.RUnlock()
+
+	storing, release := blockNextStore(t, store)
+	s.deferEagerReap("r", rm)
+	awaitStore(t, storing)
+	base := s.serving.n.Load()
+	for range 20 {
+		_, _, err := s.getOrCreateRoom(context.Background(), "r")
+		require.NoError(t, err)
+		rm.mu.Lock()
+		rm.evictPending = true
+		rm.mu.Unlock()
+		s.releaseInflightAsync("r", rm)
+	}
+	assert.Equal(t, base, s.serving.n.Load(), "callers leaving during a reap started more reaps")
+	release()
+	require.Eventually(t, func() bool { return roomCount(s) == 0 }, 5*time.Second, 5*time.Millisecond,
+		"the room was never evicted")
 }
 
 // A peer that joins during CloseRoom's flush, edits and leaves before the
@@ -517,10 +649,10 @@ func TestCloseRoom_PeerThatEditsAndLeavesDuringFlushIsStored(t *testing.T) {
 	rm := s.rooms["r"]
 	s.rmu.RUnlock()
 
-	storing, release := blockNextStore(store)
+	storing, release := blockNextStore(t, store)
 	closed := make(chan error, 1)
 	go func() { closed <- s.CloseRoom("r", false) }()
-	<-storing
+	awaitStore(t, storing)
 
 	conn := dialRoomInternal(t, ts, "r")
 	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 5*time.Second, 5*time.Millisecond)
@@ -533,7 +665,21 @@ func TestCloseRoom_PeerThatEditsAndLeavesDuringFlushIsStored(t *testing.T) {
 	require.Eventually(t, func() bool { return peerCount(s, "r") == 0 }, 5*time.Second, 5*time.Millisecond)
 
 	resident := residentAtNextStore(s, store)
-	close(release)
+	release()
 	requireResidentAtStore(t, resident)
 	require.NoError(t, <-closed)
+}
+
+// An eager eviction that finds a caller inside an empty room leaves the
+// eviction to that caller's exit.
+func TestEagerEvict_PassFindingACallerHandsTheRoomToIt(t *testing.T) {
+	s, _ := newHookServer(t)
+	rm, _, err := s.getOrCreateRoom(context.Background(), "r") // an Apply, held inside
+	require.NoError(t, err)
+	require.False(t, s.evictIdleRoom("r", rm, time.Time{}), "evicted a room a caller is inside")
+	require.Equal(t, 1, roomCount(s))
+
+	s.releaseInflightAsync("r", rm)
+	require.Eventually(t, func() bool { return roomCount(s) == 0 }, 5*time.Second, 5*time.Millisecond,
+		"the caller's exit did not evict the room")
 }

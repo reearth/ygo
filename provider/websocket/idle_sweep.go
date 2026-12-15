@@ -186,6 +186,15 @@ func (s *Server) deferEagerReap(name string, rm *room) {
 	}
 }
 
+// handToCaller leaves the eager eviction of an empty room a caller is inside
+// to that caller's exit, since no sweeper would come back for it; rm.mu must be
+// held.
+func (s *Server) handToCaller(rm *room) {
+	if s.RoomIdleTimeout <= 0 && len(rm.peers) == 0 && rm.inflight > 0 {
+		rm.evictPending = true
+	}
+}
+
 // maxEvictFlushes bounds the flushes of one eviction; a room still busy after
 // them is handed on by deferEagerReap.
 const maxEvictFlushes = 4
@@ -197,6 +206,7 @@ func (s *Server) evictIdleRoomOnce(name string, rm *room, expectIdle time.Time) 
 	rm.mu.Lock()
 	eligible := len(rm.peers) == 0 && rm.inflight == 0 && rm.idleSince.Equal(expectIdle)
 	epoch := rm.epoch
+	s.handToCaller(rm)
 	rm.mu.Unlock()
 	if !eligible {
 		return false, false
@@ -228,6 +238,7 @@ func (s *Server) evictIdleRoomOnce(name string, rm *room, expectIdle time.Time) 
 		s.rmu.Unlock()
 		return false, true
 	}
+	s.handToCaller(rm)
 	// Re-check under the locks: only evict a room that is STILL empty and STILL
 	// carries the exact idle stamp we snapshotted. This mirrors handleDisconnect's
 	// own re-check and is the guarantee that we never evict on idleSince alone.

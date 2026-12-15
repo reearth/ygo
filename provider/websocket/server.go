@@ -783,16 +783,19 @@ type room struct {
 	// concurrent joiner is still in the process of joining. CloseRoom refuses
 	// on it too (see closeInUseErr).
 	inflight int
-	// evictPending is set when the last peer left in eager-evict mode while a
-	// caller was inside the room, and cleared when a peer joins; the last such
-	// caller to leave evicts the room. Guarded by mu.
+	// evictPending asks, in eager-evict mode, that the room be evicted once it
+	// is empty: the last caller out starts the reap, and a peer's join clears
+	// it. Guarded by mu.
 	evictPending bool
+	// reaping is set while a reap goroutine owns the room, so callers leaving
+	// meanwhile do not start more. Guarded by mu.
+	reaping bool
 	// joining counts the inflight callers that are WS joins, which a force
 	// close does not wait for: it closes their peers if they register in time.
 	// Guarded by mu.
 	joining int
-	// epoch counts caller exits and peer leaves, so an eviction can tell that
-	// someone committed during its flush and is gone. Guarded by mu.
+	// epoch counts caller exits and peer leaves, guarded by mu, so an eviction
+	// can tell that someone committed during its flush and is gone.
 	epoch uint64
 }
 
@@ -2009,17 +2012,45 @@ func (s *Server) releaseInflightAsync(name string, rm *room) {
 }
 
 // reapAsync evicts rm on a goroutine Shutdown joins, unless Shutdown has begun.
+// A room has one reap at a time; a request during it makes that reap go again.
 func (s *Server) reapAsync(name string, rm *room) {
+	rm.mu.Lock()
+	if rm.reaping {
+		rm.evictPending = true
+		rm.mu.Unlock()
+		return
+	}
+	rm.reaping = true
+	rm.mu.Unlock()
 	// Counted in before the check: Shutdown closes shutdownCh before it waits.
 	s.serving.enter()
 	if s.shuttingDown() {
 		s.serving.leave()
+		s.endReap(rm, true)
 		return
 	}
 	go func() {
 		defer s.serving.leave()
-		s.evictIdleRoom(name, rm, time.Time{})
+		for {
+			rm.mu.Lock()
+			rm.evictPending = false
+			rm.mu.Unlock()
+			evicted := s.evictIdleRoom(name, rm, time.Time{})
+			if !s.endReap(rm, evicted || s.shuttingDown()) {
+				return
+			}
+		}
 	}()
+}
+
+// endReap releases rm's reap unless done is false and a request came in for an
+// empty room meanwhile, in which case it reports that the reap should go again.
+func (s *Server) endReap(rm *room, done bool) (again bool) {
+	rm.mu.Lock()
+	again = !done && rm.evictPending && rm.inflight == 0 && len(rm.peers) == 0
+	rm.reaping = again
+	rm.mu.Unlock()
+	return again
 }
 
 // loadRoom performs the off-lock room load for a freshly created placeholder:
