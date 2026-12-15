@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -552,4 +553,82 @@ func TestInteg_UndoManager_EditRacingUndoOrRedo(t *testing.T) {
 		require.True(t, um.Undo())
 		require.Equal(t, []any{"x"}, arr.ToSlice(), "the later edit undoes first")
 	})
+}
+
+// undoRacedBetweenPopAndApply undoes U2 of "set k=p", "delete k", "set k=w",
+// then runs Undo with doc.mu held until Undo has popped "delete k", and calls
+// between, which must release doc.mu. The map-key check must see the stacks as they
+// were at the pop: w is deleted by the redo item, so undoing "delete k"
+// restores p.
+func undoRacedBetweenPopAndApply(t *testing.T, between func(doc *Doc, m *YMap, um *UndoManager)) (*YMap, *UndoManager, bool) {
+	t.Helper()
+	doc := newTestDoc(1)
+	m := doc.GetMap("m")
+	um := NewUndoManager(doc, []SharedType{m})
+	step := func(fn func(*Transaction)) { doc.Transact(fn); um.StopCapturing() }
+	step(func(txn *Transaction) { m.Set(txn, "k", "p") })
+	step(func(txn *Transaction) { m.Delete(txn, "k") })
+	step(func(txn *Transaction) { m.Set(txn, "k", "w") })
+	require.True(t, um.Undo())
+
+	doc.mu.Lock()
+	done := make(chan bool)
+	go func() { done <- um.Undo() }()
+	for um.UndoStackSize() != 1 {
+		runtime.Gosched()
+	}
+	between(doc, m, um)
+	return m, um, <-done
+}
+
+func TestUnit_UndoManager_EditBetweenPopAndApply(t *testing.T) {
+	m, _, undone := undoRacedBetweenPopAndApply(t, func(doc *Doc, m *YMap, um *UndoManager) {
+		// A tracked edit on another key commits before the apply takes doc.mu.
+		txn := &Transaction{doc: doc, Local: true, deleteSet: newOrderedDeleteSet(),
+			beforeState: doc.store.StateVector(), appendedBefore: doc.store.appended,
+			changed: make(map[*abstractType]changedType, 4)}
+		m.Set(txn, "other", 1)
+		txn.afterState = doc.store.StateVector()
+		um.captureTransaction(txn)
+		doc.commitAndUnlock(txn, false)
+	})
+	require.True(t, undone)
+	v, _ := m.Get("k")
+	assert.Equal(t, "p", v, "the popped item was undone")
+	assert.True(t, m.Has("other"), "the concurrent edit stays")
+}
+
+func TestUnit_UndoManager_ClearBetweenPopAndApply(t *testing.T) {
+	m, um, undone := undoRacedBetweenPopAndApply(t, func(doc *Doc, _ *YMap, um *UndoManager) {
+		um.Clear()
+		doc.mu.Unlock()
+	})
+	require.True(t, undone)
+	v, _ := m.Get("k")
+	assert.Equal(t, "p", v, "the popped item was undone")
+	assert.Zero(t, um.UndoStackSize())
+}
+
+// A capture that merges into the top stack item while a pop is outstanding
+// must not change the stacks that pop's snapshot froze.
+func TestUnit_UndoManager_MergeKeepsAFrozenSnapshot(t *testing.T) {
+	doc := newTestDoc(1)
+	m := doc.GetMap("m")
+	um := NewUndoManager(doc, []SharedType{m}, WithCaptureTimeout(time.Hour))
+	doc.Transact(func(txn *Transaction) { m.Set(txn, "a", 1) })
+	um.mu.Lock()
+	um.stackMu.Lock()
+	snap := &stackSnap{}
+	um.snaps = map[*stackSnap]struct{}{snap: {}}
+	um.stackMu.Unlock()
+	um.mu.Unlock()
+
+	var deleted ID
+	doc.Transact(func(txn *Transaction) {
+		deleted = m.itemMap["a"].ID
+		m.Delete(txn, "a")
+	})
+	require.Equal(t, 1, um.UndoStackSize(), "the delete merged into the top item")
+	require.True(t, um.undoStack[0].deletions.IsDeleted(deleted))
+	assert.False(t, um.deletedByStacks(snap, deleted), "the snapshot keeps the stacks as they were")
 }

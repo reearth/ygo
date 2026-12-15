@@ -121,6 +121,9 @@ type UndoManager struct {
 	// and their items' deletions for deletedByStacks: that runs under the doc
 	// lock, which callbacks holding mu may take.
 	stackMu sync.Mutex
+	// snaps holds the pops whose stack item is being applied; guarded by
+	// stackMu.
+	snaps map[*stackSnap]struct{}
 
 	// trackedOrigins, when non-nil, limits capture to transactions whose
 	// Origin matches one of the keys. When nil, all local transactions are
@@ -235,9 +238,15 @@ func (u *UndoManager) pop(redo bool) bool {
 		}
 		item := (*stack)[len(*stack)-1]
 		u.stackMu.Lock()
+		u.freezeLocked()
 		// Clear the vacated slot so the backing array does not keep item alive.
 		(*stack)[len(*stack)-1] = nil
 		*stack = (*stack)[:len(*stack)-1]
+		snap := &stackSnap{}
+		if u.snaps == nil {
+			u.snaps = map[*stackSnap]struct{}{}
+		}
+		u.snaps[snap] = struct{}{}
 		u.stackMu.Unlock()
 		if !redo {
 			// The next edit must not merge into the next-older item (Yjs stops
@@ -247,7 +256,10 @@ func (u *UndoManager) pop(redo bool) bool {
 		captures, undoLen := u.captures, len(u.undoStack)
 		u.mu.Unlock()
 
-		inverse := u.applyStackItem(item)
+		inverse := u.applyStackItem(item, snap)
+		u.stackMu.Lock()
+		delete(u.snaps, snap)
+		u.stackMu.Unlock()
 		if inverse == nil {
 			continue
 		}
@@ -259,6 +271,7 @@ func (u *UndoManager) pop(redo bool) bool {
 			return true
 		}
 		u.stackMu.Lock()
+		u.freezeLocked()
 		switch {
 		case raced:
 			// Edits captured during the apply came after it: keep them on top.
@@ -304,6 +317,7 @@ func (u *UndoManager) Clear() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.stackMu.Lock()
+	u.freezeLocked()
 	defer u.stackMu.Unlock()
 	clear(u.undoStack)
 	clear(u.redoStack)
@@ -351,9 +365,13 @@ func (u *UndoManager) captureTransaction(txn *Transaction) {
 	now := time.Now()
 	merge := len(u.undoStack) > 0 && !u.lastTxnTime.IsZero() && now.Sub(u.lastTxnTime) <= u.captureTimeout
 	u.stackMu.Lock()
+	u.freezeLocked()
 	if merge {
 		top := u.undoStack[len(u.undoStack)-1]
 		top.insertions.Merge(item.insertions)
+		if len(u.snaps) > 0 {
+			top.deletions = cloneDeleteSet(top.deletions)
+		}
 		top.deletions.Merge(item.deletions)
 	} else {
 		u.undoStack = append(u.undoStack, item)
@@ -373,7 +391,7 @@ func (u *UndoManager) captureTransaction(txn *Transaction) {
 // returns a new StackItem representing what that inversion did (for the
 // opposite stack). Returns nil if it changed nothing (e.g. every referenced
 // item was already deleted or GC'd).
-func (u *UndoManager) applyStackItem(item *StackItem) *StackItem {
+func (u *UndoManager) applyStackItem(item *StackItem, snap *stackSnap) *StackItem {
 	var resultItem *StackItem
 
 	u.doc.Transact(func(txn *Transaction) {
@@ -401,7 +419,7 @@ func (u *UndoManager) applyStackItem(item *StackItem) *StackItem {
 		// the same stack item were created and deleted within it, so they stay
 		// deleted (Yjs popStackItem).
 		var toRedo []*Item
-		pass := &redoPass{set: make(map[*Item]struct{}), insertions: item.insertions}
+		pass := &redoPass{set: make(map[*Item]struct{}), insertions: item.insertions, snap: snap}
 		u.iterateItems(txn, item.deletions, func(it *Item) {
 			if !it.Deleted || !u.itemInScope(it) || item.insertions.IsDeleted(it.ID) {
 				return
@@ -548,7 +566,7 @@ func (u *UndoManager) redoItem(txn *Transaction, item *Item, rest []*Item, p *re
 		// that are undo/redo history; any other later value is a remote edit,
 		// which undo must not overwrite (Yjs redoItem).
 		left = item
-		for r := nextSameKey(left); r != nil && (r.redone != nil || p.insertions.IsDeleted(r.ID) || u.deletedByStacks(r.ID) || collectedWithParent(r)); r = nextSameKey(left) {
+		for r := nextSameKey(left); r != nil && (r.redone != nil || p.insertions.IsDeleted(r.ID) || u.deletedByStacks(p.snap, r.ID) || collectedWithParent(r)); r = nextSameKey(left) {
 			left = u.followRedone(txn, r)
 		}
 		if left == nil || nextSameKey(left) != nil {
@@ -600,6 +618,7 @@ func (u *UndoManager) redoItem(txn *Transaction, item *Item, rest []*Item, p *re
 type redoPass struct {
 	set        map[*Item]struct{} // items this undo restores
 	insertions DeleteSet          // the stack item's insertions
+	snap       *stackSnap
 	moves      map[*abstractType]map[*Item][]*Item
 	landings   map[ID]landing // where traces split items still to restore
 }
@@ -842,9 +861,17 @@ func isCollectedInDeletedParent(it *Item) bool {
 
 // deletedByStacks reports whether any undo or redo stack item's deletions
 // include id (Yjs isDeletedByUndoStack).
-func (u *UndoManager) deletedByStacks(id ID) bool {
+func (u *UndoManager) deletedByStacks(snap *stackSnap, id ID) bool {
 	u.stackMu.Lock()
 	defer u.stackMu.Unlock()
+	if snap.frozen != nil {
+		for _, ds := range snap.frozen {
+			if ds.IsDeleted(id) {
+				return true
+			}
+		}
+		return false
+	}
 	deleted := func(s *StackItem) bool { return s.deletions.IsDeleted(id) }
 	return slices.ContainsFunc(u.undoStack, deleted) || slices.ContainsFunc(u.redoStack, deleted)
 }
@@ -985,5 +1012,30 @@ func cloneDeleteSet(ds DeleteSet) DeleteSet {
 func (u *UndoManager) fireOnStackItemAdded(item *StackItem, redo bool) {
 	for _, fn := range u.onStackItemAdded {
 		fn(item, redo)
+	}
+}
+
+// stackSnap is what one pop's map-key check reads: the live stacks until a
+// stack changes, then the stacks' deletions as they were at the pop, so an
+// edit that races an undo cannot change its result.
+type stackSnap struct{ frozen []DeleteSet }
+
+// freezeLocked copies the stacks' deletions into every outstanding snapshot
+// not yet frozen. Every stack change calls it first, so an uncontended undo
+// copies nothing. Caller holds stackMu.
+func (u *UndoManager) freezeLocked() {
+	var f []DeleteSet
+	for sn := range u.snaps {
+		if sn.frozen == nil {
+			if f == nil {
+				f = make([]DeleteSet, 0, len(u.undoStack)+len(u.redoStack)+1)
+				for _, st := range [][]*StackItem{u.undoStack, u.redoStack} {
+					for _, it := range st {
+						f = append(f, it.deletions)
+					}
+				}
+			}
+			sn.frozen = f
+		}
 	}
 }
