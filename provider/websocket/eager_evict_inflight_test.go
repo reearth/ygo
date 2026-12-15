@@ -444,8 +444,12 @@ func TestEagerEvict_HandedOnEvictionFiresLastPeerFirst(t *testing.T) {
 	s, store := newHookServer(t)
 	var mu sync.Mutex
 	var order []string
+	var evictedEarly atomic.Bool
 	s.OnLastPeer = func(context.Context, string) {
-		time.Sleep(200 * time.Millisecond)
+		s.rmu.RLock()
+		rm := s.rooms["r"]
+		s.rmu.RUnlock()
+		evictedEarly.Store(rm == nil || !reapSettledResident(s, rm))
 		mu.Lock()
 		order = append(order, "last")
 		mu.Unlock()
@@ -474,7 +478,21 @@ func TestEagerEvict_HandedOnEvictionFiresLastPeerFirst(t *testing.T) {
 	}, 5*time.Second, 5*time.Millisecond)
 	mu.Lock()
 	defer mu.Unlock()
+	assert.False(t, evictedEarly.Load(), "the room was evicted while OnLastPeer was running")
 	assert.Equal(t, []string{"last", "unload"}, order)
+}
+
+// reapSettledResident waits until no reap owns rm, then reports whether rm is
+// still the resident room.
+func reapSettledResident(s *Server, rm *room) bool {
+	waitFor(func() bool {
+		rm.mu.Lock()
+		defer rm.mu.Unlock()
+		return !rm.reaping
+	})
+	s.rmu.RLock()
+	defer s.rmu.RUnlock()
+	return s.rooms["r"] == rm
 }
 
 // Peers that reconnect during each of a force close's flushes do not make it
@@ -577,19 +595,27 @@ func waitFor(cond func() bool) bool {
 // A caller that leaves while the last peer's OnLastPeer runs does not evict
 // the room until OnLastPeer has returned.
 func TestEagerEvict_CallerLeavingDuringOnLastPeerWaitsForIt(t *testing.T) {
+	testEvictionWaitsForOnLastPeer(t, false)
+}
+
+// Nor does a failed join's eviction that runs during OnLastPeer.
+func TestEagerEvict_FailedJoinDuringOnLastPeerWaitsForIt(t *testing.T) {
+	testEvictionWaitsForOnLastPeer(t, true)
+}
+
+func testEvictionWaitsForOnLastPeer(t *testing.T, failedJoin bool) {
 	s, _ := newHookServer(t)
 	unloaded := make(chan struct{})
 	s.OnUnloadDocument = func(context.Context, string) { close(unloaded) }
 	var held atomic.Pointer[room]
 	early := make(chan bool, 1)
 	s.OnLastPeer = func(context.Context, string) {
-		s.releaseInflightAsync("r", held.Load())
-		select {
-		case <-unloaded:
-			early <- true
-		case <-time.After(300 * time.Millisecond): // only bounds the wait for a bad unload
-			early <- false
+		rm := held.Load()
+		if failedJoin {
+			s.evictIdleRoom("r", rm, time.Time{}) // as a failed join cleans up
 		}
+		s.releaseInflightAsync("r", rm)
+		early <- !reapSettledResident(s, rm)
 	}
 	ts := httptest.NewServer(s)
 	t.Cleanup(ts.Close)
@@ -601,7 +627,7 @@ func TestEagerEvict_CallerLeavingDuringOnLastPeerWaitsForIt(t *testing.T) {
 	_ = conn.Close()
 	select {
 	case e := <-early:
-		assert.False(t, e, "OnUnloadDocument fired while OnLastPeer was running")
+		assert.False(t, e, "the room was evicted while OnLastPeer was running")
 	case <-time.After(5 * time.Second):
 		t.Fatal("OnLastPeer never ran")
 	}

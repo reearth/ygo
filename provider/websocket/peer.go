@@ -605,6 +605,9 @@ func (p *peer) handleDisconnect() {
 		rm.epoch++
 		empty := len(rm.peers) == 0
 		epoch := rm.epoch
+		if empty {
+			rm.lastPeerHooks++
+		}
 		rm.mu.Unlock()
 		p.server.rmu.Unlock()
 
@@ -730,6 +733,12 @@ func (p *peer) handleDisconnect() {
 					hook(context.Background(), p.roomName)
 				})
 			}
+		}
+		if empty {
+			rm.mu.Lock()
+			rm.lastPeerHooks--
+			handOff = handOff || (rm.evictPending && rm.lastPeerHooks == 0)
+			rm.mu.Unlock()
 		}
 		if handOff { // after OnLastPeer, which fires before OnUnloadDocument
 			p.server.deferEagerReap(p.roomName, rm)

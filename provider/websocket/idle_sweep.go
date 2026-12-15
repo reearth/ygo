@@ -186,11 +186,11 @@ func (s *Server) deferEagerReap(name string, rm *room) {
 	}
 }
 
-// handToCaller leaves the eager eviction of an empty room a caller is inside
-// to that caller's exit, since no sweeper would come back for it; rm.mu must be
-// held.
+// handToCaller leaves the eager eviction of an empty room a caller or an
+// OnLastPeer is inside to the last of them out, since no sweeper would come
+// back for it; rm.mu must be held.
 func (s *Server) handToCaller(rm *room) {
-	if s.RoomIdleTimeout <= 0 && len(rm.peers) == 0 && rm.inflight > 0 {
+	if s.RoomIdleTimeout <= 0 && len(rm.peers) == 0 && (rm.inflight > 0 || rm.lastPeerHooks > 0) {
 		rm.evictPending = true
 	}
 }
@@ -204,7 +204,8 @@ const maxEvictFlushes = 4
 func (s *Server) evictIdleRoomOnce(name string, rm *room, expectIdle time.Time) (evicted, retry bool) {
 	// A rejected join must not flush a room that still has peers or callers.
 	rm.mu.Lock()
-	eligible := len(rm.peers) == 0 && rm.inflight == 0 && rm.idleSince.Equal(expectIdle)
+	eligible := len(rm.peers) == 0 && rm.inflight == 0 && rm.lastPeerHooks == 0 &&
+		rm.idleSince.Equal(expectIdle)
 	epoch := rm.epoch
 	s.handToCaller(rm)
 	rm.mu.Unlock()
@@ -242,7 +243,8 @@ func (s *Server) evictIdleRoomOnce(name string, rm *room, expectIdle time.Time) 
 	// Re-check under the locks: only evict a room that is STILL empty and STILL
 	// carries the exact idle stamp we snapshotted. This mirrors handleDisconnect's
 	// own re-check and is the guarantee that we never evict on idleSince alone.
-	if len(rm.peers) == 0 && rm.idleSince.Equal(expectIdle) && rm.inflight == 0 {
+	if len(rm.peers) == 0 && rm.idleSince.Equal(expectIdle) && rm.inflight == 0 &&
+		rm.lastPeerHooks == 0 {
 		if current, ok := s.rooms[name]; ok && current == rm {
 			delete(s.rooms, name)
 			evicted = true

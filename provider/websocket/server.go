@@ -790,6 +790,10 @@ type room struct {
 	// reaping is set while a reap goroutine owns the room, so callers leaving
 	// meanwhile do not start more. Guarded by mu.
 	reaping bool
+	// lastPeerHooks counts last-peer leaves whose OnLastPeer has not returned;
+	// no eviction pass runs meanwhile, so OnUnloadDocument comes after it.
+	// Guarded by mu.
+	lastPeerHooks int
 	// joining counts the inflight callers that are WS joins, which a force
 	// close does not wait for: it closes their peers if they register in time.
 	// Guarded by mu.
@@ -2047,7 +2051,8 @@ func (s *Server) reapAsync(name string, rm *room) {
 // empty room meanwhile, in which case it reports that the reap should go again.
 func (s *Server) endReap(rm *room, done bool) (again bool) {
 	rm.mu.Lock()
-	again = !done && rm.evictPending && rm.inflight == 0 && len(rm.peers) == 0
+	again = !done && rm.evictPending && rm.inflight == 0 && len(rm.peers) == 0 &&
+		rm.lastPeerHooks == 0
 	rm.reaping = again
 	rm.mu.Unlock()
 	return again
