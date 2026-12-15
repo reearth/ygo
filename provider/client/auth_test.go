@@ -42,13 +42,8 @@ import (
 // handshake, it does not replace or block it (see provider/websocket's
 // OnTokenAuth doc: "it is NOT a document-confidentiality gate").
 func TestClient_Auth_CorrectTokenSyncs(t *testing.T) {
-	// authDone establishes a happens-before edge between the server's
-	// OnTokenAuth goroutine writing gotRoom/gotToken and this test's
-	// goroutine reading them below. Synced() closing is NOT enough on its
-	// own: the test reads them on another goroutine than the server's, and
-	// only this channel orders that read after the hook's writes. Racing
-	// that read against the hook's write (rather than synchronizing on it)
-	// is exactly what `-race` catches without this channel.
+	// authDone orders the test's reads of gotRoom/gotToken after the hook's
+	// writes, which Synced() alone does not.
 	authDone := make(chan struct{})
 	var gotRoom, gotToken string
 	srv, ts := startServer(t, func(s *ygws.Server) {

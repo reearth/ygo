@@ -164,9 +164,8 @@ func v2Item(item *Item) []byte {
 	return enc.toBytes()
 }
 
-// v2Ref is a V2 update of client 30's "q" whose origin (or, with right, right
-// origin) is client 9's struct at clock. The encoder writes a clock past 2^63
-// as a negative one.
+// v2Ref is a V2 update of client 30's "q" whose origin (right origin, with
+// right) is 9:clock, written negative past 2^63.
 func v2Ref(right bool, clock uint64) []byte {
 	ref := &ID{Client: 9, Clock: clock}
 	item := &Item{ID: ID{Client: 30}, Content: NewContentString("q")}

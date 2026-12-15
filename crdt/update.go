@@ -1322,11 +1322,8 @@ func clientsSorted[T any](m map[ClientID]T) []ClientID {
 	return out
 }
 
-// maxSafeInteger is JavaScript's Number.MAX_SAFE_INTEGER, 2^53-1: a Yjs peer
-// holds no clock past it exactly, so no update an honest peer sends has one.
-// The decoders refuse a struct, origin, parent or delete-range clock past it,
-// because both encodings can carry every clock up to it and V2 cannot carry
-// one much past it (its clock columns hold 55 bits).
+// maxSafeInteger is the largest clock the decoders accept: no Yjs peer holds
+// one past Number.MAX_SAFE_INTEGER exactly.
 const maxSafeInteger = 1<<53 - 1
 
 // readClock reads a struct clock, refused past maxSafeInteger.
@@ -1338,15 +1335,11 @@ func readClock(dec *encoding.Decoder) (uint64, error) {
 	return clock, err
 }
 
-// maxClient is the largest client ID a V2 update can carry: V2 writes its
-// client column as lib0 VarInts, whose magnitude holds 55 bits. The V1
-// decoder refuses a struct, origin or parent client past it, so every struct
-// a V1 update brings can be written again as V2. Yjs client IDs fit in 53 bits.
+// maxClient is the largest client ID the decoders accept, so that any update
+// they take can be re-encoded as V2, whose VarInts hold 55 bits.
 const maxClient = 1<<55 - 1
 
-// readID reads a V1 client and clock: a struct group's start, or an origin,
-// right origin or parent reference. It refuses a client past maxClient and a
-// clock past maxSafeInteger.
+// readID reads a V1 client and clock, refused past maxClient or maxSafeInteger.
 func readID(dec *encoding.Decoder) (ID, error) {
 	client, err := dec.ReadVarUint()
 	if err != nil {

@@ -32,8 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Server.CloseRoomWithin` and `Server.CloseRoomWithinContext`.**
   `CloseRoom(name, true)` returns `ErrRoomInUse` while an `Apply` callback or
   a relay `Inject` is inside the room, and keeps the room resident; if the
-  close had already closed the peers, the room is evicted when that caller
-  returns, so a retry can get `ErrRoomNotFound`.
+  close had already closed the peers, with `RoomIdleTimeout == 0` the room is
+  evicted when that caller returns, so a retry can get `ErrRoomNotFound`, and
+  with `RoomIdleTimeout > 0` the idle sweeper reclaims it.
   `CloseRoomWithin(name, doc, force)` is the close a caller makes from inside
   its own `Apply` on the room, as the callback's last act: `doc` is the
   document `Apply` passed to the callback, and that one caller is discounted.
@@ -62,7 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`provider/websocket`: `Shutdown` waits for the connections it serves**,
   bounded by its `ctx`, so no hook a connection runs (`OnTokenAuth`,
   `OnPeerUpdate`, `OnLastPeer`, `OnUnloadDocument`, …) is still running when it
-  returns `nil`. Once it has begun, the server makes no relay `RoomActivated`
+  returns `nil`. Once it has begun, the server starts no relay `RoomActivated`
   or `RoomDeactivated` call. By @sjawhar (#342).
 - **`provider/websocket`: the last peer's leave no longer evicts a room an
   `Apply`, a relay `Inject` or a join is inside**, in eager-evict mode

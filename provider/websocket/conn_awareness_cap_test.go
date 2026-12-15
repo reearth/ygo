@@ -636,10 +636,8 @@ func TestConnAwarenessCap_DisconnectRemovesOnlyLiveIDs(t *testing.T) {
 	require.False(t, removed[idB], "disconnect re-removed an already-removed client")
 }
 
-// drainHandshakeFrames completes the connect handshake (step-1, the awareness
-// state when the room has one, and the step-2 answer to this peer's step-1),
-// so the next frame read is a broadcast. The awareness state carries existing
-// tombstones, which would otherwise be mistaken for a removal broadcast.
+// drainHandshakeFrames reads the connect handshake, whose awareness state
+// carries tombstones that would otherwise read as a removal broadcast.
 func drainHandshakeFrames(t *testing.T, conn *gws.Conn) {
 	t.Helper()
 	require.NoError(t, drainConnErr(conn, crdt.New()))

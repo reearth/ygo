@@ -243,9 +243,10 @@ a relay `Inject` is in the room. `CloseRoom(name, true)` closes the peers,
 and a join in progress too, but returns `ErrRoomInUse` while an `Apply`
 callback or relay `Inject` is inside: the room stays resident, and when that
 caller was inside before the call, no peer is disconnected. A caller that
-enters while `force` is closing the peers leaves those peers closed, and
-the room is evicted when that caller returns, so a retry can get
-`ErrRoomNotFound`. Evicting such a room would take the document away from a caller still
+enters while `force` is closing the peers leaves those peers closed; with
+`RoomIdleTimeout` at zero the room is then evicted when that caller
+returns, so a retry can get `ErrRoomNotFound`, and otherwise the idle
+sweeper reclaims it. Evicting such a room would take the document away from a caller still
 mutating it, and `force` exists to close connected peers rather than to
 interrupt a server-side writer. The refusal is transient; retry once that
 caller has returned.

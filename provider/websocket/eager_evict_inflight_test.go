@@ -4,12 +4,15 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/reearth/ygo/cluster"
 	"github.com/reearth/ygo/crdt"
 )
 
@@ -126,33 +129,57 @@ func peerCount(s *Server, room string) int {
 	return len(rm.peers)
 }
 
-// The reap Apply and relay Inject hand to a goroutine evicts the room the last
-// peer left while they were inside it, and Shutdown joins it.
-func TestEagerEvict_LastPeerLeavesMidInject_AsyncReap(t *testing.T) {
+// A relay Inject the last peer leaves during evicts the room on its way out,
+// on a goroutine Shutdown joins.
+func TestEagerEvict_LastPeerLeavesMidInject_ShutdownJoinsReap(t *testing.T) {
 	s := NewServer()
 	left := make(chan struct{}, 1)
 	s.OnLastPeer = func(context.Context, string) { left <- struct{}{} }
+	unloading, unload := make(chan struct{}), make(chan struct{})
+	s.OnUnloadDocument = func(context.Context, string) {
+		close(unloading)
+		<-unload
+	}
 	ts := httptest.NewServer(s)
 	t.Cleanup(ts.Close)
 
 	conn := dialRoomInternal(t, ts, "r")
 	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 5*time.Second, 5*time.Millisecond)
-	rm, _, err := s.getOrCreateRoom(context.Background(), "r") // as Inject holds it
-	require.NoError(t, err)
+	s.rmu.RLock()
+	rm := s.rooms["r"]
+	s.rmu.RUnlock()
+	inside, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unsub := rm.doc.OnUpdate(func([]byte, any) { once.Do(func() { close(inside); <-release }) })
+	defer unsub()
+
+	remote := crdt.New(crdt.WithClientID(7))
+	txt := remote.GetText("t")
+	remote.Transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, "x", nil) })
+	injected := make(chan error, 1)
+	go func() {
+		injected <- s.Inject(context.Background(), cluster.Inbound{Room: "r", Kind: cluster.KindSync, Data: crdt.EncodeStateAsUpdateV1(remote, nil)})
+	}()
+	<-inside
 	_ = conn.Close()
 	select {
 	case <-left:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the peer never left")
 	}
-	require.Equal(t, 1, roomCount(s))
+	require.Equal(t, 1, roomCount(s), "the room was evicted under the Inject")
 
-	s.releaseInflightAsync("r", rm)
-	require.Eventually(t, func() bool { return roomCount(s) == 0 }, 5*time.Second, 5*time.Millisecond,
-		"the last caller out left an empty eager-mode room resident")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	close(release)
+	require.NoError(t, <-injected)
+	select {
+	case <-unloading:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Inject left an empty eager-mode room resident")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	require.NoError(t, s.Shutdown(ctx))
+	require.ErrorIs(t, s.Shutdown(ctx), context.DeadlineExceeded, "Shutdown returned while the reap's hook ran")
+	close(unload)
 }
 
 // Once Shutdown has begun, a caller's exit starts no reap.
@@ -168,4 +195,112 @@ func TestEagerEvict_NoAsyncReapAfterShutdown(t *testing.T) {
 	s.releaseInflightAsync("r", rm)
 	assert.Equal(t, int64(0), s.serving.n.Load(), "a reap started after Shutdown")
 	assert.Equal(t, 1, roomCount(s))
+}
+
+// hookStore calls onStore, when set, at each StoreUpdate.
+type hookStore struct {
+	mu      sync.Mutex
+	onStore func()
+}
+
+func (h *hookStore) LoadDoc(string) ([]byte, error) { return nil, nil }
+
+func (h *hookStore) StoreUpdate(string, []byte) error {
+	h.mu.Lock()
+	f := h.onStore
+	h.mu.Unlock()
+	if f != nil {
+		f()
+	}
+	return nil
+}
+
+func (h *hookStore) set(f func()) {
+	h.mu.Lock()
+	h.onStore = f
+	h.mu.Unlock()
+}
+
+// A caller that commits during an eviction's flush and leaves before its
+// re-check has its edit stored before the room leaves the server, so a reload
+// in between cannot miss it.
+func TestEagerEvict_EditDuringEvictFlushIsStoredBeforeEviction(t *testing.T) {
+	store := &hookStore{}
+	s := NewServerWithPersistence(store)
+	s.PersistCoalesceWindow = time.Hour
+	s.PersistCoalesceMaxWait = time.Hour
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+
+	write := func(text string) {
+		rm, _, err := s.getOrCreateRoom(context.Background(), "r")
+		require.NoError(t, err)
+		txt := rm.doc.GetText("t")
+		rm.doc.Transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, text, nil) })
+		s.releaseInflight(rm)
+	}
+	write("a")
+	s.rmu.RLock()
+	rm := s.rooms["r"]
+	s.rmu.RUnlock()
+
+	storing, release := make(chan struct{}), make(chan struct{})
+	store.set(func() {
+		store.set(nil)
+		close(storing)
+		<-release
+	})
+	evicted := make(chan bool, 1)
+	go func() { evicted <- s.evictIdleRoom("r", rm, time.Time{}) }()
+	<-storing // the flush of "a" is in the adapter
+
+	write("b")
+	residentAtStore := make(chan int, 1)
+	store.set(func() {
+		store.set(nil)
+		residentAtStore <- roomCount(s)
+	})
+	close(release)
+
+	select {
+	case n := <-residentAtStore:
+		assert.Equal(t, 1, n, "the room left the server before the edit made during its flush was stored")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the edit made during the flush was never stored")
+	}
+	require.True(t, <-evicted)
+}
+
+// An eviction attempt on a room a caller holds returns without flushing it.
+func TestEvictIdleRoom_HeldRoomIsNotFlushed(t *testing.T) {
+	store := &hookStore{}
+	s := NewServerWithPersistence(store)
+	s.PersistCoalesceWindow = time.Hour
+	s.PersistCoalesceMaxWait = time.Hour
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+
+	rm, _, err := s.getOrCreateRoom(context.Background(), "r")
+	require.NoError(t, err)
+	txt := rm.doc.GetText("t")
+	rm.doc.Transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, "pending", nil) })
+	var stored atomic.Bool
+	store.set(func() { stored.Store(true) })
+
+	assert.False(t, s.evictIdleRoom("r", rm, time.Time{}))
+	assert.False(t, stored.Load(), "an eviction flushed a room a caller holds")
+	s.releaseInflight(rm)
+}
+
+// CloseRoomWithin with no caller inside reports that before any peer check.
+func TestCloseRoomWithin_NotInApplyBeforePeerCheck(t *testing.T) {
+	s := NewServer()
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	dialRoomInternal(t, ts, "r")
+	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 5*time.Second, 5*time.Millisecond)
+	s.rmu.RLock()
+	doc := s.rooms["r"].doc
+	s.rmu.RUnlock()
+
+	assert.ErrorIs(t, s.CloseRoomWithin("r", doc, false), ErrNotInApply)
 }

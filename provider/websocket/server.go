@@ -791,6 +791,9 @@ type room struct {
 	// close does not wait for: it closes their peers if they register in time.
 	// Guarded by mu.
 	joining int
+	// epoch counts caller exits and peer registrations, so an eviction can tell
+	// that something committed during its flush. Guarded by mu.
+	epoch uint64
 }
 
 // clearIdle marks the room as non-idle. Used by the immediate-mutation callers
@@ -1982,6 +1985,7 @@ func (s *Server) release(rm *room, join bool) (reap bool) {
 	if join {
 		rm.joining--
 	}
+	rm.epoch++
 	reap = rm.inflight == 0 && rm.evictPending
 	rm.mu.Unlock()
 	return reap
@@ -2332,6 +2336,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Either way an occupied room never keeps a stale idle stamp.
 	rm.idleSince = time.Time{}
 	rm.evictPending = false
+	rm.epoch++
 	// This inflight join is now a registered peer: convert it atomically with
 	// the peers++ above rather than calling releaseInflight (#193 review).
 	rm.inflight--

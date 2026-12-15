@@ -895,13 +895,15 @@ func TestUnit_LastPeerLeave_ApplyInFlight_KeepsRoom(t *testing.T) {
 		require.NoError(t, conn.Close())
 		recv(t, left, "the last peer to leave") // OnLastPeer fires after the eviction decision
 		transact(func(txn *crdt.Transaction) { m.Set(txn, "after", "2") })
-	}))
 
-	doc := srv.GetDoc("room")
-	require.NotNil(t, doc, "the room an Apply was writing must still be resident")
-	got, ok := doc.GetMap("m").Get("after")
-	require.True(t, ok, "the mutation made after the last peer left was lost")
-	assert.Equal(t, "2", got)
+		resident := srv.GetDoc("room")
+		require.Same(t, doc, resident, "the room an Apply was writing must still be resident")
+		got, ok := resident.GetMap("m").Get("after")
+		require.True(t, ok, "the mutation made after the last peer left was lost")
+		assert.Equal(t, "2", got)
+	}))
+	// The Apply, the last caller out, evicts the room on its way out.
+	require.Eventually(t, func() bool { return srv.GetDoc("room") == nil }, 5*time.Second, 5*time.Millisecond)
 }
 
 // TestUnit_CloseRoom_ApplyInFlight_ErrRoomInUse runs a closer outside any

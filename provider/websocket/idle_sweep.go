@@ -157,12 +157,31 @@ func (s *Server) sweepIdleRooms(now time.Time) {
 // the retained batch is retried on the next sweep / teardown, and a reconnect
 // meanwhile finds the warm in-memory doc rather than reloading a stale store.
 func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool {
+	// Each pass flushes again when a caller left or a peer joined during the
+	// last flush, since what it committed may have missed that flush.
+	for range maxEvictFlushes {
+		evicted, retry := s.evictIdleRoomOnce(name, rm, expectIdle)
+		if !retry {
+			return evicted
+		}
+	}
+	return false
+}
+
+// maxEvictFlushes bounds evictIdleRoom's flushes; a room still busy after them
+// stays resident, and its last caller out retries.
+const maxEvictFlushes = 4
+
+// evictIdleRoomOnce is one flush-and-evict pass of evictIdleRoom; retry means
+// a caller left or a peer joined during its flush.
+func (s *Server) evictIdleRoomOnce(name string, rm *room, expectIdle time.Time) (evicted, retry bool) {
 	// A rejected join must not flush a room that still has peers or callers.
 	rm.mu.Lock()
 	eligible := len(rm.peers) == 0 && rm.inflight == 0 && rm.idleSince.Equal(expectIdle)
+	epoch := rm.epoch
 	rm.mu.Unlock()
 	if !eligible {
-		return false
+		return false, false
 	}
 	// FLUSH-BEFORE-EVICT (#175 follow-up). Make the pending coalesced batch
 	// durable while rm is still in s.rooms and the worker is still alive. No lock
@@ -181,12 +200,16 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 	}
 	if !flushOK {
 		// Abort: keep room + worker alive so the retained batch is retried later.
-		return false
+		return false, false
 	}
 
-	evicted := false
 	s.rmu.Lock()
 	rm.mu.Lock()
+	if rm.epoch != epoch {
+		rm.mu.Unlock()
+		s.rmu.Unlock()
+		return false, true
+	}
 	// Re-check under the locks: only evict a room that is STILL empty and STILL
 	// carries the exact idle stamp we snapshotted. This mirrors handleDisconnect's
 	// own re-check and is the guarantee that we never evict on idleSince alone.
@@ -208,7 +231,7 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 	s.rmu.Unlock()
 
 	if !evicted {
-		return false
+		return false, false
 	}
 
 	// Wait for the persistence goroutine to drain and exit before the room
@@ -224,5 +247,5 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 			hook(context.Background(), name)
 		})
 	}
-	return true
+	return true, false
 }

@@ -6,16 +6,9 @@ import (
 	"sync/atomic"
 )
 
-// inFlight counts goroutines inside a section that Shutdown joins, such as a
-// served connection or a commit on its way to the persistence adapter.
-//
-// zero is a broadcast latch, replaced and closed on each 1→0 transition. A
-// close rather than a token hand-off, because Shutdown may be called
-// concurrently (shutdownOnce implies as much) and a single wake token would be
-// consumed by one caller, parking the others until their contexts expired. A
-// plain sync.WaitGroup is unusable because producers appear at arbitrary
-// times, so Add would race Wait. zero is nil on a zero-value Server, where
-// nothing waits.
+// inFlight counts goroutines inside a section that Shutdown joins. zero is
+// closed, and replaced, on each 1→0 transition so that every concurrent
+// Shutdown wakes; a WaitGroup would race its Add against Wait.
 type inFlight struct {
 	n    atomic.Int64
 	mu   sync.Mutex // never taken by enter; by leave only on a 1→0 transition

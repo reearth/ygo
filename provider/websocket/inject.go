@@ -494,8 +494,9 @@ func encodeBroadcastWire(update []byte) []byte {
 // returns ErrRoomHasPeers. With force, an Apply callback or relay Inject inside
 // the room returns ErrRoomInUse without waiting and leaves the room resident; a
 // caller already inside is refused before any peer is closed, and one that
-// enters while force closes the peers leaves those peers closed, and evicts the
-// room when it returns, so a retry can get ErrRoomNotFound. A join in
+// enters while force closes the peers leaves those peers closed, and with
+// RoomIdleTimeout zero evicts the room when it returns, so a retry can get
+// ErrRoomNotFound. A join in
 // progress does not refuse a force close: its peer is closed if it registers
 // before the room is deleted, and refused if after. A caller inside its own
 // Apply on the room uses CloseRoomWithin.
@@ -537,10 +538,8 @@ func (s *Server) CloseRoomWithinContext(ctx context.Context, name string, doc *c
 	return s.closeRoom(ctx, name, force, doc)
 }
 
-// closeInUseErr returns the error a close gets from the callers inside the
-// room, counting the calling Apply as one unit when within is set: without
-// force any other caller keeps the room, with force a join does not. rm.mu
-// must be held.
+// closeInUseErr refuses a close while another caller is inside the room, the
+// calling Apply discounted when within is set; rm.mu must be held.
 func (rm *room) closeInUseErr(within *crdt.Doc, force bool) error {
 	self := 0
 	if within != nil {
@@ -617,18 +616,17 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 		s.rmu.Unlock()
 		return ErrRoomNotFound
 	}
-	peerCount := len(rm.peers)
-	if peerCount > 0 && !force {
-		rm.mu.Unlock()
-		s.rmu.Unlock()
-		return ErrRoomHasPeers
-	}
 	// Refuse before closing any peer; the delete below checks again because
 	// both locks are released in between.
 	if err := rm.closeInUseErr(within, force); err != nil {
 		rm.mu.Unlock()
 		s.rmu.Unlock()
 		return err
+	}
+	if len(rm.peers) > 0 && !force {
+		rm.mu.Unlock()
+		s.rmu.Unlock()
+		return ErrRoomHasPeers
 	}
 
 	// Collect peers and done channels for force-close.
@@ -689,15 +687,15 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	// leaves s.rooms under s.rmu, so these are the last peers. A caller keeps
 	// the room either way, as evictIdleRoom does.
 	rm.mu.Lock()
-	if !force && len(rm.peers) > 0 {
-		rm.mu.Unlock()
-		s.rmu.Unlock()
-		return ErrRoomHasPeers
-	}
 	if err := rm.closeInUseErr(within, force); err != nil {
 		rm.mu.Unlock()
 		s.rmu.Unlock()
 		return err
+	}
+	if !force && len(rm.peers) > 0 {
+		rm.mu.Unlock()
+		s.rmu.Unlock()
+		return ErrRoomHasPeers
 	}
 	latePeers, lateDones := peerHandles(rm)
 	delete(s.rooms, name)
@@ -752,10 +750,8 @@ func peerHandles(rm *room) ([]*peer, []chan struct{}) {
 	return peers, dones
 }
 
-// closePeerConns closes each peer's connection, dropping its unhandled input,
-// then waits for each done channel, which a peer's read loop closes when it
-// exits. The caller holds neither s.rmu nor rm.mu: each peer's
-// handleDisconnect takes both.
+// closePeerConns closes the peers and waits for their read loops; the caller
+// must hold neither s.rmu nor rm.mu, which handleDisconnect takes.
 func closePeerConns(peers []*peer, dones []chan struct{}) {
 	for _, p := range peers {
 		p.closeConn()

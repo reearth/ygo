@@ -742,7 +742,7 @@ surface, or a read-back via `LoadDoc`/`Compact`.
 and cannot be made so.** A transaction that *begins* committing after `Shutdown`
 has observed its last in-flight write is not covered: the producer is code
 holding a `*crdt.Doc`, which the server cannot join. Peer read loops are joined
-since v1.56.0: `Shutdown` waits, bounded by its `ctx`, for every `ServeHTTP`
+since v1.62.0: `Shutdown` waits, bounded by its `ctx`, for every `ServeHTTP`
 call in progress. Under the precondition above, and when that wait ends
 before `ctx` expires, no peer commits after it.
 
@@ -769,7 +769,7 @@ before `ctx` expires, no peer commits after it.
   `OnUnloadDocument`), for an adapter `LoadDoc` of a room the connection
   loads, and for a relay `RoomActivated` or `RoomDeactivated` call that the
   connection started before `Shutdown` began. One that blocks holds `Shutdown`
-  until it returns or `ctx` expires. Before v1.56.0 `Shutdown` returned `nil`
+  until it returns or `ctx` expires. Before v1.62.0 `Shutdown` returned `nil`
   while they still ran.
 - **Writes for a room the server already considers gone.** Nothing calls
   `doc.Destroy` on teardown, so a caller that retains the `*crdt.Doc` (from
