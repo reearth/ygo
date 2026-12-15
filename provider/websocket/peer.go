@@ -684,8 +684,8 @@ func (p *peer) handleDisconnect() {
 			if stillEmpty && flushOK {
 				if idleTimeout > 0 {
 					rm.idleSince = time.Now()
-				} else if rm.inflight == 0 && rm.epoch == epoch {
-					evict = true
+				} else if rm.inflight == 0 && rm.epoch == epoch && rm.lastPeerHooks == 1 {
+					evict = true // only this leave's OnLastPeer is pending
 				} else {
 					// A caller inside the room would lose its later writes, and one
 					// that left during the flush may have missed it, so the room is

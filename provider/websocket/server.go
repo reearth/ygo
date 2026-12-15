@@ -783,20 +783,17 @@ type room struct {
 	// concurrent joiner is still in the process of joining. CloseRoom refuses
 	// on it too (see closeInUseErr).
 	inflight int
-	// evictPending asks, in eager-evict mode, that the room be evicted once it
-	// is empty: the last caller out starts the reap, and a peer's join clears
-	// it. Guarded by mu.
+	// evictPending, guarded by mu, asks in eager-evict mode that the room be
+	// evicted once it is empty, by the last caller out; a peer's join clears it.
 	evictPending bool
-	// reaping is set while a reap goroutine owns the room, so callers leaving
-	// meanwhile do not start more. Guarded by mu.
+	// reaping, guarded by mu, is set while a reap goroutine owns the room, so
+	// callers leaving meanwhile do not start more.
 	reaping bool
-	// lastPeerHooks counts last-peer leaves whose OnLastPeer has not returned;
-	// no eviction pass runs meanwhile, so OnUnloadDocument comes after it.
-	// Guarded by mu.
+	// lastPeerHooks, guarded by mu, counts last-peer leaves whose OnLastPeer
+	// has not returned, during which no eviction runs.
 	lastPeerHooks int
-	// joining counts the inflight callers that are WS joins, which a force
-	// close does not wait for: it closes their peers if they register in time.
-	// Guarded by mu.
+	// joining, guarded by mu, counts the inflight callers that are WS joins,
+	// which a force close closes rather than waits for.
 	joining int
 	// epoch counts caller exits and peer leaves, guarded by mu, so an eviction
 	// can tell that someone committed during its flush and is gone.

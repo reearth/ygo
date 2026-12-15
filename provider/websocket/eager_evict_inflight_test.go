@@ -449,7 +449,7 @@ func TestEagerEvict_HandedOnEvictionFiresLastPeerFirst(t *testing.T) {
 		s.rmu.RLock()
 		rm := s.rooms["r"]
 		s.rmu.RUnlock()
-		evictedEarly.Store(rm == nil || !reapSettledResident(s, rm))
+		evictedEarly.Store(rm == nil || evictedDuringHook(s, rm))
 		mu.Lock()
 		order = append(order, "last")
 		mu.Unlock()
@@ -483,16 +483,24 @@ func TestEagerEvict_HandedOnEvictionFiresLastPeerFirst(t *testing.T) {
 }
 
 // reapSettledResident waits until no reap owns rm, then reports whether rm is
-// still the resident room.
-func reapSettledResident(s *Server, rm *room) bool {
-	waitFor(func() bool {
+// still the resident room; settled is false if a reap still owned it at the
+// deadline.
+func reapSettledResident(s *Server, rm *room) (resident, settled bool) {
+	settled = waitFor(func() bool {
 		rm.mu.Lock()
 		defer rm.mu.Unlock()
 		return !rm.reaping
 	})
 	s.rmu.RLock()
 	defer s.rmu.RUnlock()
-	return s.rooms["r"] == rm
+	return s.rooms["r"] == rm, settled
+}
+
+// evictedDuringHook reports whether rm was evicted, or a reap still owned it,
+// at this point inside an OnLastPeer.
+func evictedDuringHook(s *Server, rm *room) bool {
+	resident, settled := reapSettledResident(s, rm)
+	return rm == nil || !resident || !settled
 }
 
 // Peers that reconnect during each of a force close's flushes do not make it
@@ -598,7 +606,8 @@ func TestEagerEvict_CallerLeavingDuringOnLastPeerWaitsForIt(t *testing.T) {
 	testEvictionWaitsForOnLastPeer(t, false)
 }
 
-// Nor does a failed join's eviction that runs during OnLastPeer.
+// Nor does an eviction a failed join starts during OnLastPeer, with no caller
+// left inside.
 func TestEagerEvict_FailedJoinDuringOnLastPeerWaitsForIt(t *testing.T) {
 	testEvictionWaitsForOnLastPeer(t, true)
 }
@@ -611,11 +620,11 @@ func testEvictionWaitsForOnLastPeer(t *testing.T, failedJoin bool) {
 	early := make(chan bool, 1)
 	s.OnLastPeer = func(context.Context, string) {
 		rm := held.Load()
-		if failedJoin {
-			s.evictIdleRoom("r", rm, time.Time{}) // as a failed join cleans up
-		}
 		s.releaseInflightAsync("r", rm)
-		early <- !reapSettledResident(s, rm)
+		if failedJoin {
+			s.evictIdleRoom("r", rm, time.Time{}) // as a failed creator join cleans up
+		}
+		early <- evictedDuringHook(s, rm)
 	}
 	ts := httptest.NewServer(s)
 	t.Cleanup(ts.Close)
@@ -708,4 +717,61 @@ func TestEagerEvict_PassFindingACallerHandsTheRoomToIt(t *testing.T) {
 	s.releaseInflightAsync("r", rm)
 	require.Eventually(t, func() bool { return roomCount(s) == 0 }, 5*time.Second, 5*time.Millisecond,
 		"the caller's exit did not evict the room")
+}
+
+// A last peer's leave does not evict the room while an earlier leave's
+// OnLastPeer is still running.
+func TestEagerEvict_SecondLastPeerWaitsForEarlierOnLastPeer(t *testing.T) {
+	s, _ := newHookServer(t)
+	var unloaded atomic.Bool
+	s.OnUnloadDocument = func(context.Context, string) { unloaded.Store(true) }
+	var calls atomic.Int32
+	firstIn, firstOut := make(chan struct{}), make(chan struct{})
+	secondEvicted := make(chan bool, 1)
+	var held atomic.Pointer[room]
+	s.OnLastPeer = func(context.Context, string) {
+		if calls.Add(1) == 1 {
+			close(firstIn)
+			<-firstOut
+			return
+		}
+		secondEvicted <- evictedDuringHook(s, held.Load()) || unloaded.Load()
+	}
+	t.Cleanup(func() {
+		select {
+		case <-firstOut:
+		default:
+			close(firstOut)
+		}
+	})
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+
+	a := dialRoomInternal(t, ts, "r")
+	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 5*time.Second, 5*time.Millisecond)
+	rm, _, err := s.getOrCreateRoom(context.Background(), "r") // keeps the room through A's leave
+	require.NoError(t, err)
+	held.Store(rm)
+	_ = a.Close()
+	select {
+	case <-firstIn:
+	case <-time.After(5 * time.Second):
+		t.Fatal("A's OnLastPeer never ran")
+	}
+
+	b := dialRoomInternal(t, ts, "r")
+	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 5*time.Second, 5*time.Millisecond)
+	s.releaseInflightAsync("r", rm)
+	_ = b.Close()
+	select {
+	case e := <-secondEvicted:
+		assert.False(t, e, "B's leave evicted the room while A's OnLastPeer was running")
+	case <-time.After(5 * time.Second):
+		t.Fatal("B's OnLastPeer never ran")
+	}
+	assert.False(t, unloaded.Load())
+
+	close(firstOut)
+	require.Eventually(t, func() bool { return roomCount(s) == 0 && unloaded.Load() }, 5*time.Second, 5*time.Millisecond,
+		"the room was never evicted after both hooks returned")
 }
