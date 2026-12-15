@@ -726,6 +726,9 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	}
 	latePeers, lateDones := peerHandles(rm)
 	delete(s.rooms, name)
+	if len(latePeers) > 0 {
+		s.retireLocked(name, rm)
+	}
 	if rm.persistStop != nil {
 		select {
 		case <-rm.persistStop:
@@ -742,6 +745,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	if rm.persistDone != nil {
 		<-rm.persistDone
 	}
+	s.retireDone(name, rm)
 
 	// #60 — Fire OnUnloadDocument after locks are released and the
 	// persistence drain finished. (CloseRoom does not have its own
