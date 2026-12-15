@@ -1,3 +1,36 @@
+## v1.63.0
+
+**Who is affected: `crdt` users with an `UndoManager`, documents that receive
+out-of-order updates, and `provider/websocket` servers.** No wire format
+change. New API: `crdt.WithFormatCleanup`, `Doc.SetFormatCleanup` and
+`Doc.SetMaxPendingItems`. Carried from @sjawhar's #367, #369 and the first
+two commits of #340.
+
+**An update over the pending cap changes nothing.** An update that would park
+more out-of-order items than `WithMaxPendingItems` (`Server.MaxPendingItems`,
+default 100,000) already returned `ErrInvalidUpdate`, but only after part of
+it had integrated, fired observers and, on a websocket server, been stored and
+relayed. It is now refused before any of it integrates.
+
+**Parked delete ranges are capped too.** Delete ranges that wait for structs
+the document lacks had no bound. The same cap now limits them, counted
+separately from items, and an update that would park past it is refused. A
+websocket room loads its stored state uncapped and applies the cap once it is
+in, so a room stored over the cap still loads. `Doc.SetMaxPendingItems` does
+the same for a document you load yourself.
+
+**Undo and redo cost no longer grows with the history.** Undoing all of a
+stack of n items took O(n²) time; an undo and redo pair with 10,000 stack items
+went from 95 µs to 2.3 µs. Results are unchanged, including when another
+goroutine edits, clears or undoes at the same time (#281).
+
+**`WithFormatCleanup(false)` for a copy that never sends its own updates.**
+After a remote change to formatted text, ygo, like Yjs, deletes format markers
+the change left redundant, in a follow-up transaction whose update other peers
+are meant to receive. A read-only mirror that renders its texts but sends
+nothing can end up rendering differently from the editors. Turning the cleanup
+off for that document keeps it identical to them. The default is unchanged.
+
 ## v1.62.1
 
 **Who is affected: `provider/websocket` servers with persistence that call

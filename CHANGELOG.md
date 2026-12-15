@@ -5,6 +5,59 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.63.0] — 2026-12-15
+
+### Added
+
+- **`crdt.WithFormatCleanup(enabled)` and `Doc.SetFormatCleanup(enabled)`**
+  turn off, for one document, the local transaction that follows a remote
+  transaction changing formatted text and deletes the format markers it left
+  redundant (Yjs `cleanupYTextAfterTransaction`). Those deletions are only
+  safe once every peer receives them. A copy whose own updates reach no peer,
+  such as a read-only mirror that renders its texts, integrates concurrent
+  editors' changes in its own order, so its cleanup can delete a marker the
+  editors keep and its text then renders differently from theirs, as in Yjs.
+  With the cleanup off such a copy holds exactly the editors' state. The
+  default is unchanged, and a text that is never read as a text never runs
+  the cleanup. By @sjawhar (#369).
+- **`crdt`: `Doc.SetMaxPendingItems(n)`** sets the `WithMaxPendingItems` cap
+  after construction, so stored state over the cap can load first.
+  `provider/websocket` now loads a room's stored state uncapped and applies
+  `Server.MaxPendingItems` once it is in. By @sjawhar (from #340).
+
+### Fixed
+
+- **`crdt`: an update over the pending cap is refused before it changes
+  anything.** `WithMaxPendingItems` (`Server.MaxPendingItems`) was checked
+  while the update integrated, so an update that would park items past the
+  cap returned `ErrInvalidUpdate` after part of it had changed the document
+  and told its observers, and `provider/websocket` still stored and relayed
+  that part. The whole update is now checked against the room the queue has
+  left before any of it integrates; a refused update changes nothing and
+  fires no observer. An apply that fails after it began to integrate, such as
+  an update cut short in its delete set, drains the pending queue on what it
+  kept. By @sjawhar (from #340).
+- **`crdt`: parked delete ranges are capped.** Delete ranges waiting for
+  structs a document lacks had no bound, and every apply retried all of them,
+  so a run of delete sets naming clocks nobody holds grew memory without limit
+  and made each later update pay for it. The pending cap now also bounds
+  parked delete ranges, separately from parked items, and an update that
+  would park past it is refused before it changes anything. A client's parked
+  ranges are retried only once its structs reach the lowest of them. By
+  @sjawhar (from #340).
+### Performance
+
+- **`crdt`: `UndoManager.Undo` and `Redo` no longer copy the stacks.** Each
+  call copied the deletions of every remaining stack item for a map-key check,
+  so undoing a whole stack of n items took O(n²) time. The check reads the
+  stacks in place, as Yjs does, and copies them only when another goroutine
+  edits, clears or undoes during the undo, so results do not change. An undo and redo pair with 10,000 stack items went from 95 µs and
+  660 KB to 2.3 µs and 4.8 KB (`BenchmarkUndoManager_UndoRedo`), the same as
+  with 100 items. A transaction that merges into the newest stack item no
+  longer copies that item's deletions, and a stack item that `Undo`, `Redo`,
+  `Clear` or a new edit removes is no longer kept alive by the stack's
+  backing array. By @sjawhar (#367, closes #281).
+
 ## [1.62.1] — 2026-12-15
 
 ### Fixed
