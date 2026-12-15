@@ -11,11 +11,16 @@ client reconnecting in that window loaded the room from the store before the
 old room had stored those edits, and the new room never got them. Now a load
 of that room waits until the old room has stored them. **That load can now
 wait for the old room's final save**, including its `Compact` when the adapter
-compacts on unload. A close also waits for a peer's update still being applied
-before it removes the room. A peer's update that arrives once the room is
-removed is refused, as the close already drops its peer's unread input; the
-client sends it again when it reconnects. Other closes and evictions are
-unchanged (#455).
+compacts on unload.
+
+**A force close waits for peers' updates being applied.** It closes the peers
+sending them, waits for those updates and flushes again before it removes the
+room, so it can take a few more flushes on a busy room. Peers that keep
+joining and sending throughout can still make it return `ErrRoomInUse`, which
+is transient: retry it. A peer's update that arrives once the room is removed
+is refused, as the close already drops its peer's unread input; the client
+sends it again when it reconnects. Other closes and evictions are unchanged
+(#455).
 
 ## v1.62.0
 

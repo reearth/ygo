@@ -3,6 +3,7 @@ package websocket
 import (
 	"context"
 	"errors"
+	"math/rand"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -484,4 +485,115 @@ func TestCloseRoom_Force_ReconnectBurstDoesNotRefuse(t *testing.T) {
 	reloaded, err := readRoom(context.Background(), s, "r")
 	require.NoError(t, err)
 	assert.Equal(t, rm.doc.GetText("t").ToString(), reloaded, "the reloaded room lost edits applied during the close")
+}
+
+// scatteredState returns an update of thousands of items, so each apply of
+// it takes a while and concurrent applies overlap.
+func scatteredState() []byte {
+	src := crdt.New(crdt.WithClientID(1))
+	txt := src.GetText("t")
+	rnd := rand.New(rand.NewSource(1))
+	for range 5000 {
+		pos := rnd.Intn(txt.Len() + 1)
+		src.Transact(func(txn *crdt.Transaction) { txt.Insert(txn, pos, "x", nil) })
+	}
+	return encodeBroadcastWire(crdt.EncodeStateAsUpdateV1(src, nil))
+}
+
+// sendUntilClosed sends msg on c back to back until c fails or stop closes.
+func sendUntilClosed(c *gws.Conn, msg []byte, stop <-chan struct{}) {
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		if c.WriteMessage(gws.BinaryMessage, msg) != nil {
+			return
+		}
+	}
+}
+
+// forceCloseUnderLoad force-closes "r" during a held flush while load runs,
+// and returns the close's result once load has some update being applied.
+func forceCloseUnderLoad(t *testing.T, load func(s *Server, url string, stop <-chan struct{}, wg *sync.WaitGroup)) error {
+	t.Helper()
+	s, store, url := newLogServer(t, nil)
+	writeAndLeave(t, s, "r", "a")
+	flushing, releaseFlush := store.holdNextStore(t)
+	closed := make(chan error, 1)
+	go func() { closed <- s.CloseRoom("r", true) }()
+	awaitStore(t, flushing)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		close(stop)
+		wg.Wait()
+	})
+	load(s, url, stop, &wg)
+	require.True(t, waitFor(func() bool {
+		rm := residentRoom(s, "r")
+		rm.mu.Lock()
+		defer rm.mu.Unlock()
+		return rm.applying > 0
+	}), "no update was being applied")
+	releaseFlush()
+	select {
+	case err := <-closed:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("the load held the force close")
+		return nil
+	}
+}
+
+// Late peers that keep sending while a force close waits for their updates do
+// not hold it: it closes the peers sending them.
+func TestCloseRoom_Force_ContinuousSendersDoNotHoldTheClose(t *testing.T) {
+	msg := scatteredState()
+	err := forceCloseUnderLoad(t, func(_ *Server, url string, stop <-chan struct{}, wg *sync.WaitGroup) {
+		for range 8 {
+			c, _, err := gws.DefaultDialer.Dial(url, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = c.Close() })
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sendUntilClosed(c, msg, stop)
+			}()
+		}
+	})
+	require.NoError(t, err)
+}
+
+// Nor do peers that keep joining and sending: each wait is for the updates
+// already being applied when it starts. Such a stream can still make the
+// close give up with ErrRoomInUse.
+func TestCloseRoom_Force_JoinStreamDoesNotHoldTheClose(t *testing.T) {
+	msg := scatteredState()
+	err := forceCloseUnderLoad(t, func(_ *Server, url string, stop <-chan struct{}, wg *sync.WaitGroup) {
+		for range 32 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					c, _, err := gws.DefaultDialer.Dial(url, nil)
+					if err != nil {
+						continue
+					}
+					sendUntilClosed(c, msg, stop)
+					_ = c.Close()
+				}
+			}()
+		}
+	})
+	if err != nil {
+		require.ErrorIs(t, err, ErrRoomInUse)
+	}
 }

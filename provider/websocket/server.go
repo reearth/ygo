@@ -792,12 +792,15 @@ type room struct {
 	// evictPending, guarded by mu, asks in eager-evict mode that the room be
 	// evicted once it is empty, by the last caller out; a peer's join clears it.
 	evictPending bool
-	// applying counts peer updates being applied, applied is closed when it
-	// next drops to zero, and closed refuses them once CloseRoom removed the
-	// room; all guarded by mu.
-	applying int
-	applied  chan struct{}
-	closed   bool
+	// applying counts peer updates being applied and closed refuses them once
+	// CloseRoom removed the room. A close waiting for the applies in flight
+	// bumps applyGen, counts them in oldApplying, and waits for applied, closed
+	// once those have ended. All guarded by mu.
+	applying    int
+	applyGen    uint64
+	oldApplying int
+	applied     chan struct{}
+	closed      bool
 	// reaping, guarded by mu, is set while a reap goroutine owns the room, so
 	// callers leaving meanwhile do not start more.
 	reaping bool
@@ -2377,6 +2380,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		roomName:          name,
 		server:            s,
 		done:              make(chan struct{}),
+		left:              make(chan struct{}),
 		clientIDs:         make(map[uint64]struct{}),
 		writeCh:           make(chan []byte, s.peerWriteQueueSize()),
 		writerDone:        make(chan struct{}),

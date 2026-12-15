@@ -27,6 +27,7 @@ type peer struct {
 	roomName   string              // C1: name used to delete room when empty
 	server     *Server             // C1: back-reference for room map cleanup
 	done       chan struct{}       // H1: closed when the read loop exits
+	left       chan struct{}       // closed once handleDisconnect has removed the peer from its room
 	clientIDs  map[uint64]struct{} // awareness clientIDs controlled by this peer
 	cidMu      sync.Mutex
 	writeCh    chan []byte   // buffered queue drained by runWriter goroutine
@@ -309,13 +310,17 @@ func (p *peer) applyToRoom(update []byte) (bool, error) {
 		return false, errRoomClosed
 	}
 	rm.applying++
+	gen := rm.applyGen
 	rm.mu.Unlock()
 	defer func() {
 		rm.mu.Lock()
 		rm.applying--
-		if rm.applying == 0 && rm.applied != nil {
-			close(rm.applied)
-			rm.applied = nil
+		if gen != rm.applyGen {
+			rm.oldApplying--
+			if rm.oldApplying == 0 && rm.applied != nil {
+				close(rm.applied)
+				rm.applied = nil
+			}
 		}
 		rm.mu.Unlock()
 	}()
@@ -631,6 +636,9 @@ func (p *peer) handleDisconnect() {
 		}
 		rm.mu.Unlock()
 		p.server.rmu.Unlock()
+		if p.left != nil {
+			close(p.left)
+		}
 
 		// Release semaphore slots now that the peer has left. These run
 		// regardless of the eviction decision below.

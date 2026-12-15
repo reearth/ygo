@@ -502,13 +502,15 @@ func encodeBroadcastWire(update []byte) []byte {
 // Apply on the room uses CloseRoomWithin.
 //
 // CloseRoom flushes again while callers or peers keep leaving the room during
-// its flush, as each may have left an edit the flush missed. While a peer's
-// update is still being applied, it waits for the apply and flushes again; a
-// peer's update that arrives once the room is deleted is refused. When peers that joined during the flush sent edits, or the flush
-// failed, the persistence worker stores the rest as it exits, and a load of
-// the room meanwhile waits for it, including its Compact on unload. If that goes on
+// its flush, as each may have left an edit the flush missed. If that goes on
 // past four flushes, it returns ErrRoomInUse with force and ErrRoomHasPeers
 // without, and with RoomIdleTimeout zero the room is evicted once it is quiet.
+// While peers' updates are being applied, a force close also closes the peers,
+// waits for those updates and flushes again, without counting the flush, up
+// to 64 times. A peer's update that arrives once the room is deleted is
+// refused. When peers that joined during the flush sent edits, or the flush
+// failed, the persistence worker stores the rest as it exits, and a load of
+// the room meanwhile waits for it, including its Compact on unload.
 //
 // CloseRoom is primarily intended for releasing rooms created by Apply
 // that never accumulated peer connections. In eager-evict mode
@@ -536,7 +538,8 @@ func (s *Server) CloseRoomWithin(name string, doc *crdt.Doc, force bool) error {
 
 // CloseRoomWithinContext is CloseRoomWithin with a cancellable room-load wait.
 // Cancellation before close starts returns ctx.Err() without changing the room.
-// Once close starts, peer disconnection and persistence draining run to completion.
+// Once close starts, peer disconnection, the wait for peers' updates being
+// applied, and persistence draining run to completion.
 func (s *Server) CloseRoomWithinContext(ctx context.Context, name string, doc *crdt.Doc, force bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -726,14 +729,34 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 		// these flushes do not count as passes.
 		if rm.applying > 0 && applyWaits < maxCloseApplyWaits {
 			applyWaits++
+			// Only the applies already in flight, and with force the peers
+			// sending them are closed, so a busy room cannot hold the close.
+			rm.oldApplying = rm.applying
+			rm.applyGen++
 			if rm.applied == nil {
 				rm.applied = make(chan struct{})
 			}
 			applied := rm.applied
-			epoch = rm.epoch
+			var stop []*peer
+			if force {
+				stop, _ = peerHandles(rm)
+			}
 			rm.mu.Unlock()
 			s.rmu.Unlock()
+			// Their leaves move the epoch, so the next flush starts once
+			// they are out, rather than spending passes on them.
+			for _, p := range stop {
+				p.closeConn()
+			}
+			for _, p := range stop {
+				if p.left != nil {
+					<-p.left
+				}
+			}
 			<-applied
+			rm.mu.Lock()
+			epoch = rm.epoch
+			rm.mu.Unlock()
 			continue
 		}
 		if rm.epoch == epoch && rm.applying == 0 {
