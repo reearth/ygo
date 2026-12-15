@@ -28,8 +28,9 @@ return now holds `Shutdown` until `ctx` expires**, and `Shutdown` returns
 connection started before `Shutdown` and that waits on the relay. A hook that
 calls `Shutdown` waits for its own connection: call it from a goroutine, or
 pass a `ctx` that expires, as with `net/http`'s `Server.Shutdown`. Once
-`Shutdown` has begun, a room still active gets no `RoomDeactivated`: release
-per-room relay state in the relay's `Close`.
+`Shutdown` has begun, the server skips `RoomActivated` and `RoomDeactivated`
+(one already past its check can still run), so a room still active may get no
+`RoomDeactivated`: release per-room relay state in the relay's `Close`.
 
 **Closes drop unread input.** When the server closes a connection itself (a
 full queue, `Shutdown`, `CloseRoom(name, true)`, a failed write, which now

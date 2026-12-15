@@ -63,8 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`provider/websocket`: `Shutdown` waits for the connections it serves**,
   bounded by its `ctx`, so no hook a connection runs (`OnTokenAuth`,
   `OnPeerUpdate`, `OnLastPeer`, `OnUnloadDocument`, …) is still running when it
-  returns `nil`. Once it has begun, the server starts no relay `RoomActivated`
-  or `RoomDeactivated` call. By @sjawhar (#342).
+  returns `nil`. Once it has begun, the server skips relay `RoomActivated` and
+  `RoomDeactivated` calls, though one whose shutdown check passed just before
+  can still start or finish after it. By @sjawhar (#342).
 - **`provider/websocket`: the last peer's leave no longer evicts a room an
   `Apply`, a relay `Inject` or a join is inside**, in eager-evict mode
   (`RoomIdleTimeout == 0`), where the callback's later writes went to a

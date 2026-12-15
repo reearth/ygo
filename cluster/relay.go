@@ -181,9 +181,10 @@ type Relay interface {
 	// UNSUBSCRIBEs, which is inbound-only and never consulted by Publish;
 	// MemRelay no-ops both calls.
 	//
-	// The websocket provider starts no RoomActivated or RoomDeactivated call
-	// once Server.Shutdown has begun, though one that started just before can
-	// still run, so a room still active then may get no RoomDeactivated:
+	// The websocket provider checks for Server.Shutdown before each
+	// RoomActivated or RoomDeactivated call, and skips the call once it has
+	// begun; a call whose check passed just before can still start or finish
+	// after it. So a room still active then may get no RoomDeactivated:
 	// release per-room state in Close, which for a relay that several Servers
 	// share runs only after the last of them shuts down.
 	RoomDeactivated(room string)
