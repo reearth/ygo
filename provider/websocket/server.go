@@ -792,6 +792,10 @@ type room struct {
 	// evictPending, guarded by mu, asks in eager-evict mode that the room be
 	// evicted once it is empty, by the last caller out; a peer's join clears it.
 	evictPending bool
+	// applying counts peer updates being applied, and closed refuses them once
+	// CloseRoom removed the room; both guarded by mu.
+	applying int
+	closed   bool
 	// reaping, guarded by mu, is set while a reap goroutine owns the room, so
 	// callers leaving meanwhile do not start more.
 	reaping bool
@@ -2066,7 +2070,7 @@ func (s *Server) endReap(rm *room, done bool) (again bool) {
 }
 
 // retireLocked holds back loads of name until retireDone, for rm just removed
-// from s.rooms with updates still to store; s.rmu must be held. Other
+// from s.rooms with updates its worker stores only on exit; s.rmu must be held. Other
 // evictions need no hold: they keep the room when a flush fails, and their
 // re-check finds nothing left to store.
 func (s *Server) retireLocked(name string, rm *room) {
@@ -2080,8 +2084,8 @@ func (s *Server) retireLocked(name string, rm *room) {
 	s.retiring[name] = rm
 }
 
-// retireDone releases the loads retireLocked held back, once rm's peers can no
-// longer commit and its worker has exited.
+// retireDone releases the loads retireLocked held back, once rm's worker has
+// exited.
 func (s *Server) retireDone(name string, rm *room) {
 	if rm.retired == nil {
 		return
@@ -2117,7 +2121,7 @@ func (s *Server) retireDone(name string, rm *room) {
 // leak that administrative CloseRoom cannot even clear (#182 follow-up).
 func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 	if r.after != nil {
-		<-r.after // bounded like LoadDoc: an apply in flight and the worker's exit
+		<-r.after // the old worker's exit; no peer's apply is in flight by then
 	}
 	loadErr := s.loadRoomDoc(r, name)
 	// #60 — fire OnLoadDocument AFTER persistence bootstrap but BEFORE the

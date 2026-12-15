@@ -14,12 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   closing peers that joined during its flush, and any close removed it even
   when its flush failed, leaving the old persistence worker to store the rest
   on exit. A reload of the room in that window read the store first, so the
-  new room came up without those edits. A load of that room now waits until
-  the old room's worker has exited and the late peers' updates already being
-  applied have finished; a late peer's later updates are refused, as the
-  close already dropped its unread input. A hook running on a late peer's
-  connection can still `Apply` the room. Closes that store everything before
-  removing the room, and every other eviction, are unchanged (#455).
+  new room came up without those edits. A load of that room now waits for the
+  old worker to exit. The close keeps the room for another flush while a
+  peer's update is still being applied, and refuses updates applied after the
+  room is deleted, as it already drops a closed peer's unread input. Closes
+  that store everything before removing the room, and every other eviction,
+  are unchanged (#455).
 
 ## [1.62.0] — 2026-12-15
 

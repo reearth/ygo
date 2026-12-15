@@ -98,7 +98,11 @@ func newLogServer(t *testing.T, configure func(*Server)) (*Server, *logStore, st
 	if configure != nil {
 		configure(s)
 	}
-	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.Shutdown(ctx)
+	})
 	ts := httptest.NewServer(s)
 	t.Cleanup(ts.Close)
 	return s, store, "ws" + strings.TrimPrefix(ts.URL, "http") + "/r"
@@ -365,14 +369,15 @@ func TestCloseRoom_Force_LateApplyAfterReloadMayLoadIsRefused(t *testing.T) {
 	require.NoError(t, awaitResult(t, closed, "the force close"))
 	got := awaitResult(t, reloaded, "the reload")
 	require.NoError(t, got.err)
-	require.ErrorIs(t, err, errInputClosed, "an update was applied to the old room after the reload could load")
+	require.ErrorIs(t, err, errRoomClosed, "an update was applied to the old room after the reload could load")
 	assert.NotContains(t, got.text, "b", "a refused update reached the store")
 }
 
-// A late peer's update still being applied when the force close deletes the
-// room, and stored only after the old worker exited, is stored before the
-// reload reads the store.
-func TestCloseRoom_Force_ReloadWaitsForApplyInFlight(t *testing.T) {
+// A force close does not remove a room while a late peer's update is still
+// being applied, and does not wait for it either: an observer of that apply
+// can Apply the room. Once the apply ends, a close stores the update before a
+// reload reads it.
+func TestCloseRoom_Force_ApplyInFlightKeepsTheRoom(t *testing.T) {
 	s, store, url := newLogServer(t, nil)
 	writeAndLeave(t, s, "r", "a")
 	rm := residentRoom(s, "r")
@@ -381,12 +386,17 @@ func TestCloseRoom_Force_ReloadWaitsForApplyInFlight(t *testing.T) {
 	var unblockOnce sync.Once
 	release := func() { unblockOnce.Do(func() { close(unblock) }) }
 	t.Cleanup(release)
+	observerRead := make(chan readResult, 1)
 	// Type observers fire before the persistence observer, so this holds the
-	// late peer's apply before its update reaches the store.
+	// late peer's apply before its update reaches the worker.
 	rm.doc.GetText("t").Observe(func(crdt.YTextEvent) {
 		if armed.CompareAndSwap(true, false) {
 			close(blocked)
 			<-unblock
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			text, err := readRoom(ctx, s, "r")
+			observerRead <- readResult{text, err}
 		}
 	})
 
@@ -399,17 +409,15 @@ func TestCloseRoom_Force_ReloadWaitsForApplyInFlight(t *testing.T) {
 	awaitResult(t, blocked, "the late peer's apply")
 
 	releaseFlush()
-	require.True(t, waitFor(func() bool { return residentRoom(s, "r") != rm }), "the room was never deleted")
-	awaitResult(t, rm.persistDone, "the old worker's exit")
-	applied, loadedEarly := store.loadedBefore()
-	reloaded := readRoomAsync(s, "r")
-	awaitReloadStarted(t, s, rm)
+	require.ErrorIs(t, awaitResult(t, closed, "the force close"), ErrRoomInUse)
+	assert.Same(t, rm, residentRoom(s, "r"), "the close removed the room during an apply")
 
-	applied()
 	release()
-	require.NoError(t, awaitResult(t, closed, "the force close"))
-	got := awaitResult(t, reloaded, "the reload")
+	got := awaitResult(t, observerRead, "the observer's Apply")
 	require.NoError(t, got.err)
-	assert.False(t, loadedEarly(), "the reload read the store before the late peer's apply finished")
-	assert.Equal(t, rm.doc.GetText("t").ToString(), got.text, "the reloaded room lost the late peer's edit")
+	require.NoError(t, s.CloseRoom("r", true))
+	reloaded, err := readRoom(context.Background(), s, "r")
+	require.NoError(t, err)
+	assert.Equal(t, rm.doc.GetText("t").ToString(), reloaded, "the reloaded room lost the late peer's edit")
+	assert.Len(t, reloaded, 2)
 }

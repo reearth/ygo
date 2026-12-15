@@ -486,9 +486,7 @@ func encodeBroadcastWire(update []byte) []byte {
 //   - force=true:  closes each peer connection, dropping input its read loop
 //     has not handled, and waits for its read loop to exit, then deletes the
 //     room. A peer that joins while CloseRoom runs is closed the same way
-//     before the CloseRoom call that deletes the room returns, and a load of
-//     the room meanwhile waits until the edits it sent before the delete are
-//     stored. A closed
+//     before the CloseRoom call that deletes the room returns. A closed
 //     peer's disconnect handler, and so OnLastPeer, can still be running when
 //     CloseRoom returns.
 //
@@ -504,7 +502,11 @@ func encodeBroadcastWire(update []byte) []byte {
 // Apply on the room uses CloseRoomWithin.
 //
 // CloseRoom flushes again while callers or peers keep leaving the room during
-// its flush, as each may have left an edit the flush missed. If that goes on
+// its flush, or a peer's update is still being applied, as each may have left
+// an edit the flush missed. Updates applied after the room is deleted are
+// refused. When peers that joined during the flush sent edits, or the flush
+// failed, the persistence worker stores the rest as it exits, and a load of
+// the room meanwhile waits for it, including its Compact on unload. If that goes on
 // past four flushes, it returns ErrRoomInUse with force and ErrRoomHasPeers
 // without, and with RoomIdleTimeout zero the room is evicted once it is quiet.
 //
@@ -713,7 +715,9 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 			s.rmu.Unlock()
 			return ErrRoomHasPeers
 		}
-		if rm.epoch == epoch {
+		// A peer's update still being applied may not have reached the worker,
+		// so it keeps the room for another flush, as a moved epoch does.
+		if rm.epoch == epoch && rm.applying == 0 {
 			break // both locks stay held for the delete below
 		}
 		epoch = rm.epoch
@@ -731,6 +735,9 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	}
 	latePeers, lateDones := peerHandles(rm)
 	delete(s.rooms, name)
+	rm.closed = true
+	// The late peers' updates and a failed flush's batch reach the store only
+	// in the worker's exit flush, so a reload waits for the worker.
 	if len(latePeers) > 0 || flushFailed {
 		s.retireLocked(name, rm)
 	}
@@ -745,9 +752,8 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	rm.mu.Unlock()
 	s.rmu.Unlock()
 
-	// The reload waits for the late peers' applies, not their read loops, so a
-	// hook on one of them can Apply the room.
-	stopApplies(latePeers)
+	// Released before the late peers' read loops end, so a hook on one of them
+	// can Apply the room.
 	if rm.persistDone != nil {
 		<-rm.persistDone
 	}
