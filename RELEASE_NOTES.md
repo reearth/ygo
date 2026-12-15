@@ -1,3 +1,75 @@
+## v1.62.0
+
+**Who is affected: every `provider/websocket` server.** No wire format
+change. Thanks to @sjawhar (#342, #351, #340).
+
+**A joining peer downloads the room's state once, not twice.** The server now
+sends the state only in answer to the peer's SyncStep1, as the y-websocket and
+Hocuspocus servers do. `y-websocket`, `@hocuspocus/provider`, ygo's
+`provider/client` and `mobile.SyncClient` send SyncStep1 on connect and need
+no change. **A custom client that waits for the server's state without
+sending SyncStep1 now gets no snapshot**, only later updates.
+
+**`Server.PeerWriteQueueBytes` bounds the memory one peer can pin.** A peer
+that sends SyncStep1 and never reads could make the server keep up to 512
+copies of the document. Set a budget above your largest room state:
+
+```go
+srv := ygws.NewServer()
+srv.PeerWriteQueueBytes = 64 << 20 // 64 MiB waiting per peer
+```
+
+Zero, the default, changes nothing.
+
+**`Shutdown` waits for the connections it serves**, bounded by `ctx`, so no
+connection hook is still running when it returns `nil`. **A hook that does not
+return now holds `Shutdown` until `ctx` expires**, and `Shutdown` returns
+`ctx.Err()` where it returned `nil` before; so does a relay `RoomActivated` a
+connection started before `Shutdown` and that waits on the relay. A hook that
+calls `Shutdown` waits for its own connection: call it from a goroutine, or
+pass a `ctx` that expires, as with `net/http`'s `Server.Shutdown`. Once
+`Shutdown` has begun, a room still active gets no `RoomDeactivated`: release
+per-room relay state in the relay's `Close`.
+
+**Closes drop unread input.** When the server closes a connection itself (a
+full queue, `Shutdown`, `CloseRoom(name, true)`, a failed write, which now
+closes the connection too), updates it had not read are not applied or
+saved. A client that reconnects sends them again.
+
+**Rooms an `Apply` is writing stay resident.** With `RoomIdleTimeout == 0`,
+the last peer's leave and `CloseRoom(name, true)` evicted a room while an
+`Apply` callback or relay `Inject` was inside it, losing what it wrote
+afterwards. Now the last caller out evicts it, and `CloseRoom(name, true)`
+returns the new `ErrRoomInUse`, which is transient: retry it. A caller
+closing a room from inside its own `Apply` uses the new
+`Server.CloseRoomWithin(name, doc, force)`, passing the callback's `doc`, as
+the callback's last act. `CloseRoom(name, false)` still returns
+`ErrRoomHasPeers` while anyone is in the room.
+
+**`Server.OnTokenAuthContext`** is `OnTokenAuth` with the connection's
+context: put a value on `r.Context()` before `ServeHTTP` and read it in the
+hook, to tell apart two connections that send the same token. The context is
+cancelled when the server closes the connection. Servers that set only
+`OnTokenAuth` see no change.
+
+**`crdt` refuses two kinds of malformed update instead of panicking later.**
+An update with a clock past 2^53-1 or a client past 2^55-1, which no Yjs peer
+produces, is refused with `ErrInvalidUpdate`; before, it could be accepted and
+then make `EncodeStateAsUpdateV2` panic. A subdocument guid that is not UTF-8
+is refused by `EncodeStateVectorFromUpdate`, `UpdateV1ToV2` and
+`MergeUpdatesV1`, which panicked on it. ygo's own client IDs are 32-bit, so
+only a `crdt.WithClientID` above 2^55-1 is affected, and its updates already
+failed to encode as V2.
+
+**Upgrading.** New API (`PeerWriteQueueBytes`, `OnTokenAuthContext`,
+`CloseRoomWithin`, `CloseRoomWithinContext`, `ErrRoomInUse`,
+`ErrNotInApply`). An admin path that treats a non-nil `CloseRoom(name, true)`
+error as fatal should retry on `ErrRoomInUse`.
+
+```sh
+go get github.com/reearth/ygo@v1.62.0
+```
+
 ## v1.61.0
 
 **Who is affected: a `provider/websocket` server with a lone idle editor or

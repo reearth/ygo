@@ -237,15 +237,17 @@ if err := server.CloseRoom("my-room", false); err != nil { /* ... */ }
 // force=true closes connected peers first.
 ```
 
-`CloseRoom` returns `ErrRoomInUse`, with `force=true` as well as
-`force=false`, while a caller is inside the room: an `Apply` callback, a
-relay `Inject`, or a websocket join that has not yet registered its
-peer. The room stays resident. When that caller was inside before the
-call, no peer is disconnected. A caller that enters while `force` is
-closing the peers leaves those peers closed. Evicting such a room would
-take the document away from a caller still mutating it, and `force`
-exists to close connected peers rather than to interrupt a server-side
-writer. The refusal is transient; retry once that caller has returned.
+`CloseRoom(name, false)` returns `ErrRoomHasPeers` while a peer, a
+websocket join that has not yet registered its peer, an `Apply` callback or
+a relay `Inject` is in the room. `CloseRoom(name, true)` closes the peers,
+and a join in progress too, but returns `ErrRoomInUse` while an `Apply`
+callback or relay `Inject` is inside: the room stays resident, and when that
+caller was inside before the call, no peer is disconnected. A caller that
+enters while `force` is closing the peers leaves those peers closed.
+Evicting such a room would take the document away from a caller still
+mutating it, and `force` exists to close connected peers rather than to
+interrupt a server-side writer. The refusal is transient; retry once that
+caller has returned.
 
 ### `CloseRoomWithin(name, doc, force)`
 
@@ -265,7 +267,8 @@ err := server.Apply(ctx, "my-room", func(doc *crdt.Doc, transact func(func(*crdt
 instance `fn` is writing, and if the name holds a different one by now —
 evicted and reloaded since — nothing is closed and the call returns
 `ErrRoomNotFound`. The one in-flight caller it discounts is that `Apply`;
-any other caller inside the room still gives `ErrRoomInUse`. The discount
+any other caller inside the room still refuses the close as it does
+`CloseRoom`. The discount
 trusts the caller: a call made outside its `Apply` while another caller
 is inside would evict that caller's room.
 
