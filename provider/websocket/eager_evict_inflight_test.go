@@ -769,6 +769,14 @@ func TestEagerEvict_SecondLastPeerWaitsForEarlierOnLastPeer(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("B's OnLastPeer never ran")
 	}
+	// Only A's connection is left serving once B's teardown, and any reap it
+	// started, has finished.
+	require.True(t, waitFor(func() bool { return s.serving.n.Load() == 1 }),
+		"B's teardown or its reap never finished")
+	s.rmu.RLock()
+	resident := s.rooms["r"] == rm
+	s.rmu.RUnlock()
+	assert.True(t, resident, "the room was evicted after B's teardown while A's OnLastPeer was running")
 	assert.False(t, unloaded.Load())
 
 	close(firstOut)
