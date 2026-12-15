@@ -1,3 +1,30 @@
+## v1.62.1
+
+**Who is affected: `provider/websocket` servers with persistence that call
+`CloseRoom`, `CloseRoomWithin` or `CloseRoomWithinContext`.** No API or wire
+format change.
+
+**A reload after a close waits for the old room's last save.** Two closes
+removed the room with edits still to store: a force close, for edits from
+peers that joined while it was flushing, and any close whose flush failed. A
+client reconnecting in that window loaded the room from the store before the
+old room had stored those edits, and the new room never got them. Now a load
+of that room waits until the old room's persistence worker has finished,
+including its retry of a failed flush; an edit its final save fails to store
+is still lost, as before. **That load can now wait for the old room's final
+save**, including its `Compact` when the adapter compacts on unload.
+
+**A force close waits for peers' updates being applied.** It closes the room's
+peers, waits for each to finish the message it is handling (its
+`OnPeerUpdate` or `OnStateless` hook included) and flushes again before it
+removes the room, so it can take a few more flushes on a busy room, and peers
+it closed stay closed if it then returns `ErrRoomInUse`. Peers that keep
+joining and sending throughout can still make it return `ErrRoomInUse`, which
+is transient: retry it. A peer's update that arrives once the room is removed
+is refused, as the close already drops its peer's unread input; the client
+sends it again when it reconnects. Other closes and evictions are unchanged
+(#455).
+
 ## v1.62.0
 
 **Who is affected: every `provider/websocket` server.** No wire format

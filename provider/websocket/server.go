@@ -671,6 +671,12 @@ type room struct {
 	// #182 (G3).
 	ready chan struct{}
 
+	// retired is closed once the room, removed from s.rooms, stores nothing
+	// more; after is its predecessor's, which the load waits on, so a reload
+	// reads every update the previous instance stored.
+	retired chan struct{}
+	after   chan struct{}
+
 	// loadErr holds the load failure, if any. Written exactly once by the creating
 	// goroutine BEFORE close(ready), and read only AFTER a receive on ready — the
 	// channel close is the happens-before that publishes it, so no mutex is
@@ -786,6 +792,10 @@ type room struct {
 	// evictPending, guarded by mu, asks in eager-evict mode that the room be
 	// evicted once it is empty, by the last caller out; a peer's join clears it.
 	evictPending bool
+	// applying counts peer updates being applied, and closed refuses them once
+	// CloseRoom removed the room; both guarded by mu.
+	applying int
+	closed   bool
 	// reaping, guarded by mu, is set while a reap goroutine owns the room, so
 	// callers leaving meanwhile do not start more.
 	reaping bool
@@ -854,6 +864,7 @@ type Server struct {
 	upgrader    gws.Upgrader
 	rmu         sync.RWMutex
 	rooms       map[string]*room
+	retiring    map[string]*room // removed from rooms, still storing; guarded by rmu
 	persistence PersistenceAdapter
 
 	// relayAttach, when non-nil, holds the attached relay plus the echo
@@ -1957,6 +1968,9 @@ func (s *Server) createRoomPlaceholder(name string, join bool) (*room, bool, err
 	if s.MaxPeersPerRoom > 0 {
 		r.peerSem = semaphore.NewWeighted(int64(s.MaxPeersPerRoom))
 	}
+	if old := s.retiring[name]; old != nil {
+		r.after = old.retired
+	}
 	// Increment inflight before publishing, under s.rmu (uniform with the
 	// existing-room path above, even though no other caller can hold a
 	// reference to r yet). Balanced by exactly one releaseInflight (or the
@@ -2055,6 +2069,34 @@ func (s *Server) endReap(rm *room, done bool) (again bool) {
 	return again
 }
 
+// retireLocked holds back loads of name until retireDone, for rm just removed
+// from s.rooms with updates its worker stores only on exit (other evictions
+// keep a room their flush failed for); s.rmu must be held.
+func (s *Server) retireLocked(name string, rm *room) {
+	if rm.persistDone == nil {
+		return
+	}
+	if s.retiring == nil {
+		s.retiring = make(map[string]*room)
+	}
+	rm.retired = make(chan struct{})
+	s.retiring[name] = rm
+}
+
+// retireDone releases the loads retireLocked held back, once rm's worker has
+// exited.
+func (s *Server) retireDone(name string, rm *room) {
+	if rm.retired == nil {
+		return
+	}
+	s.rmu.Lock()
+	if s.retiring[name] == rm {
+		delete(s.retiring, name)
+	}
+	s.rmu.Unlock()
+	close(rm.retired)
+}
+
 // loadRoom performs the off-lock room load for a freshly created placeholder:
 // LoadDoc + full-state decode + the OnLoadDocument hook. s.rmu is NOT held here.
 //
@@ -2077,6 +2119,9 @@ func (s *Server) endReap(rm *room, done bool) (again bool) {
 // room parks on <-r.ready forever — a permanent goroutine/connection/MaxRooms
 // leak that administrative CloseRoom cannot even clear (#182 follow-up).
 func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
+	if r.after != nil {
+		<-r.after // the old worker's exit; no peer's apply is in flight by then
+	}
 	loadErr := s.loadRoomDoc(r, name)
 	// #60 — fire OnLoadDocument AFTER persistence bootstrap but BEFORE the
 	// persistence worker starts, so a hook returning an error fails room creation
@@ -2329,6 +2374,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		roomName:          name,
 		server:            s,
 		done:              make(chan struct{}),
+		left:              make(chan struct{}),
 		clientIDs:         make(map[uint64]struct{}),
 		writeCh:           make(chan []byte, s.peerWriteQueueSize()),
 		writerDone:        make(chan struct{}),

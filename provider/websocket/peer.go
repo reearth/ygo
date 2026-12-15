@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ type peer struct {
 	roomName   string              // C1: name used to delete room when empty
 	server     *Server             // C1: back-reference for room map cleanup
 	done       chan struct{}       // H1: closed when the read loop exits
+	left       chan struct{}       // closed once handleDisconnect has removed the peer from its room
 	clientIDs  map[uint64]struct{} // awareness clientIDs controlled by this peer
 	cidMu      sync.Mutex
 	writeCh    chan []byte   // buffered queue drained by runWriter goroutine
@@ -292,12 +294,28 @@ func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 	p.sendSyncStatus(true)
 }
 
+// errRoomClosed refuses an update to a room CloseRoom has removed.
+var errRoomClosed = errors.New("ygo/websocket: room closed")
+
 // applyToRoom applies update to the room's document and reports whether the
 // room already held all of it. ApplyUpdateV1 integrates item by item, so an
 // update that overflows MaxPendingItems can leave part of itself in the room;
 // when it fails, applyToRoom broadcasts that part, and only that part, to the
 // room's other peers.
 func (p *peer) applyToRoom(update []byte) (bool, error) {
+	rm := p.room
+	rm.mu.Lock()
+	if rm.closed {
+		rm.mu.Unlock()
+		return false, errRoomClosed
+	}
+	rm.applying++
+	rm.mu.Unlock()
+	defer func() {
+		rm.mu.Lock()
+		rm.applying--
+		rm.mu.Unlock()
+	}()
 	landed, held, err := crdt.ApplyUpdateV1Held(p.room.doc, update, p)
 	if err != nil && landed != nil {
 		p.broadcastSync(ygsync.EncodeUpdate(landed))
@@ -610,6 +628,9 @@ func (p *peer) handleDisconnect() {
 		}
 		rm.mu.Unlock()
 		p.server.rmu.Unlock()
+		if p.left != nil {
+			close(p.left)
+		}
 
 		// Release semaphore slots now that the peer has left. These run
 		// regardless of the eviction decision below.

@@ -37,8 +37,9 @@ type PeerUpdateInfo struct {
 
 // PeerUpdateHook is the signature of Server.OnPeerUpdate. apply applies
 // info.Update to info.Doc as the room does without a hook, returning the
-// apply's error (an update whose V1 bytes do not decode, or one that
-// overflows MaxPendingItems); a second call returns ErrPeerUpdateApplied
+// apply's error (an update whose V1 bytes do not decode, one that overflows
+// MaxPendingItems, or any update once CloseRoom has removed the room, which
+// applies nothing); a second call returns ErrPeerUpdateApplied
 // without applying anything. apply must be called before the hook returns: a
 // call after it returns applies nothing and returns ErrPeerUpdateHookReturned,
 // since by then the peer has been answered and the update would reach no other
