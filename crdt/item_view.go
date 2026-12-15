@@ -136,6 +136,13 @@ func splitAtDeletes(item *Item, base ItemView, ranges []DeleteRange, ri int) ([]
 	cuts = append(cuts, end)
 	out := make([]ItemView, 0, len(cuts)-1)
 	rem := base.Content.Copy()
+	var vals []any
+	switch rem.(type) {
+	case *ContentAny:
+		vals = rem.(*ContentAny).Vals
+	case *ContentJSON:
+		vals = rem.(*ContentJSON).Vals
+	}
 	for i := 0; i+1 < len(cuts); i++ {
 		for ri < len(ranges) && (ranges[ri].Len == 0 || ranges[ri].Clock+ranges[ri].Len <= cuts[i]) {
 			ri++
@@ -149,7 +156,16 @@ func splitAtDeletes(item *Item, base ItemView, ranges []DeleteRange, ri int) ([]
 		if i > 0 {
 			piece.Origin = &ID{Client: item.ID.Client, Clock: cuts[i] - 1}
 		}
-		if i+2 < len(cuts) {
+		if vals != nil {
+			lo := int(cuts[i] - start)
+			hi := lo + int(piece.Length)
+			switch rem.(type) {
+			case *ContentAny:
+				piece.Content = &ContentAny{Vals: vals[lo:hi:hi]}
+			case *ContentJSON:
+				piece.Content = &ContentJSON{Vals: vals[lo:hi:hi]}
+			}
+		} else if i+2 < len(cuts) {
 			suffix := rem.Splice(int(piece.Length))
 			piece.Content = rem
 			rem = suffix

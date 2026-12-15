@@ -471,3 +471,30 @@ func TestUnit_SplitAtDeletes_ZeroLengthRange(t *testing.T) {
 	assert.Equal(t, "hello", pieces[0].Content.(*ContentString).Str)
 	assert.Equal(t, 1, next)
 }
+
+func TestUnit_SplitAtDeletes_SlicePieces(t *testing.T) {
+	var ranges []DeleteRange
+	for clock := uint64(1); clock < 8; clock += 2 {
+		ranges = append(ranges, DeleteRange{Clock: clock, Len: 1})
+	}
+	for _, content := range []Content{
+		NewContentAny(0, 1, 2, 3, 4, 5, 6, 7),
+		NewContentJSON(0, 1, 2, 3, 4, 5, 6, 7),
+	} {
+		item := &Item{ID: ID{Client: 1, Clock: 0}, Content: content}
+		pieces, _ := splitAtDeletes(item, newItemView(item, content), ranges, 0)
+		require.Len(t, pieces, 8)
+		for i, p := range pieces {
+			assert.Equal(t, i%2 == 1, p.Deleted)
+			switch vals := p.Content.(type) {
+			case *ContentAny:
+				assert.Equal(t, []any{int64(i)}, vals.Vals)
+				assert.Equal(t, len(vals.Vals), cap(vals.Vals))
+			case *ContentJSON:
+				assert.Equal(t, []any{i}, vals.Vals)
+				assert.Equal(t, len(vals.Vals), cap(vals.Vals))
+			}
+		}
+	}
+	assert.Equal(t, 8, item.Content.Len())
+}
