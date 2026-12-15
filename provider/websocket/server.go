@@ -783,6 +783,14 @@ type room struct {
 	// concurrent joiner is still in the process of joining. CloseRoom refuses
 	// on it too, except for the Apply that calls CloseRoomWithin.
 	inflight int
+	// evictPending is set when the last peer left in eager-evict mode while a
+	// caller was inside the room, and cleared when a peer joins; the last such
+	// caller to leave evicts the room. Guarded by mu.
+	evictPending bool
+	// joining counts the inflight callers that are WS joins, which a force
+	// close does not wait for: it closes their peers if they register in time.
+	// Guarded by mu.
+	joining int
 }
 
 // clearIdle marks the room as non-idle. Used by the immediate-mutation callers
@@ -1831,7 +1839,12 @@ func (s *Server) GetDoc(name string) *crdt.Doc {
 // call finds the room and returns off an already-closed barrier instead of
 // self-deadlocking on the non-reentrant s.rmu.
 func (s *Server) getOrCreateRoom(ctx context.Context, name string) (*room, bool, error) {
-	r, created, err := s.createRoomPlaceholder(name)
+	return s.getOrCreateRoomFor(ctx, name, false)
+}
+
+// getOrCreateRoomFor is getOrCreateRoom that counts a WS join in rm.joining.
+func (s *Server) getOrCreateRoomFor(ctx context.Context, name string, join bool) (*room, bool, error) {
+	r, created, err := s.createRoomPlaceholder(name, join)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1892,7 +1905,7 @@ func (s *Server) getOrCreateRoom(ctx context.Context, name string) (*room, bool,
 // created=true so the caller performs the off-lock load. s.rmu is held only for
 // the duration of these O(1) allocations and the single map write; no I/O and no
 // O(doc) work happens under the lock (#182).
-func (s *Server) createRoomPlaceholder(name string) (*room, bool, error) {
+func (s *Server) createRoomPlaceholder(name string, join bool) (*room, bool, error) {
 	s.rmu.Lock()
 	defer s.rmu.Unlock()
 	if r, ok := s.rooms[name]; ok {
@@ -1901,7 +1914,7 @@ func (s *Server) createRoomPlaceholder(name string) (*room, bool, error) {
 		// lookup and the increment (#193 review). Balanced by exactly one
 		// releaseInflight (or the ServeHTTP peer-registration inflight--).
 		r.mu.Lock()
-		r.inflight++
+		r.enter(join)
 		r.mu.Unlock()
 		return r, false, nil
 	}
@@ -1941,7 +1954,7 @@ func (s *Server) createRoomPlaceholder(name string) (*room, bool, error) {
 	// reference to r yet). Balanced by exactly one releaseInflight (or the
 	// ServeHTTP peer-registration inflight--).
 	r.mu.Lock()
-	r.inflight++
+	r.enter(join)
 	r.mu.Unlock()
 	s.rooms[name] = r
 	return r, true, nil
@@ -1949,11 +1962,50 @@ func (s *Server) createRoomPlaceholder(name string) (*room, bool, error) {
 
 // releaseInflight drops a room's inflight-join count. Every successful
 // getOrCreateRoom must be balanced by exactly one releaseInflight (or, for the
-// WS join path, one inflight-- at peer registration).
-func (s *Server) releaseInflight(rm *room) {
+// WS join path, one inflight-- at peer registration). It reports whether the
+// room's last peer left while callers were inside it, in eager-evict mode, and
+// this was the last of those callers: the eviction handleDisconnect skipped
+// is now the caller's to do.
+func (s *Server) releaseInflight(rm *room) (reap bool) {
+	return s.release(rm, false)
+}
+
+// releaseJoin is releaseInflight for a WS join that registers no peer.
+func (s *Server) releaseJoin(rm *room) (reap bool) {
+	return s.release(rm, true)
+}
+
+func (s *Server) release(rm *room, join bool) (reap bool) {
 	rm.mu.Lock()
 	rm.inflight--
+	if join {
+		rm.joining--
+	}
+	reap = rm.inflight == 0 && rm.evictPending
 	rm.mu.Unlock()
+	return reap
+}
+
+// enter counts a caller into the room; rm.mu must be held.
+func (rm *room) enter(join bool) {
+	rm.inflight++
+	if join {
+		rm.joining++
+	}
+}
+
+// releaseInflightAsync is releaseInflight for Apply and relay Inject, which
+// reap on a goroutine Shutdown joins: an eviction tears the room's relay down,
+// which must not run inside a relay delivery.
+func (s *Server) releaseInflightAsync(name string, rm *room) {
+	if !s.releaseInflight(rm) || s.shuttingDown() {
+		return
+	}
+	s.serving.enter()
+	go func() {
+		defer s.serving.leave()
+		s.evictIdleRoom(name, rm, time.Time{})
+	}()
 }
 
 // loadRoom performs the off-lock room load for a freshly created placeholder:
@@ -2167,7 +2219,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rm, created, err := s.getOrCreateRoom(r.Context(), name)
+	rm, created, err := s.getOrCreateRoomFor(r.Context(), name, true)
 	if err != nil {
 		if errors.Is(err, ErrTooManyRooms) {
 			http.Error(w, "too many rooms", http.StatusServiceUnavailable)
@@ -2185,10 +2237,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if rm.peerSem != nil && !rm.peerSem.TryAcquire(1) {
 		s.log().Debug("MaxPeersPerRoom cap reached", "room", name)
 		http.Error(w, "room full", http.StatusServiceUnavailable)
-		// Release this join before checking whether the room is unused.
-		s.releaseInflight(rm)
-		if created || s.RoomIdleTimeout <= 0 {
-			// A last peer may have left while this failed join held the room.
+		// Reap a room this request created, or one whose last peer left
+		// while this failed join held it.
+		if s.releaseJoin(rm) || created {
 			s.evictIdleRoom(name, rm, time.Time{})
 		}
 		return
@@ -2199,9 +2250,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.log().Debug("MaxConnections cap reached")
 		http.Error(w, "too many connections", http.StatusServiceUnavailable)
-		// Release this join before checking whether the room is unused.
-		s.releaseInflight(rm)
-		if created || s.RoomIdleTimeout <= 0 {
+		if s.releaseJoin(rm) || created {
 			s.evictIdleRoom(name, rm, time.Time{})
 		}
 		return
@@ -2215,9 +2264,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if sem := s.connSemaphore(); sem != nil {
 			sem.Release(1)
 		}
-		// Release this join before checking whether the room is unused.
-		s.releaseInflight(rm)
-		if created || s.RoomIdleTimeout <= 0 {
+		if s.releaseJoin(rm) || created {
 			s.evictIdleRoom(name, rm, time.Time{})
 		}
 		return
@@ -2259,7 +2306,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// This request never registers a peer for rm; release its inflight
 		// count so it cannot spuriously block a future eviction (#193 review).
-		s.releaseInflight(rm)
+		s.releaseJoin(rm)
 		_ = ws.Close() // close errors during teardown are expected; not logged
 		return
 	}
@@ -2275,9 +2322,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	//     stamp at all.
 	// Either way an occupied room never keeps a stale idle stamp.
 	rm.idleSince = time.Time{}
+	rm.evictPending = false
 	// This inflight join is now a registered peer: convert it atomically with
 	// the peers++ above rather than calling releaseInflight (#193 review).
 	rm.inflight--
+	rm.joining--
 	rm.mu.Unlock()
 	s.rmu.RUnlock()
 

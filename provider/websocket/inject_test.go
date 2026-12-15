@@ -907,13 +907,24 @@ func TestUnit_LastPeerLeave_ApplyInFlight_KeepsRoom(t *testing.T) {
 // TestUnit_CloseRoom_ApplyInFlight_ErrRoomInUse runs a closer outside any
 // Apply while fn waits between two transactions, and requires both writes kept.
 func TestUnit_CloseRoom_ApplyInFlight_ErrRoomInUse(t *testing.T) {
+	for _, tc := range []struct {
+		force bool
+		want  error
+	}{{false, ygws.ErrRoomHasPeers}, {true, ygws.ErrRoomInUse}} {
+		t.Run(fmt.Sprintf("force=%v", tc.force), func(t *testing.T) {
+			closeRoomApplyInFlight(t, tc.force, tc.want)
+		})
+	}
+}
+
+func closeRoomApplyInFlight(t *testing.T, force bool, want error) {
 	srv := ygws.NewServer()
 
 	inside := make(chan struct{})
 	closed := make(chan error, 1)
 	go func() {
 		<-inside
-		closed <- srv.CloseRoom("room", false)
+		closed <- srv.CloseRoom("room", force)
 	}()
 
 	var closeErr error
@@ -924,7 +935,7 @@ func TestUnit_CloseRoom_ApplyInFlight_ErrRoomInUse(t *testing.T) {
 		closeErr = recv(t, closed, "the closer")
 		transact(func(txn *crdt.Transaction) { m.Set(txn, "after", "2") })
 	}))
-	require.ErrorIs(t, closeErr, ygws.ErrRoomInUse,
+	require.ErrorIs(t, closeErr, want,
 		"CloseRoom must refuse a room an Apply is inside")
 
 	doc := srv.GetDoc("room")
@@ -1168,6 +1179,17 @@ func (g *flushGate) open() { g.opened.Do(func() { close(g.release) }) }
 // its flush, past its first check, while an Apply enters the room, so only the
 // check where the room is deleted can refuse.
 func TestUnit_CloseRoom_ApplyStartsDuringFlush_ErrRoomInUse(t *testing.T) {
+	for _, tc := range []struct {
+		force bool
+		want  error
+	}{{false, ygws.ErrRoomHasPeers}, {true, ygws.ErrRoomInUse}} {
+		t.Run(fmt.Sprintf("force=%v", tc.force), func(t *testing.T) {
+			closeRoomApplyStartsDuringFlush(t, tc.force, tc.want)
+		})
+	}
+}
+
+func closeRoomApplyStartsDuringFlush(t *testing.T, force bool, want error) {
 	gate := &flushGate{storing: make(chan struct{}), release: make(chan struct{})}
 	srv := ygws.NewServerWithPersistence(gate)
 	srv.PersistCoalesceWindow = time.Hour // the first edit waits in the batch for CloseRoom's flush
@@ -1187,7 +1209,7 @@ func TestUnit_CloseRoom_ApplyStartsDuringFlush_ErrRoomInUse(t *testing.T) {
 	t.Cleanup(func() { gate.open(); finishApply() })
 
 	closed := make(chan error, 1)
-	go func() { closed <- srv.CloseRoom("room", false) }()
+	go func() { closed <- srv.CloseRoom("room", force) }()
 	recv(t, gate.storing, "CloseRoom's flush")
 
 	applied := make(chan error, 1)
@@ -1201,7 +1223,7 @@ func TestUnit_CloseRoom_ApplyStartsDuringFlush_ErrRoomInUse(t *testing.T) {
 	recv(t, inside, "the second Apply")
 	gate.open()
 
-	require.ErrorIs(t, recv(t, closed, "CloseRoom"), ygws.ErrRoomInUse)
+	require.ErrorIs(t, recv(t, closed, "CloseRoom"), want)
 	finishApply()
 	require.NoError(t, recv(t, applied, "the second Apply"))
 	doc := srv.GetDoc("room")

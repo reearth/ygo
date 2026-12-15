@@ -130,8 +130,8 @@ var (
 	// on a room that still has connected peers, or a join, Apply or Inject
 	// in progress.
 	ErrRoomHasPeers = errors.New("ygo/websocket: room has connected peers")
-	// ErrRoomInUse is returned by CloseRoom, with or without force, while an
-	// Apply callback, a relay Inject or a join is inside the room.
+	// ErrRoomInUse is returned by CloseRoom with force=true while an Apply
+	// callback or a relay Inject is inside the room.
 	ErrRoomInUse = errors.New("ygo/websocket: room is in use")
 	// ErrNotInApply is returned by CloseRoomWithin when no caller is inside the room.
 	ErrNotInApply = errors.New("ygo/websocket: not inside an Apply on the room")
@@ -338,7 +338,7 @@ func (s *Server) Apply(
 	// Balance the inflight++ from getOrCreateRoom: this call uses rm
 	// synchronously and then returns, so a deferred release is correct
 	// (#193 review). Also protects rm from a concurrent eviction while in use.
-	defer s.releaseInflight(rm)
+	defer s.releaseInflightAsync(room, rm)
 	rm.clearIdle() // #183: Apply mutates the doc immediately; no registration delay.
 	// see markIdleIfEmpty
 	defer s.markIdleIfEmpty(rm)
@@ -490,11 +490,13 @@ func encodeBroadcastWire(update []byte) []byte {
 //     peer's disconnect handler, and so OnLastPeer, can still be running when
 //     CloseRoom returns.
 //
-// While a caller is inside the room (an Apply callback, a relay Inject, or a
-// join before its peer registers), CloseRoom returns ErrRoomInUse without
-// waiting, with or without force, and leaves the room resident. A caller
-// already inside is refused before any peer is closed; one that enters while
-// force closes the peers leaves those peers closed. A caller inside its own
+// Without force, a join, Apply callback or relay Inject inside the room also
+// returns ErrRoomHasPeers. With force, an Apply callback or relay Inject inside
+// the room returns ErrRoomInUse without waiting and leaves the room resident; a
+// caller already inside is refused before any peer is closed, and one that
+// enters while force closes the peers leaves those peers closed. A join in
+// progress does not refuse a force close: its peer is closed if it registers
+// before the room is deleted, and refused if after. A caller inside its own
 // Apply on the room uses CloseRoomWithin.
 //
 // CloseRoom is primarily intended for releasing rooms created by Apply
@@ -509,8 +511,9 @@ func (s *Server) CloseRoom(name string, force bool) error {
 // CloseRoomWithin is CloseRoom for a caller inside its own Apply on the room,
 // whose in-flight count it discounts. doc is the document that Apply passed to
 // its callback. If the name holds another room instance when the call starts,
-// it returns ErrRoomNotFound. Any other caller inside the room still gives
-// ErrRoomInUse, and a call with no caller inside returns ErrNotInApply. The
+// it returns ErrRoomNotFound. Any other caller inside the room still refuses
+// the close as it does CloseRoom, and a call with no caller inside returns
+// ErrNotInApply. The
 // discount trusts the caller: made outside its Apply while another caller is
 // inside, it evicts that caller's room. Call it from the Apply callback, not
 // from a transact callback, as the callback's last act: a force close waits
@@ -533,17 +536,22 @@ func (s *Server) CloseRoomWithinContext(ctx context.Context, name string, doc *c
 	return s.closeRoom(ctx, name, force, doc)
 }
 
-// closeInUseErr returns the error a close gets from the room's in-flight count,
-// counting the calling Apply as one unit when within is set; rm.mu must be held.
-func (rm *room) closeInUseErr(within *crdt.Doc) error {
+// closeInUseErr returns the error a close gets from the callers inside the
+// room, counting the calling Apply as one unit when within is set: without
+// force any other caller keeps the room, with force a join does not. rm.mu
+// must be held.
+func (rm *room) closeInUseErr(within *crdt.Doc, force bool) error {
 	self := 0
 	if within != nil {
 		self = 1
 	}
+	callers := rm.inflight - rm.joining
 	switch {
-	case rm.inflight < self:
+	case callers < self:
 		return ErrNotInApply
-	case rm.inflight > self:
+	case !force && rm.inflight > self:
+		return ErrRoomHasPeers
+	case callers > self:
 		return ErrRoomInUse
 	}
 	return nil
@@ -616,7 +624,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	}
 	// Refuse before closing any peer; the delete below checks again because
 	// both locks are released in between.
-	if err := rm.closeInUseErr(within); err != nil {
+	if err := rm.closeInUseErr(within, force); err != nil {
 		rm.mu.Unlock()
 		s.rmu.Unlock()
 		return err
@@ -685,7 +693,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 		s.rmu.Unlock()
 		return ErrRoomHasPeers
 	}
-	if err := rm.closeInUseErr(within); err != nil {
+	if err := rm.closeInUseErr(within, force); err != nil {
 		rm.mu.Unlock()
 		s.rmu.Unlock()
 		return err

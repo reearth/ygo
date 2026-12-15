@@ -1053,7 +1053,7 @@ func (s *Server) Inject(ctx context.Context, in cluster.Inbound) error {
 		// synchronously and then returns, so a deferred release is correct
 		// (#193 review). Also protects rm from a concurrent eviction while
 		// in use.
-		defer s.releaseInflight(rm)
+		defer s.releaseInflightAsync(in.Room, rm)
 		rm.clearIdle() // #183: relay activity mutates immediately; no registration delay.
 		// see markIdleIfEmpty
 		defer s.markIdleIfEmpty(rm)
@@ -1075,7 +1075,7 @@ func (s *Server) Inject(ctx context.Context, in cluster.Inbound) error {
 		}
 		// Balance the inflight++ from getOrCreateRoom (#193 review); see the
 		// KindSync case above.
-		defer s.releaseInflight(rm)
+		defer s.releaseInflightAsync(in.Room, rm)
 		rm.clearIdle() // #183: relay activity mutates immediately; no registration delay.
 		// see markIdleIfEmpty
 		defer s.markIdleIfEmpty(rm)

@@ -677,8 +677,11 @@ func (p *peer) handleDisconnect() {
 				if idleTimeout > 0 {
 					rm.idleSince = time.Now()
 				} else if rm.inflight == 0 {
-					// A caller inside the room would lose its later writes, so the room stays resident.
 					evict = true
+				} else {
+					// A caller inside the room would lose its later writes, so the
+					// room stays resident and the last caller out evicts it.
+					rm.evictPending = true
 				}
 			}
 			if evict {
