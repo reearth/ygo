@@ -23,8 +23,9 @@ type PeerUpdateInfo struct {
 	// the document's OnUpdate observers receive.
 	Origin any
 	// Identity is the ConnectionConfig.Identity of the connection that sent
-	// the update: from Server.Authorize, or from Server.OnTokenAuth once a
-	// token is accepted. Nil when neither set one.
+	// the update: from Server.Authorize, or from Server.OnTokenAuth or
+	// Server.OnTokenAuthContext once a token is accepted. Nil when neither set
+	// one.
 	//
 	// It names the connection that transmitted the update, not the author of
 	// the items inside it: a reconnecting client's SyncStep2 re-sends items

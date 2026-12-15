@@ -313,3 +313,68 @@ func (b *lockedBuffer) String() string {
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
+
+// A hook waiting on its ctx returns once Shutdown closes the connection, so a
+// hook bounded by ctx alone does not hold Shutdown until its deadline.
+func TestUnit_Server_OnTokenAuthContext_ShutdownCancelsCtx(t *testing.T) {
+	asked, returned := make(chan struct{}), make(chan error, 1)
+	srv := NewServer()
+	srv.HocuspocusFraming = true
+	srv.OnTokenAuthContext = func(ctx context.Context, _, _ string) (ConnectionConfig, error) {
+		close(asked)
+		select {
+		case <-ctx.Done():
+			returned <- ctx.Err()
+		case <-time.After(10 * time.Second):
+			returned <- errors.New("ctx was never cancelled")
+		}
+		return ConnectionConfig{}, errors.New("shutting down")
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	c := dialRoomInternal(t, ts, "r1")
+	sendToken(t, c, "r1", "t")
+	select {
+	case <-asked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the hook was not called")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	require.NoError(t, srv.Shutdown(ctx), "Shutdown waited out its ctx on a hook blocked on its own ctx")
+	assert.Less(t, time.Since(start), 2*time.Second)
+	require.ErrorIs(t, <-returned, context.Canceled)
+}
+
+// The Identity an accepted token names reaches OnPeerUpdate with the
+// connection's later updates.
+func TestUnit_Server_OnTokenAuthContext_IdentityReachesOnPeerUpdate(t *testing.T) {
+	const room = "r1"
+	srv := NewServer()
+	srv.HocuspocusFraming = true
+	srv.OnTokenAuthContext = func(ctx context.Context, _, token string) (ConnectionConfig, error) {
+		return ConnectionConfig{Identity: token + "@" + ctx.Value(connectionKey{}).(string)}, nil
+	}
+	identities := make(chan any, 4)
+	srv.OnPeerUpdate = func(info PeerUpdateInfo, apply func() error) error {
+		identities <- info.Identity
+		return apply()
+	}
+	ts := serveNamed(t, srv)
+
+	c := dialRoomInternal(t, ts, room+"?name=tab1")
+	sendToken(t, c, room, "alice")
+	sub, _, err := readAuthReply(t, c)
+	require.NoError(t, err)
+	require.Equal(t, authTypeAuthenticated, sub)
+	sendWrite(t, c, room, "k", 11)
+	select {
+	case id := <-identities:
+		assert.Equal(t, "alice@tab1", id)
+	default:
+		t.Fatal("OnPeerUpdate was not called for the write")
+	}
+}

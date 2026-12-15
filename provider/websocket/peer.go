@@ -51,8 +51,10 @@ type peer struct {
 	hocuspocusFraming bool          // #104: docName-prefixed framing for this connection
 	inputClosed       atomic.Bool   // set before the server closes, or starts to close, the connection while the read loop runs; the read loop drops input from then on
 	// ctx is the request context ServeHTTP served this connection on, which
-	// Server.OnTokenAuthContext receives.
-	ctx context.Context
+	// Server.OnTokenAuthContext receives; closeConn and ServeHTTP's return
+	// cancel it.
+	ctx       context.Context
+	cancelCtx context.CancelFunc
 
 	// disconnectOnce runs handleDisconnect's teardown once when callers race,
 	// such as closeConn() waking the read loop during a ctx-cancel teardown.
@@ -950,6 +952,9 @@ func (p *peer) writeLocked(data []byte, handshake bool) {
 // input, since a reconnecting client sends its updates again.
 func (p *peer) closeConn() {
 	p.inputClosed.Store(true)
+	if p.cancelCtx != nil {
+		p.cancelCtx()
+	}
 	_ = p.conn.Close()
 }
 

@@ -1050,9 +1050,10 @@ type Server struct {
 	// ServeHTTP, and keep any per-connection state under that key. It has
 	// OnTokenAuth's contract, and takes precedence over it when both are set.
 	// The hook runs on the connection's read loop, before ServeHTTP returns.
-	// Neither a client disconnect nor Shutdown cancels ctx while it runs, only
-	// a cancel the embedder put on r.Context() does: bound any wait in the
-	// hook.
+	// ctx is cancelled when the server closes the connection (Shutdown, a
+	// forced CloseRoom, a failed write) or ServeHTTP returns. A client that
+	// disconnects while the hook runs is seen only once it returns, so bound
+	// any other wait in the hook.
 	OnTokenAuthContext func(ctx context.Context, room, token string) (ConnectionConfig, error)
 
 	// OnLoadDocument, if non-nil, is called once per room immediately
@@ -2274,6 +2275,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// any application-level validation could reject it.
 	ws.SetReadLimit(s.maxMessageBytes())
 
+	connCtx, cancelConn := context.WithCancel(r.Context())
+	defer cancelConn()
 	p := &peer{
 		conn:              ws,
 		room:              rm,
@@ -2288,7 +2291,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		readOnly:          readOnly,
 		identity:          identity,
 		hocuspocusFraming: s.HocuspocusFraming,
-		ctx:               r.Context(),
+		ctx:               connCtx,
+		cancelCtx:         cancelConn,
 	}
 
 	// Verify the room is still in the server map before adding the peer.
