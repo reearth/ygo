@@ -31,77 +31,97 @@ func TestUnit_YText_WithoutFormatCleanup_RemoteApplyMakesNoCommit(t *testing.T) 
 	assert.Equal(t, 2, countLiveContentFormat(b), "the redundant marker stays")
 }
 
-// A replica that applies each update of a document's own local transactions
-// holds the document's state only with the cleanup off: the document never
-// cleaned up after its own transactions, so a replica that does deletes a
-// marker the document keeps. A type observer on the replica makes the cleanup
-// decision wait for it, which the option skips as well.
-func TestUnit_YText_WithoutFormatCleanup_ReplicaReplaysLocalCommits(t *testing.T) {
-	for _, tc := range []struct {
-		cleanup, observed bool
-		replicaMarkers    int
-		matchesTheSource  bool
-	}{
-		{cleanup: true, replicaMarkers: 3},
-		{cleanup: true, observed: true, replicaMarkers: 3},
-		{cleanup: false, replicaMarkers: 4, matchesTheSource: true},
-		{cleanup: false, observed: true, replicaMarkers: 4, matchesTheSource: true},
-	} {
-		t.Run(fmt.Sprintf("cleanup=%t/observed=%t", tc.cleanup, tc.observed), func(t *testing.T) {
-			source := newTestDoc(1)
-			replica := New(WithClientID(2), WithFormatCleanup(tc.cleanup))
-			// A text nobody accessed is a raw root, which Yjs never cleans up.
-			replicaText := replica.GetText("t")
-			if tc.observed {
-				replicaText.Observe(func(YTextEvent) {})
-			}
-			var origins []any
-			replica.OnAfterTransaction(func(txn *Transaction) { origins = append(origins, txn.Origin) })
-			source.OnUpdate(func(update []byte, _ any) {
-				require.NoError(t, ApplyUpdateV1(replica, update, "replay"))
+// A server's copy reads its text and applies what two editors send, but no
+// editor receives the copy's own updates. The copy integrates the editors'
+// concurrent changes in its own order, so its cleanup deletes a marker neither
+// editor deletes, and its text renders differently, as in Yjs. With the
+// cleanup off the copy holds exactly the editors' state.
+func TestUnit_YText_WithoutFormatCleanup_ServerCopyOfTwoEditors(t *testing.T) {
+	bold, boldOff, italic := Attributes{"bold": true}, Attributes{"bold": nil}, Attributes{"italic": true}
+	for _, cleanup := range []bool{true, false} {
+		t.Run(fmt.Sprintf("cleanup=%t", cleanup), func(t *testing.T) {
+			a, b := newTestDoc(1), newTestDoc(2)
+			server := New(WithClientID(3), WithFormatCleanup(cleanup))
+			serverText := server.GetText("t")
+			var toA, toB [][]byte
+			a.OnUpdate(func(update []byte, _ any) {
+				toB = append(toB, update)
+				require.NoError(t, ApplyUpdateV1(server, update, nil))
 			})
-			text := source.GetText("t")
-			italicLeavingMarkers(source, text)
-			source.Transact(func(txn *Transaction) { text.Delete(txn, 1, 1) })
-
-			require.Equal(t, 4, countLiveContentFormat(source))
-			assert.Equal(t, tc.replicaMarkers, countLiveContentFormat(replica))
-			if tc.matchesTheSource {
-				assert.Equal(t, []any{"replay", "replay", "replay", "replay"}, origins, "no cleanup transaction")
-				assert.Equal(t, EncodeStateAsUpdateV1(source, nil), EncodeStateAsUpdateV1(replica, nil))
-				assert.Equal(t, text.ToDelta(), replicaText.ToDelta())
+			b.OnUpdate(func(update []byte, _ any) {
+				toA = append(toA, update)
+				require.NoError(t, ApplyUpdateV1(server, update, nil))
+			})
+			deliver := func() {
+				for len(toA)+len(toB) > 0 {
+					forA, forB := toA, toB
+					toA, toB = nil, nil
+					for _, u := range forB {
+						require.NoError(t, ApplyUpdateV1(b, u, nil))
+					}
+					for _, u := range forA {
+						require.NoError(t, ApplyUpdateV1(a, u, nil))
+					}
+				}
 			}
+			at, bt := a.GetText("t"), b.GetText("t")
+			a.Transact(func(txn *Transaction) { at.Insert(txn, 0, "ab", italic) })
+			deliver()
+			a.Transact(func(txn *Transaction) { at.Format(txn, 0, 1, bold) })
+			a.Transact(func(txn *Transaction) { at.Insert(txn, 1, "ab", boldOff) })
+			b.Transact(func(txn *Transaction) { bt.Format(txn, 0, 1, bold) })
+			deliver()
+			a.Transact(func(txn *Transaction) { at.Format(txn, 0, 2, bold) })
+			b.Transact(func(txn *Transaction) { bt.Delete(txn, 1, 3) })
+			a.Transact(func(txn *Transaction) { at.Insert(txn, 2, "ab", italic) })
+			deliver()
+
+			require.Equal(t, EncodeStateAsUpdateV1(a, nil), EncodeStateAsUpdateV1(b, nil))
+			want := []Delta{
+				{Op: DeltaOpInsert, Insert: "a", Attributes: Attributes{"bold": true, "italic": true}},
+				{Op: DeltaOpInsert, Insert: "ab", Attributes: italic},
+			}
+			require.Equal(t, want, at.ToDelta())
+			if cleanup {
+				assert.NotEqual(t, want, serverText.ToDelta(), "the copy's cleanup deleted a marker the editors keep")
+				return
+			}
+			assert.Equal(t, want, serverText.ToDelta())
+			assert.Equal(t, EncodeStateAsUpdateV1(a, nil), EncodeStateAsUpdateV1(server, nil))
 		})
 	}
 }
 
-// italicLeavingMarkers writes, in local transactions, text whose deletion of
-// its second character leaves a format marker a remote cleanup removes.
-func italicLeavingMarkers(doc *Doc, text *YText) {
-	italic := Attributes{"italic": true}
-	doc.Transact(func(txn *Transaction) { text.Insert(txn, 0, "x", nil) })
-	doc.Transact(func(txn *Transaction) { text.Insert(txn, 0, "x", italic) })
-	doc.Transact(func(txn *Transaction) { text.Insert(txn, 2, "x", italic) })
-}
-
 // SetFormatCleanup switches the cleanup after construction: a document loads
-// stored state without it, then cleans up after the next remote change.
+// without it, keeping a redundant marker, and the next remote deletion after
+// SetFormatCleanup(true) cleans up in a follow-up transaction.
 func TestUnit_YText_SetFormatCleanup(t *testing.T) {
-	a := newTestDoc(1)
-	at := a.GetText("t")
-	italicLeavingMarkers(a, at)
+	for _, turnOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("turnOn=%t", turnOn), func(t *testing.T) {
+			a := newTestDoc(1)
+			b := New(WithClientID(2), WithFormatCleanup(false))
+			at, bt := a.GetText("t"), b.GetText("t")
+			a.Transact(func(txn *Transaction) { at.Insert(txn, 0, "abcd", nil) })
+			syncText(t, a, b, nil)
+			a.Transact(func(txn *Transaction) { at.Delete(txn, 0, 3) })
+			b.Transact(func(txn *Transaction) { bt.Format(txn, 2, 1, Attributes{"bold": true}) })
+			syncText(t, a, b, "load")
+			require.Equal(t, 2, countLiveContentFormat(b), "loaded without the cleanup")
 
-	b := New(WithClientID(2), WithFormatCleanup(false))
-	b.GetText("t")
-	var origins []any
-	b.OnAfterTransaction(func(txn *Transaction) { origins = append(origins, txn.Origin) })
-	syncText(t, a, b, "load")
-	require.Equal(t, []any{"load"}, origins)
-
-	b.SetFormatCleanup(true)
-	a.Transact(func(txn *Transaction) { at.Delete(txn, 1, 1) })
-	syncText(t, a, b, "remote")
-	assert.Equal(t, []any{"load", "remote", nil}, origins, "the next remote change cleans up")
-	assert.Equal(t, 4, countLiveContentFormat(a))
-	assert.Equal(t, 3, countLiveContentFormat(b))
+			var updates int
+			b.OnUpdate(func([]byte, any) { updates++ })
+			if turnOn {
+				b.SetFormatCleanup(true)
+			}
+			a.Transact(func(txn *Transaction) { at.Delete(txn, 0, 1) })
+			syncText(t, a, b, "remote")
+			if turnOn {
+				assert.Equal(t, 2, updates, "the remote update and its cleanup")
+				assert.Equal(t, 1, countLiveContentFormat(b))
+			} else {
+				assert.Equal(t, 1, updates)
+				assert.Equal(t, 2, countLiveContentFormat(b))
+			}
+		})
+	}
 }
