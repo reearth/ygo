@@ -313,6 +313,10 @@ func (p *peer) applyToRoom(update []byte) (bool, error) {
 	defer func() {
 		rm.mu.Lock()
 		rm.applying--
+		if rm.applying == 0 && rm.applied != nil {
+			close(rm.applied)
+			rm.applied = nil
+		}
 		rm.mu.Unlock()
 	}()
 	landed, held, err := crdt.ApplyUpdateV1Held(p.room.doc, update, p)

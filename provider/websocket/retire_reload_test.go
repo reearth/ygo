@@ -374,10 +374,9 @@ func TestCloseRoom_Force_LateApplyAfterReloadMayLoadIsRefused(t *testing.T) {
 }
 
 // A force close does not remove a room while a late peer's update is still
-// being applied, and does not wait for it either: an observer of that apply
-// can Apply the room. Once the apply ends, a close stores the update before a
-// reload reads it.
-func TestCloseRoom_Force_ApplyInFlightKeepsTheRoom(t *testing.T) {
+// being applied: it waits for the apply with the room resident, so an
+// observer of that apply can Apply the room, and then stores the update.
+func TestCloseRoom_Force_WaitsForApplyInFlight(t *testing.T) {
 	s, store, url := newLogServer(t, nil)
 	writeAndLeave(t, s, "r", "a")
 	rm := residentRoom(s, "r")
@@ -409,15 +408,80 @@ func TestCloseRoom_Force_ApplyInFlightKeepsTheRoom(t *testing.T) {
 	awaitResult(t, blocked, "the late peer's apply")
 
 	releaseFlush()
-	require.ErrorIs(t, awaitResult(t, closed, "the force close"), ErrRoomInUse)
+	select {
+	case err := <-closed:
+		t.Fatalf("the close returned %v during an apply", err)
+	case <-time.After(50 * time.Millisecond):
+	}
 	assert.Same(t, rm, residentRoom(s, "r"), "the close removed the room during an apply")
 
 	release()
 	got := awaitResult(t, observerRead, "the observer's Apply")
 	require.NoError(t, got.err)
-	require.NoError(t, s.CloseRoom("r", true))
+	require.NoError(t, awaitResult(t, closed, "the force close"))
 	reloaded, err := readRoom(context.Background(), s, "r")
 	require.NoError(t, err)
 	assert.Equal(t, rm.doc.GetText("t").ToString(), reloaded, "the reloaded room lost the late peer's edit")
 	assert.Len(t, reloaded, 2)
+}
+
+// Clients reconnecting together during a force close's flush send their state
+// as they join; the close waits for those updates rather than refusing, and
+// stores them.
+func TestCloseRoom_Force_ReconnectBurstDoesNotRefuse(t *testing.T) {
+	s, store, url := newLogServer(t, nil)
+	writeAndLeave(t, s, "r", "a")
+	rm := residentRoom(s, "r")
+	// Hold the first update's apply, so one is in flight when the flush ends.
+	var armed atomic.Bool
+	blocked, unblock := make(chan struct{}), make(chan struct{})
+	var unblockOnce sync.Once
+	release := func() { unblockOnce.Do(func() { close(unblock) }) }
+	t.Cleanup(release)
+	rm.doc.GetText("t").Observe(func(crdt.YTextEvent) {
+		if armed.CompareAndSwap(true, false) {
+			close(blocked)
+			<-unblock
+		}
+	})
+
+	flushing, releaseFlush := store.holdNextStore(t)
+	closed := make(chan error, 1)
+	go func() { closed <- s.CloseRoom("r", true) }()
+	awaitStore(t, flushing)
+
+	const clients = 30
+	big := strings.Repeat("x", 4096)
+	conns := make([]*gws.Conn, clients)
+	updates := make([][]byte, clients)
+	for i := range conns {
+		c, _, err := gws.DefaultDialer.Dial(url, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		conns[i] = c
+		d := crdt.New(crdt.WithClientID(crdt.ClientID(1000 + i)))
+		txt := d.GetText("t")
+		d.Transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, big, nil) })
+		updates[i] = encodeBroadcastWire(crdt.EncodeStateAsUpdateV1(d, nil))
+	}
+	require.True(t, waitFor(func() bool { return peerCount(s, "r") == clients }), "the clients never registered")
+	armed.Store(true)
+	var wg sync.WaitGroup
+	for i, c := range conns {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = c.WriteMessage(gws.BinaryMessage, updates[i])
+		}()
+	}
+	wg.Wait()
+	awaitResult(t, blocked, "the first update's apply")
+	releaseFlush()
+	time.Sleep(20 * time.Millisecond) // the close re-checks while the apply is held
+	release()
+
+	require.NoError(t, awaitResult(t, closed, "the force close"), "a reconnect burst refused the force close")
+	reloaded, err := readRoom(context.Background(), s, "r")
+	require.NoError(t, err)
+	assert.Equal(t, rm.doc.GetText("t").ToString(), reloaded, "the reloaded room lost edits applied during the close")
 }

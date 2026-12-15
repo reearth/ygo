@@ -502,9 +502,9 @@ func encodeBroadcastWire(update []byte) []byte {
 // Apply on the room uses CloseRoomWithin.
 //
 // CloseRoom flushes again while callers or peers keep leaving the room during
-// its flush, or a peer's update is still being applied, as each may have left
-// an edit the flush missed. Updates applied after the room is deleted are
-// refused. When peers that joined during the flush sent edits, or the flush
+// its flush, as each may have left an edit the flush missed. While a peer's
+// update is still being applied, it waits for the apply and flushes again; a
+// peer's update that arrives once the room is deleted is refused. When peers that joined during the flush sent edits, or the flush
 // failed, the persistence worker stores the rest as it exits, and a load of
 // the room meanwhile waits for it, including its Compact on unload. If that goes on
 // past four flushes, it returns ErrRoomInUse with force and ErrRoomHasPeers
@@ -546,6 +546,10 @@ func (s *Server) CloseRoomWithinContext(ctx context.Context, name string, doc *c
 	}
 	return s.closeRoom(ctx, name, force, doc)
 }
+
+// maxCloseApplyWaits bounds the flushes a close makes after waiting for peers'
+// updates to apply.
+const maxCloseApplyWaits = 64
 
 // closeInUseErr refuses a close while another caller is inside the room, the
 // calling Apply discounted when within is set; rm.mu must be held.
@@ -670,7 +674,8 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	// A caller that left during a flush may have committed after it, so the
 	// close flushes again while the epoch moves.
 	var flushFailed bool
-	for pass := 1; ; pass++ {
+	applyWaits := 0
+	for pass := 1; ; {
 		flushFailed = false
 		if rm.flushReq != nil {
 			ack := make(chan bool, 1)
@@ -715,15 +720,30 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 			s.rmu.Unlock()
 			return ErrRoomHasPeers
 		}
-		// A peer's update still being applied may not have reached the worker,
-		// so it keeps the room for another flush, as a moved epoch does.
+		// A peer's update still being applied may not have reached the worker:
+		// wait for it with the room resident, so an observer of the apply can
+		// still Apply the room, then flush again. Joins bring such updates, so
+		// these flushes do not count as passes.
+		if rm.applying > 0 && applyWaits < maxCloseApplyWaits {
+			applyWaits++
+			if rm.applied == nil {
+				rm.applied = make(chan struct{})
+			}
+			applied := rm.applied
+			epoch = rm.epoch
+			rm.mu.Unlock()
+			s.rmu.Unlock()
+			<-applied
+			continue
+		}
 		if rm.epoch == epoch && rm.applying == 0 {
 			break // both locks stay held for the delete below
 		}
 		epoch = rm.epoch
 		rm.mu.Unlock()
 		s.rmu.Unlock()
-		if pass == maxEvictFlushes {
+		pass++
+		if pass > maxEvictFlushes {
 			if s.RoomIdleTimeout <= 0 {
 				s.deferEagerReap(name, rm)
 			}
@@ -752,6 +772,9 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	rm.mu.Unlock()
 	s.rmu.Unlock()
 
+	for _, p := range latePeers {
+		p.closeConn()
+	}
 	// Released before the late peers' read loops end, so a hook on one of them
 	// can Apply the room.
 	if rm.persistDone != nil {

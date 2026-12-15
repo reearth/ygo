@@ -792,9 +792,11 @@ type room struct {
 	// evictPending, guarded by mu, asks in eager-evict mode that the room be
 	// evicted once it is empty, by the last caller out; a peer's join clears it.
 	evictPending bool
-	// applying counts peer updates being applied, and closed refuses them once
-	// CloseRoom removed the room; both guarded by mu.
+	// applying counts peer updates being applied, applied is closed when it
+	// next drops to zero, and closed refuses them once CloseRoom removed the
+	// room; all guarded by mu.
 	applying int
+	applied  chan struct{}
 	closed   bool
 	// reaping, guarded by mu, is set while a reap goroutine owns the room, so
 	// callers leaving meanwhile do not start more.
