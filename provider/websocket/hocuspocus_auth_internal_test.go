@@ -19,7 +19,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/reearth/ygo/awareness"
+	"github.com/reearth/ygo/crdt"
 	"github.com/reearth/ygo/encoding"
+	ygsync "github.com/reearth/ygo/sync"
 )
 
 // dialRoomInternal opens a WebSocket connection to the test server at
@@ -180,17 +182,32 @@ func TestHocuspocusFraming_ReadOnlyAwarenessReplyIsFixed(t *testing.T) {
 	}
 }
 
-// drainHocuspocusHandshake reads the three frames a new connection receives
-// and checks that each one names room.
+// drainHocuspocusHandshake sends an empty SyncStep1 as a provider does, then
+// reads up to and including the SyncStep2 reply, checking that each frame
+// names room.
 func drainHocuspocusHandshake(t *testing.T, conn *gws.Conn, room string) {
 	t.Helper()
+	require.NoError(t, conn.WriteMessage(gws.BinaryMessage, encoding.EncodeBytes(func(enc *encoding.Encoder) {
+		enc.WriteVarString(room)
+		enc.WriteVarUint(msgSync)
+		enc.WriteRaw(ygsync.EncodeSyncStep1(crdt.New()))
+	})))
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	for range 3 {
+	for {
 		_, data, err := conn.ReadMessage()
 		require.NoError(t, err)
-		name, err := encoding.NewDecoder(data).ReadVarString()
+		dec := encoding.NewDecoder(data)
+		name, err := dec.ReadVarString()
 		require.NoError(t, err)
 		require.Equal(t, room, name)
+		kind, err := dec.ReadVarUint()
+		require.NoError(t, err)
+		if kind != msgSync {
+			continue
+		}
+		if sub, _, err := ygsync.ReadSyncMessage(dec.RemainingBytes()); err == nil && sub == ygsync.MsgSyncStep2 {
+			break
+		}
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 }
