@@ -31,7 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`provider/websocket`: `ErrRoomInUse`, `ErrNotInApply`,
   `Server.CloseRoomWithin` and `Server.CloseRoomWithinContext`.**
   `CloseRoom(name, true)` returns `ErrRoomInUse` while an `Apply` callback or
-  a relay `Inject` is inside the room, and keeps the room resident.
+  a relay `Inject` is inside the room, and keeps the room resident; if the
+  close had already closed the peers, the room is evicted when that caller
+  returns, so a retry can get `ErrRoomNotFound`.
   `CloseRoomWithin(name, doc, force)` is the close a caller makes from inside
   its own `Apply` on the room, as the callback's last act: `doc` is the
   document `Apply` passed to the callback, and that one caller is discounted.
@@ -66,9 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Apply`, a relay `Inject` or a join is inside**, in eager-evict mode
   (`RoomIdleTimeout == 0`), where the callback's later writes went to a
   document the server no longer held. The last of those callers to leave
-  evicts the room instead. A failed upgrade no longer evicts an empty room it
-  did not create otherwise, so a room an `Apply` seeded without persistence
-  survives a bad request to its path. By @sjawhar (#342).
+  evicts the room instead, a failed join included. By @sjawhar (#342).
 - **`provider/websocket`: `CloseRoom(name, true)` no longer evicts a room an
   `Apply` or relay `Inject` is inside**, which lost the callback's later
   writes; it returns `ErrRoomInUse`. A join in progress does not refuse it: the

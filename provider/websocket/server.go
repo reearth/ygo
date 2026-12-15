@@ -781,7 +781,7 @@ type room struct {
 	// evictIdleRoom refuses to evict while inflight > 0: this closes the race
 	// where a lone creator's pre-registration failure reaps a room a
 	// concurrent joiner is still in the process of joining. CloseRoom refuses
-	// on it too, except for the Apply that calls CloseRoomWithin.
+	// on it too (see closeInUseErr).
 	inflight int
 	// evictPending is set when the last peer left in eager-evict mode while a
 	// caller was inside the room, and cleared when a peer joins; the last such
@@ -808,8 +808,8 @@ func (r *room) clearIdle() {
 
 // markIdleIfEmpty stamps the room idle when RoomIdleTimeout > 0 and no peer is
 // connected. Apply and Inject defer it after clearIdle so rooms only they touch
-// are still swept; it runs before releaseInflight, so the room is not evicted
-// mid-call.
+// are still swept; it runs before releaseInflightAsync, so the room is not
+// evicted mid-call.
 func (s *Server) markIdleIfEmpty(r *room) {
 	if s.RoomIdleTimeout <= 0 {
 		return
@@ -926,8 +926,8 @@ type Server struct {
 	// must stop their writers, not only their connections.
 	stranded inFlight
 
-	// serving counts ServeHTTP calls in progress, teardown included; Shutdown
-	// joins it.
+	// serving counts ServeHTTP calls in progress, teardown included, and the
+	// reaps releaseInflightAsync starts; Shutdown joins it.
 	serving inFlight
 
 	// AuthFunc, if non-nil, is called before upgrading each incoming WebSocket
@@ -1999,10 +1999,15 @@ func (rm *room) enter(join bool) {
 // reap on a goroutine Shutdown joins: an eviction tears the room's relay down,
 // which must not run inside a relay delivery.
 func (s *Server) releaseInflightAsync(name string, rm *room) {
-	if !s.releaseInflight(rm) || s.shuttingDown() {
+	if !s.releaseInflight(rm) {
 		return
 	}
+	// Counted in before the check: Shutdown closes shutdownCh before it waits.
 	s.serving.enter()
+	if s.shuttingDown() {
+		s.serving.leave()
+		return
+	}
 	go func() {
 		defer s.serving.leave()
 		s.evictIdleRoom(name, rm, time.Time{})

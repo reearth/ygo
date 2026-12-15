@@ -125,3 +125,47 @@ func peerCount(s *Server, room string) int {
 	defer rm.mu.Unlock()
 	return len(rm.peers)
 }
+
+// The reap Apply and relay Inject hand to a goroutine evicts the room the last
+// peer left while they were inside it, and Shutdown joins it.
+func TestEagerEvict_LastPeerLeavesMidInject_AsyncReap(t *testing.T) {
+	s := NewServer()
+	left := make(chan struct{}, 1)
+	s.OnLastPeer = func(context.Context, string) { left <- struct{}{} }
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+
+	conn := dialRoomInternal(t, ts, "r")
+	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 5*time.Second, 5*time.Millisecond)
+	rm, _, err := s.getOrCreateRoom(context.Background(), "r") // as Inject holds it
+	require.NoError(t, err)
+	_ = conn.Close()
+	select {
+	case <-left:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the peer never left")
+	}
+	require.Equal(t, 1, roomCount(s))
+
+	s.releaseInflightAsync("r", rm)
+	require.Eventually(t, func() bool { return roomCount(s) == 0 }, 5*time.Second, 5*time.Millisecond,
+		"the last caller out left an empty eager-mode room resident")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, s.Shutdown(ctx))
+}
+
+// Once Shutdown has begun, a caller's exit starts no reap.
+func TestEagerEvict_NoAsyncReapAfterShutdown(t *testing.T) {
+	s := NewServer()
+	rm, _, err := s.getOrCreateRoom(context.Background(), "r")
+	require.NoError(t, err)
+	rm.mu.Lock()
+	rm.evictPending = true
+	rm.mu.Unlock()
+	require.NoError(t, s.Shutdown(context.Background()))
+
+	s.releaseInflightAsync("r", rm)
+	assert.Equal(t, int64(0), s.serving.n.Load(), "a reap started after Shutdown")
+	assert.Equal(t, 1, roomCount(s))
+}

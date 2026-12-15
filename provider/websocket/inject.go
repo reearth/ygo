@@ -494,7 +494,8 @@ func encodeBroadcastWire(update []byte) []byte {
 // returns ErrRoomHasPeers. With force, an Apply callback or relay Inject inside
 // the room returns ErrRoomInUse without waiting and leaves the room resident; a
 // caller already inside is refused before any peer is closed, and one that
-// enters while force closes the peers leaves those peers closed. A join in
+// enters while force closes the peers leaves those peers closed, and evicts the
+// room when it returns, so a retry can get ErrRoomNotFound. A join in
 // progress does not refuse a force close: its peer is closed if it registers
 // before the room is deleted, and refused if after. A caller inside its own
 // Apply on the room uses CloseRoomWithin.
