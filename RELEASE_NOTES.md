@@ -13,9 +13,11 @@ of that room waits until the old room has stored them. **That load can now
 wait for the old room's final save**, including its `Compact` when the adapter
 compacts on unload.
 
-**A force close waits for peers' updates being applied.** It closes the peers
-sending them, waits for those updates and flushes again before it removes the
-room, so it can take a few more flushes on a busy room. Peers that keep
+**A force close waits for peers' updates being applied.** It closes the room's
+peers, waits for each to finish the message it is handling (its
+`OnPeerUpdate` or `OnStateless` hook included) and flushes again before it
+removes the room, so it can take a few more flushes on a busy room, and peers
+it closed stay closed if it then returns `ErrRoomInUse`. Peers that keep
 joining and sending throughout can still make it return `ErrRoomInUse`, which
 is transient: retry it. A peer's update that arrives once the room is removed
 is refused, as the close already drops its peer's unread input; the client
