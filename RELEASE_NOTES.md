@@ -1,3 +1,43 @@
+## v1.63.0
+
+- **New: `Server.AnswerOnceStored` answers an edit applied once it is
+  stored.** A peer is answered `SyncStatus(1)` as soon as the room applies
+  its update, before the room's persistence worker has stored it. A client
+  that keeps an edit until it is answered applied then drops it, and when
+  the store fails, or the server stops first, the edit is lost. With the
+  option, on a server with persistence, the answer waits until the commit
+  the update made is stored, and is 0 when it was not stored: the adapter
+  call returned an error or panicked, or an adapter that implements the new
+  `PersistenceAdapterStored` says it did not store it. The client keeps the
+  edit and sends it again. An update whose apply commits nothing - a
+  `SyncStep2`, a resend, the reply to `ResyncPeer`, a read-only peer's
+  `SyncStep2` - may carry content another commit put in the room, so it
+  waits for the store of every commit the room made before it, also a
+  commit whose observers have not run yet, and takes their verdict. Once a
+  commit of a room instance was not stored, every answer the instance sends
+  is 0, since the room holds content no store holds; a room loaded again
+  starts clean. Only the answer waits: the update is relayed to the room's
+  other peers as soon as the room applies it. Each peer's answers still go
+  out in the order its frames arrived. Set it before rooms load: a room
+  loaded while it was off waits for no store. Off, the default, nothing
+  changes.
+- **New: `Server.ReadOnlySyncStep2MaxBytes`.** The answer to a read-only
+  peer's `SyncStep2` decodes its whole update into a scratch document, which
+  no `OnPeerUpdate` hook bounds. With the option set, a `SyncStep2` whose
+  update is longer than it is answered 0 without being decoded. 0, the
+  default, decodes every one.
+- **New: `Server.ClosePeer` and `Server.ResyncPeer` act on one peer.**
+  `ClosePeer(origin, code, reason)` closes the peer whose updates carry
+  `origin`, the `PeerUpdateInfo.Origin` an `OnPeerUpdate` hook is handed,
+  from any goroutine. `ResyncPeer(origin)` sends that peer the room's
+  `SyncStep1`, so its provider sends what it holds and the room lacks, which
+  the room applies and answers as any other update. Under
+  `AnswerOnceStored`, each goes out after the answers the peer is owed for
+  the frames it sent before the call.
+- **New: `crdt.Doc.CommitSeq`.** It returns the sequence number of the
+  document's last commit, the number `EncodeStateAsUpdateWithSeq` returns,
+  without encoding the whole document.
+
 ## v1.62.1
 
 **Who is affected: `provider/websocket` servers with persistence that call

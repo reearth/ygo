@@ -379,3 +379,37 @@ func TestUnit_OnCommit_NumbersAdvanceWithoutObservers(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, baseSeq+2, got[0].Seq, "the missed commit shows as a gap")
 }
+
+// CommitSeq is the number of the doc's last commit. A commit has its number
+// before its observers run, so a reader on another goroutine reads it while
+// those observers are still held; a commit that changes nothing leaves it.
+func TestUnit_CommitSeq_IsTheLastCommitsNumberBeforeItsObserversRun(t *testing.T) {
+	doc := newTestDoc(1)
+	txt := doc.GetText("t")
+	assert.Zero(t, doc.CommitSeq(), "a new doc has made no commit")
+
+	held := make(chan struct{})
+	release := make(chan struct{})
+	doc.OnCommit(func(c CommittedUpdate) {
+		if c.Origin == "held" {
+			close(held)
+			<-release
+		}
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		doc.Transact(func(txn *Transaction) { txt.Insert(txn, 0, "a", nil) }, "held")
+	}()
+	waitFor(t, held, "the commit's OnCommit")
+	assert.Equal(t, uint64(1), doc.CommitSeq(), "the commit is numbered while its observers are held")
+	close(release)
+	waitFor(t, done, "the commit to return")
+
+	doc.Transact(func(*Transaction) {}, "no-op")
+	assert.Equal(t, uint64(1), doc.CommitSeq(), "a commit that changes nothing takes no number")
+	doc.Transact(func(txn *Transaction) { txt.Insert(txn, 1, "b", nil) })
+	_, seq := doc.EncodeStateAsUpdateWithSeq()
+	assert.Equal(t, uint64(2), seq)
+	assert.Equal(t, seq, doc.CommitSeq(), "the number EncodeStateAsUpdateWithSeq reads")
+}
