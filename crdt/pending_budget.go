@@ -841,6 +841,14 @@ func (s *pendingScanner) json() {
 	if s.err != nil {
 		return
 	}
+	if s.lenient && s.v2 != nil {
+		// As in v2Frame.content: an empty JSON value is invalid.
+		var units uint64
+		if units, s.err = s.v2.stringDec.ReadUnits(); s.err == nil && units == 0 {
+			s.err = ErrInvalidUpdate
+		}
+		return
+	}
 	if s.frame || s.lenient {
 		s.text()
 		return

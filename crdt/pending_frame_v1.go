@@ -1,8 +1,6 @@
 package crdt
 
 import (
-	"encoding/binary"
-
 	"github.com/reearth/ygo/encoding"
 	"github.com/reearth/ygo/internal/anycodec"
 )
@@ -16,8 +14,8 @@ type v1Frame struct {
 	err error
 }
 
-// fail stops the frame for err. It keeps scanReason's value, never err, so a
-// decoder copy that err comes from stays on the stack.
+// fail keeps scanReason's value, never err, so a decoder copy that err comes
+// from stays on the stack.
 func (f *v1Frame) fail(err error) {
 	if f.err == nil {
 		f.err = scanReason(err)
@@ -42,18 +40,27 @@ func (f *v1Frame) uint() uint64 {
 	return f.uintSlow()
 }
 
+// uintSlow reads a multi-byte VarUint with the canonical decoder's limit, so
+// the frame refuses what the apply refuses, for the same reason.
 func (f *v1Frame) uintSlow() uint64 {
-	v, n := binary.Uvarint(f.buf[f.p:])
-	if n == 0 {
-		f.eof()
-		return 0
+	var v uint64
+	for shift, p := uint(0), f.p; ; shift += 7 {
+		if p >= len(f.buf) {
+			f.eof()
+			return 0
+		}
+		b := f.buf[p]
+		p++
+		v |= uint64(b&0x7f) << shift
+		if b < 0x80 {
+			f.p = p
+			return v
+		}
+		if shift >= 49 {
+			f.fail(encoding.ErrOverflow)
+			return 0
+		}
 	}
-	if n < 0 {
-		f.fail(encoding.ErrOverflow)
-		return 0
-	}
-	f.p += n
-	return v
 }
 
 func (f *v1Frame) byte() byte {

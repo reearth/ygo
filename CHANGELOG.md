@@ -34,22 +34,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   told its observers, and `provider/websocket` still stored and relayed that
   part. The whole update is now checked against the room the queue has left
   before any of it integrates; a refused update changes nothing and fires no
-  observer, `OnAfterTransaction` included, as for any apply that fails before
-  it integrates anything (a malformed header or group framing too). An apply
-  that fails after it began to integrate, such as an update cut short in its
-  delete set, drains the pending queue on what it kept. By @sjawhar (from
-  #340).
+  observer, `OnAfterTransaction` included, as for any apply that fails without
+  changing the document (a malformed header, group framing or first struct
+  too). An apply that fails after it changed something, such as an update cut
+  short in its delete set, drains the pending queue on what it kept and tells
+  its observers. By @sjawhar (from #340).
 - **`crdt`: parked delete ranges are capped.** Delete ranges waiting for
   structs a document lacks had no bound, and every apply retried all of them,
   so a run of delete sets naming clocks nobody holds grew memory without limit
-  and made each later update pay for it. The pending cap now also bounds
-  parked delete ranges, separately from parked items, and an update that would
-  park past it is refused before it changes anything. A client's parked ranges
+  and made each later update pay for it. The pending cap now also bounds parked
+  delete ranges, separately from parked items, and an update that would grow
+  them past it is refused before it changes anything. A client's parked ranges
   are retried only once its structs reach the lowest of them.
   `provider/websocket` loads a room's stored state, including what
   `OnLoadDocument` applies, before it applies the cap. **Compatibility:** a
-  document's full state carries its parked ranges, so a peer whose cap is
-  lower than the ranges a document has parked, such as a default `crdt.New()`,
+  document's full state carries its parked ranges, so a peer whose cap is lower
+  than the ranges a document has parked, such as a default `crdt.New()`,
   `provider/client` or `mobile` client joining a room whose stored state
   already holds more than 100,000, now refuses that state whole instead of
   applying it; raise that peer's `WithMaxPendingItems` to sync it. By @sjawhar

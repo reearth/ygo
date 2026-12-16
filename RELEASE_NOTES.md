@@ -14,7 +14,7 @@ relayed. It is now refused before any of it integrates.
 
 **Parked delete ranges are capped too.** Delete ranges that wait for structs
 the document lacks had no bound. The same cap now limits them, counted
-separately from items, and an update that would park past it is refused. A
+separately from items, and an update that would grow them past it is refused. A
 websocket room loads its stored state uncapped and applies the cap once it is
 in, so a room stored over the cap still loads (state that `OnLoadDocument`
 applies too). `Doc.SetMaxPendingItems` does the same for a document you load
@@ -25,7 +25,7 @@ holds more than 100,000 of them, now refuses that state instead of applying
 it; raise that client's `WithMaxPendingItems` to sync it.
 
 **A failed apply that changed nothing fires no observer**, `OnAfterTransaction`
-included: an update refused by the cap, or with a malformed header.
+included: an update refused by the cap, or malformed before any of it lands.
 
 **Undo and redo cost no longer grows with the history.** Undoing all of a
 stack of n items took O(n²) time; an undo and redo pair with 10,000 stack items

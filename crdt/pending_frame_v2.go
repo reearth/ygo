@@ -143,7 +143,11 @@ func (f *v2Frame) content(tag byte) uint64 {
 		}
 		for i := uint64(0); i < n && f.err == nil; i++ {
 			if tag == wireJSON {
-				f.text()
+				// No JSON value is empty, and an exhausted pool reads as one
+				// for free, so a run of them must not cost a walk per value.
+				if f.text() == 0 && f.err == nil {
+					f.fail(ErrInvalidUpdate)
+				}
 			} else {
 				f.any()
 			}

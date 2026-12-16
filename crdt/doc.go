@@ -76,24 +76,17 @@ func WithGC(gc bool) DocOption {
 	return func(d *Doc) { d.gc = gc }
 }
 
-// WithFormatCleanup controls whether a remote transaction that changes
-// formatted text is followed by the local transaction Yjs runs to remove the
-// format markers it left redundant (cleanupYTextAfterTransaction). Default is
-// true, as in Yjs. The cleanup's deletions are only safe once every peer
-// receives them, so set it to false for a copy whose own updates reach no
-// peer, such as a read-only mirror that renders its texts: it integrates
-// concurrent editors' changes in its own order, its cleanup can delete a
-// marker the editors keep, and its text then renders differently from theirs.
-// A text that is never read as a text never runs the cleanup.
+// WithFormatCleanup controls the local transaction Yjs runs after a remote one
+// to delete the format markers it left redundant; the default is true, as in
+// Yjs. Turn it off for a copy whose own updates reach no peer, such as a mirror
+// that renders its texts, since its cleanup can delete a marker the editors
+// keep. A root text the copy never reads runs no cleanup; a nested text does.
 func WithFormatCleanup(enabled bool) DocOption {
 	return func(d *Doc) { d.noFormatCleanup = !enabled }
 }
 
-// SetFormatCleanup sets WithFormatCleanup after construction, for example on
-// a subdocument from OnSubdocs, which takes the default when it is decoded. It
-// applies to transactions that commit after it returns, and to this document
-// only. Like the other methods that take the document's lock, it must not be
-// called inside a transaction.
+// SetFormatCleanup is WithFormatCleanup after construction, such as for a
+// subdocument from OnSubdocs; it must not be called inside a transaction.
 func (d *Doc) SetFormatCleanup(enabled bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

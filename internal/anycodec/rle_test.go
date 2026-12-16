@@ -52,8 +52,15 @@ func TestUnit_StringDecoder_ReadUnitsCountsWhatReadDecodes(t *testing.T) {
 					t.Fatalf("string %d: ReadUnits gave %d units, Read %q of %d", i, n, s, want)
 				}
 			}
-			want, _ := read.Read()
-			if got, _ := units.Read(); got != want {
+			want, err := read.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := units.Read()
+			if err != nil {
+				t.Fatalf("after ReadUnits the last string: %v", err)
+			}
+			if got != want {
 				t.Fatalf("after ReadUnits the last string is %q, want %q", got, want)
 			}
 		})

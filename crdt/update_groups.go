@@ -15,10 +15,8 @@ func (s groupSet) has(i uint64) bool {
 	return w < uint64(len(s)) && s[w]&(1<<(i%64)) != 0
 }
 
-// scanReason is why a scan stopped for err, as the decoder names it: the
-// decoder error value that err is, unknownTagErr for a contentTagError, or
-// ErrInvalidUpdate. It returns only package values or a new error, never its
-// argument, so a scanner's decoder copies stay on the stack.
+// scanReason names why a scan stopped as the decoder would, without returning
+// err itself, so a scanner's decoder copies stay on the stack.
 func scanReason(err error) error {
 	if t, ok := err.(contentTagError); ok {
 		return unknownTagErr(t&v2TagError != 0, byte(t))
@@ -54,12 +52,9 @@ func tagError(tag byte, v2 bool) contentTagError {
 
 func (t contentTagError) Error() string { return unknownTagErr(t&v2TagError != 0, byte(t)).Error() }
 
-// supersededGroups marks wire groups that a later group for the same client
-// replaces, since Yjs integrates only the last, counts the update's structs,
-// and returns the bytes past the structs, where the delete set starts.
-// Encoders sort clients, so a strictly monotonic header sequence proves
-// uniqueness without an index. v2 and rest are the update's initial V2
-// decoder state (v2 nil for V1); both are copied, never advanced.
+// supersededGroups marks the groups a later group for the same client replaces,
+// since Yjs integrates only the last, and counts the structs and finds the
+// delete set on the way.
 func supersededGroups(update []byte, v2 *v2Decoder, rest encoding.Decoder) (set groupSet, structs int, deleteSetBytes []byte, err error) {
 	ordered, n, total, deleteSetBytes, err := scanGroupClients(update, v2, rest, nil)
 	if err != nil {
@@ -95,10 +90,8 @@ func supersededGroups(update []byte, v2 *v2Decoder, rest encoding.Decoder) (set 
 	return set, int(total), deleteSetBytes, nil
 }
 
-// scanGroupClients walks every group header and struct, reporting whether the
-// clients are strictly monotonic and the struct count, returns the bytes past
-// the structs and calls visit, if set, per group. Its error holds no reference
-// to the decoder copies.
+// scanGroupClients walks every group once, since sorted clients, which encoders
+// write, prove no group is superseded without an index.
 func scanGroupClients(update []byte, v2 *v2Decoder, rest encoding.Decoder, visit func(uint64, ClientID)) (ordered bool, groups, structs uint64, deleteSetBytes []byte, err error) {
 	s := pendingScanner{frame: true}
 	if v2 == nil {

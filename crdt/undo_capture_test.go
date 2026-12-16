@@ -555,11 +555,9 @@ func TestInteg_UndoManager_EditRacingUndoOrRedo(t *testing.T) {
 	})
 }
 
-// undoRacedBetweenPopAndApply undoes U2 of "set k=p", "delete k", "set k=w",
-// then runs Undo with doc.mu held until Undo has popped "delete k", and calls
-// between, which must release doc.mu. The map-key check must see the stacks as they
-// were at the pop: w is deleted by the redo item, so undoing "delete k"
-// restores p.
+// undoRacedBetweenPopAndApply runs between, which must release doc.mu, after
+// Undo pops "delete k" and before it applies it, so the result shows whether the
+// map-key check saw the stacks as they were at the pop.
 func undoRacedBetweenPopAndApply(t *testing.T, between func(doc *Doc, m *YMap, um *UndoManager)) (*YMap, *UndoManager, bool) {
 	t.Helper()
 	doc := newTestDoc(1)
@@ -631,4 +629,18 @@ func TestUnit_UndoManager_MergeKeepsAFrozenSnapshot(t *testing.T) {
 	require.Equal(t, 1, um.UndoStackSize(), "the delete merged into the top item")
 	require.True(t, um.undoStack[0].deletions.IsDeleted(deleted))
 	assert.False(t, um.deletedByStacks(snap, deleted), "the snapshot keeps the stacks as they were")
+}
+
+// An observer that panics during Undo leaves no snapshot behind to pin the
+// stacks or make later captures copy.
+func TestUnit_UndoManager_PanickingObserverUnregistersTheSnapshot(t *testing.T) {
+	doc := newTestDoc(1)
+	m := doc.GetMap("m")
+	um := NewUndoManager(doc, []SharedType{m})
+	doc.Transact(func(txn *Transaction) { m.Set(txn, "k", 1) })
+	m.Observe(func(YMapEvent) { panic("observer") })
+	require.Panics(t, func() { um.Undo() })
+	um.stackMu.Lock()
+	defer um.stackMu.Unlock()
+	assert.Empty(t, um.snaps)
 }

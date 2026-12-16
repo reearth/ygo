@@ -8,10 +8,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// B holds a marker that A's deletion leaves redundant, as in
-// TestUnit_YText_FormatCleanup_IsLocalFollowUpTxn, where the default cleans it
-// up. With the cleanup off, the remote update is B's only transaction and
-// update, and the marker stays.
+// With the cleanup off, the remote update is B's only commit and the redundant
+// marker stays.
 func TestUnit_YText_WithoutFormatCleanup_RemoteApplyMakesNoCommit(t *testing.T) {
 	a := newTestDoc(1)
 	b := New(WithClientID(2), WithFormatCleanup(false))
@@ -31,11 +29,8 @@ func TestUnit_YText_WithoutFormatCleanup_RemoteApplyMakesNoCommit(t *testing.T) 
 	assert.Equal(t, 2, countLiveContentFormat(b), "the redundant marker stays")
 }
 
-// A server's copy reads its text and applies what two editors send, but no
-// editor receives the copy's own updates. The copy integrates the editors'
-// concurrent changes in its own order, so its cleanup deletes a marker neither
-// editor deletes, and its text renders differently, as in Yjs. With the
-// cleanup off the copy holds exactly the editors' state.
+// A copy no editor hears from integrates their concurrent changes in its own
+// order, so only with the cleanup off does it render as they do.
 func TestUnit_YText_WithoutFormatCleanup_ServerCopyOfTwoEditors(t *testing.T) {
 	bold, boldOff, italic := Attributes{"bold": true}, Attributes{"bold": nil}, Attributes{"italic": true}
 	for _, cleanup := range []bool{true, false} {

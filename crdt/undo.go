@@ -256,10 +256,7 @@ func (u *UndoManager) pop(redo bool) bool {
 		captures, undoLen := u.captures, len(u.undoStack)
 		u.mu.Unlock()
 
-		inverse := u.applyStackItem(item, snap)
-		u.stackMu.Lock()
-		delete(u.snaps, snap)
-		u.stackMu.Unlock()
+		inverse := u.applySnapped(item, snap)
 		if inverse == nil {
 			continue
 		}
@@ -1015,14 +1012,24 @@ func (u *UndoManager) fireOnStackItemAdded(item *StackItem, redo bool) {
 	}
 }
 
+// applySnapped applies item and unregisters its pop's snapshot, also when an
+// observer panics, so an abandoned snapshot never pins the stacks.
+func (u *UndoManager) applySnapped(item *StackItem, snap *stackSnap) *StackItem {
+	defer func() {
+		u.stackMu.Lock()
+		delete(u.snaps, snap)
+		u.stackMu.Unlock()
+	}()
+	return u.applyStackItem(item, snap)
+}
+
 // stackSnap is what one pop's map-key check reads: the live stacks until a
 // stack changes, then the stacks' deletions as they were at the pop, so an
 // edit that races an undo cannot change its result.
 type stackSnap struct{ frozen []DeleteSet }
 
-// freezeLocked copies the stacks' deletions into every outstanding snapshot
-// not yet frozen. Every stack change calls it first, so an uncontended undo
-// copies nothing. Caller holds stackMu.
+// freezeLocked runs, under stackMu, before every stack change, so only an undo
+// that a change races copies the stacks' deletions.
 func (u *UndoManager) freezeLocked() {
 	var f []DeleteSet
 	for sn := range u.snaps {

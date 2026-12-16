@@ -84,9 +84,17 @@ type Transaction struct {
 	// appendedBefore is the store's appended count when the transaction
 	// began.
 	appendedBefore uint64
-	// refused marks a remote apply that failed before integrating, so the
-	// commit fires nothing.
+	// refused marks a remote apply that failed without changing the store,
+	// so the commit fires nothing.
 	refused bool
+	// parked is set once the transaction parks a struct or a delete range.
+	parked bool
+}
+
+// changedStore reports whether t changed the store, parking included, which
+// a failed apply reads to decide whether to tell observers.
+func (t *Transaction) changedStore() bool {
+	return t.changesDoc() || len(t.changed) > 0 || t.parked
 }
 
 // changesDoc reports whether t deleted something or added structs, the

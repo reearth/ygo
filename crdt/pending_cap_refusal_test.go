@@ -335,8 +335,8 @@ func TestUnit_PendingBudget_V2StringClocksFollowThePoolNotTheLengths(t *testing.
 	}
 }
 
-// An update whose header or group framing does not read fails before changing
-// anything, so it tells no observer.
+// An update that fails before changing anything, in its framing or its first
+// struct, tells no observer.
 func TestUnit_ApplyUpdate_UnreadableHeaderOrGroupFramingTellsNoObserver(t *testing.T) {
 	emptyColumns := make([]byte, 10) // the V2 feature flag and nine empty columns
 	for _, tc := range []struct {
@@ -351,6 +351,8 @@ func TestUnit_ApplyUpdate_UnreadableHeaderOrGroupFramingTellsNoObserver(t *testi
 		{"V2 no group count", 2, emptyColumns},
 		{"V2 group count past the bound", 2, append(append([]byte(nil), emptyColumns...), 0x81, 0x80, 0x40)},
 		{"V2 malformed later group", 2, repeatedGroupsUpdate(t, 2, true)},
+		{"V1 first struct cut short", 1, []byte{1, 1, 1, 0, 0}},
+		{"V2 first struct cut short", 2, gcWithoutLengthV2()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := New()
@@ -367,6 +369,18 @@ func TestUnit_ApplyUpdate_UnreadableHeaderOrGroupFramingTellsNoObserver(t *testi
 			}
 		})
 	}
+}
+
+// gcWithoutLengthV2 is a V2 update of one GC struct whose length is missing.
+func gcWithoutLengthV2() []byte {
+	e2 := newV2Encoder()
+	e2.restEnc.WriteVarUint(1)
+	e2.restEnc.WriteVarUint(1)
+	e2.writeClient(1)
+	e2.restEnc.WriteVarUint(0)
+	e2.writeInfo(0)
+	encodeDeleteSetV2(e2, newDeleteSet())
+	return e2.toBytes()
 }
 
 // An update that fails after some of it integrated commits that part once, so
@@ -403,6 +417,39 @@ func TestUnit_ApplyUpdate_PartlyAppliedUpdateTellsItsObservers(t *testing.T) {
 			}
 			if *updates != 1 || txns != 1 {
 				t.Fatalf("the observers were handed %d updates and %d transactions, want one each", *updates, txns)
+			}
+		})
+	}
+}
+
+// A failed apply that only parked something changed the store, so it tells
+// OnAfterTransaction, though there is no update to hand OnUpdate.
+func TestUnit_ApplyUpdate_FailedApplyThatParkedTellsOnAfterTransaction(t *testing.T) {
+	editor := New(WithClientID(2))
+	text := editor.GetText("t")
+	editor.Transact(func(txn *Transaction) { text.Insert(txn, 0, "a", nil) })
+	sv := editor.StateVector()
+	editor.Transact(func(txn *Transaction) { text.Insert(txn, 1, "b", nil) })
+	for _, tc := range []struct {
+		name    string
+		version int
+		update  []byte
+	}{
+		{"V1", 1, EncodeStateAsUpdateV1(editor, sv)},
+		{"V2", 2, EncodeStateAsUpdateV2(editor, sv)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := New()
+			txns := 0
+			doc.OnAfterTransaction(func(*Transaction) { txns++ })
+			if err := applyVersion(doc, tc.version, tc.update[:len(tc.update)-1]); !errors.Is(err, ErrInvalidUpdate) {
+				t.Fatalf("err %v, want ErrInvalidUpdate", err)
+			}
+			if got := doc.PendingStats().Items; got != 1 {
+				t.Fatalf("%d items are parked, want 1", got)
+			}
+			if txns != 1 {
+				t.Fatalf("OnAfterTransaction fired %d times, want once", txns)
 			}
 		})
 	}

@@ -581,11 +581,11 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 		if r := recover(); r != nil {
 			retErr = fmt.Errorf("%w: panic during item integration: %v", ErrInvalidUpdate, r)
 		}
-		// An apply that fails before it began to integrate must tell no observer.
-		txn.refused = retErr != nil && !applying
 		if applying {
 			retErr = drainAfterApply(txn, retErr)
 		}
+		// A failed apply that left the store as it was must tell no observer.
+		txn.refused = retErr != nil && !txn.changedStore()
 	}()
 
 	dec := encoding.NewDecoder(update)
@@ -640,6 +640,7 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	}
 	if unresolvableDs := ds.applyToPartial(txn); len(unresolvableDs.clients) > 0 {
 		txn.doc.store.parkDeletes(unresolvableDs)
+		txn.parked = true
 	}
 
 	return nil

@@ -1,6 +1,7 @@
 package websocket_test
 
 import (
+	"context"
 	"net/http/httptest"
 	"strconv"
 	"sync"
@@ -109,7 +110,9 @@ func TestInteg_PersistedRoom_RefusedUpdateLeavesTheRoomUnchanged(t *testing.T) {
 	assert.Equal(t, "hello", room.GetText("t").ToString())
 	assert.Equal(t, int32(2), observed.Load())
 
-	require.Eventually(t, func() bool { return len(adapter.stored()) >= 2 }, 5*time.Second, 5*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, srv.Shutdown(ctx), "Shutdown joins the persistence writes")
 	stored := adapter.stored()
 	assert.Len(t, stored, 2, "the room stored the map's creation and the edit, and nothing of the refused update")
 	replay := crdt.New()
