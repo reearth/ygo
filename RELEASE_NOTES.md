@@ -32,6 +32,9 @@
   the room applies and answers as any other update. Under
   `AnswerOnceStored`, each goes out after the answers the peer is owed for
   the frames it sent before the call.
+- **New: `crdt.Doc.CommitSeq`.** It returns the sequence number of the
+  document's last commit, the number `EncodeStateAsUpdateWithSeq` returns,
+  without encoding the whole document.
 
 ## v1.62.1
 

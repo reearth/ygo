@@ -1057,6 +1057,16 @@ func (d *Doc) EncodeStateAsUpdateWithSeq() (update []byte, seq uint64) {
 	return encodeStateAsUpdateV1Locked(d, nil), d.commitSeq
 }
 
+// CommitSeq is the sequence number of the document's last commit, 0 before
+// its first one. See OnCommit. A commit takes its number under the document's
+// lock, before its observers run, so CommitSeq can name a commit whose
+// OnCommit call has not come yet.
+func (d *Doc) CommitSeq() uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.commitSeq
+}
+
 // OnAfterTransaction registers a callback that fires after every committed
 // transaction, receiving the full Transaction object. This provides richer
 // change metadata than OnUpdate (beforeState, afterState, deleteSet, Local

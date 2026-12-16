@@ -40,6 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server. It is safe from any goroutine, with the room's document locked
   too. Under `AnswerOnceStored` the `SyncStep1` goes out after the answers
   the peer is owed for the frames it sent before the call.
+- **`crdt`: `Doc.CommitSeq`** returns the sequence number of the document's
+  last commit (see `OnCommit`), the number `EncodeStateAsUpdateWithSeq`
+  returns, without encoding the document. A commit takes its number before
+  its observers run, so `CommitSeq` can name a commit whose `OnCommit` call
+  has not come yet.
 
 ## [1.62.1] — 2026-12-15
 
