@@ -281,13 +281,13 @@ func (p *peer) handleMessage(data []byte) {
 //
 // Under Server.AnswerOnceStored an answer of 1 waits until the room's
 // persistence has reported the store of every commit the room had made by
-// then - the frame's own when its apply made one, and the newest store still
-// running when it made none - and goes out as 0 once a commit of the room
-// instance was not stored (roomStores); the relay does not wait. The answers
-// still go out in the order the frames arrived, a read-only peer's included
-// (a peer an in-band Auth made read-only can still be owed answers), and the
-// close of a peer whose update the hook refused goes out after them
-// (resolveAnswer).
+// then - the frame's own when its apply made one, and every commit before it,
+// also one whose observers have not run yet - and goes out as 0 once a commit
+// of the room instance was not stored (roomStores); the relay does not wait.
+// The answers still go out in the order the frames arrived, a read-only
+// peer's included (a peer an in-band Auth made read-only can still be owed
+// answers), and the close of a peer whose update the hook refused goes out
+// after them (resolveAnswer).
 func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 	if p.readOnly {
 		if p.hocuspocusFraming {

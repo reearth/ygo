@@ -2,10 +2,12 @@ package websocket
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/reearth/ygo/crdt"
 	"github.com/reearth/ygo/encoding"
 	ygsync "github.com/reearth/ygo/sync"
 )
@@ -49,8 +51,9 @@ func (s *Server) storeOne(ctx context.Context, name string, update []byte) (bool
 
 // updateKey is what a commit's store is found by: the first byte of the very
 // update slice the room's OnUpdate observers were handed, which the
-// persistence worker is handed too. Until its store is known the update is
-// held by the worker's queue, so no other update has that address.
+// persistence worker and the commit's OnCommit call are handed too. Until its
+// store is known the update is held by the worker's queue, and until its
+// OnCommit call returns by that call, so no other update has that address.
 func updateKey(update []byte) *byte { return unsafe.SliceData(update) }
 
 // noteStored records whether update, a commit of r, was stored, and sends
@@ -68,7 +71,9 @@ func (s *Server) noteStored(r *room, update []byte, stored bool) {
 
 // armStore is the first step of the room's persistence observer, which runs
 // on the committing goroutine before the update reaches the worker: every
-// commit of the room, whoever made it, is a store the answers wait for.
+// commit of the room the persistence stores, whoever made it, is a store the
+// answers wait for. Its OnCommit call, which runs after this observer, gives
+// it its number (roomStores.number).
 func (s *Server) armStore(r *room, update []byte) {
 	if !s.answersOnceStored() || len(update) == 0 {
 		return
@@ -77,29 +82,42 @@ func (s *Server) armStore(r *room, update []byte) {
 }
 
 // roomStores is a room instance's record, under AnswerOnceStored, of the
-// stores of its commits: each commit the room's persistence observer sees is
-// numbered (arm), and settled when the worker reports its store (settle). A
-// peer's answer of 1 waits until every commit numbered when the answer was
-// decided is settled (after), and goes out as 0 once a commit of the room
-// instance was not stored (unstored). So a frame whose apply commits
+// stores of its commits. The room's document numbers every commit that adds
+// or deletes something (crdt.Doc.OnCommit). The room's persistence observer
+// arms the store of each commit it hands to the worker (arm), the commit's
+// OnCommit call gives it its number (number), and the worker's report
+// settles it (settle). A commit the persistence does not store, such as one
+// made only of relayed content under PersistLocalOnly, is settled once it is
+// numbered. A peer's answer of 1 waits until every commit numbered up to the
+// document's number when the answer was decided is settled (after), and goes
+// out as 0 once a commit of the room instance was not stored (unstored).
+//
+// A commit takes its number under the document's lock, and its observers,
+// the persistence observer and OnCommit among them, run after the unlock,
+// after any observer registered before them (an embedder's, say). So a
+// commit whose OnCommit call has not come yet counts as open, and an answer
+// decided after a commit unlocked the document waits for that commit's store
+// even when its observers have not run. So a frame whose apply commits
 // nothing - a SyncStep2 or a resend of what the room holds - takes the
-// verdict of the newest store still running, whichever peer's commit it
-// stores, as a frame that commits takes its own; and an edit the room holds
-// only because a commit that was not stored put it there is never answered
-// applied. A room loaded again is a new instance and starts clean.
+// verdict of every store before it, whichever peer's commit it stores, as a
+// frame that commits takes its own; and an edit the room holds only because
+// a commit that was not stored put it there is never answered applied. A
+// room loaded again is a new instance and starts clean.
 type roomStores struct {
-	mu       sync.Mutex
-	numbered uint64               // commits numbered so far
-	open     map[*byte]*openStore // the commits not yet settled, by updateKey
-	queue    []*openStore         // the same and settled ones, in number order, from the oldest not settled
-	waits    []storesWait         // answers waiting, in the order of through
-	unstored atomic.Bool          // a commit of the room instance was not stored
+	mu        sync.Mutex
+	numbering bool                 // numberCommits ran: the room loaded under AnswerOnceStored
+	through   uint64               // every commit numbered up to through is settled
+	armed     map[*byte]*openStore // the stores not yet both numbered and reported, by updateKey
+	settled   map[uint64]struct{}  // the settled commits numbered above through+1
+	waits     []storesWait         // answers waiting, in the order of through
+	unstored  atomic.Bool          // a commit of the room instance was not stored
 }
 
-// openStore is one commit whose store the answers wait for.
+// openStore is one commit's store: its number, 0 until its OnCommit call
+// gives it, and whether the worker has reported the store.
 type openStore struct {
-	n       uint64
-	settled bool
+	n        uint64
+	reported bool
 }
 
 // storesWait is an answer waiting until every commit up to through is settled.
@@ -108,17 +126,52 @@ type storesWait struct {
 	then    func()
 }
 
-// arm numbers update, a commit of the room.
+// numberCommits starts the record for doc, the room's document, before the
+// room's persistence observer is registered: from then on every commit of
+// doc reaches number, after that commit's persistence observer has run, and
+// the commits doc made before are no stores. A room loaded without
+// AnswerOnceStored numbers nothing, and its answers wait for no store.
+func (rs *roomStores) numberCommits(doc *crdt.Doc) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	doc.OnCommit(rs.number)
+	rs.numbering = true
+	rs.through = doc.CommitSeq()
+}
+
+// arm records update, a commit the room's persistence observer hands to the
+// worker, as a store the answers wait for.
 func (rs *roomStores) arm(update []byte) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	rs.numbered++
-	o := &openStore{n: rs.numbered}
-	if rs.open == nil {
-		rs.open = make(map[*byte]*openStore)
+	if !rs.numbering {
+		return
 	}
-	rs.open[updateKey(update)] = o
-	rs.queue = append(rs.queue, o)
+	if rs.armed == nil {
+		rs.armed = make(map[*byte]*openStore)
+	}
+	rs.armed[updateKey(update)] = &openStore{}
+}
+
+// number is the record's OnCommit observer. It gives c's store c's number,
+// and settles c at once when the persistence does not store it or the worker
+// has already reported its store.
+func (rs *roomStores) number(c crdt.CommittedUpdate) {
+	rs.mu.Lock()
+	key := updateKey(c.Update)
+	if o, ok := rs.armed[key]; ok {
+		if !o.reported {
+			o.n = c.Seq
+			rs.mu.Unlock()
+			return
+		}
+		delete(rs.armed, key)
+	}
+	ready := rs.settleLocked(c.Seq)
+	rs.mu.Unlock()
+	for _, then := range ready {
+		then()
+	}
 }
 
 // settle records whether update was stored and returns the answers it
@@ -126,25 +179,45 @@ func (rs *roomStores) arm(update []byte) {
 func (rs *roomStores) settle(update []byte, stored bool) []func() {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	o, ok := rs.open[updateKey(update)]
-	if !ok {
+	key := updateKey(update)
+	o, ok := rs.armed[key]
+	if !ok || o.reported {
 		return nil
 	}
-	delete(rs.open, updateKey(update))
-	o.settled = true
 	if !stored {
 		rs.unstored.Store(true)
 	}
-	for len(rs.queue) > 0 && rs.queue[0].settled {
-		rs.queue[0] = nil
-		rs.queue = rs.queue[1:]
+	if o.n == 0 {
+		o.reported = true // number settles it when its OnCommit call comes
+		return nil
 	}
-	through := rs.numbered
-	if len(rs.queue) > 0 {
-		through = rs.queue[0].n - 1
+	delete(rs.armed, key)
+	return rs.settleLocked(o.n)
+}
+
+// settleLocked settles the commit numbered n and returns the answers that no
+// longer wait for any commit. The caller holds rs.mu.
+func (rs *roomStores) settleLocked(n uint64) []func() {
+	if n <= rs.through {
+		return nil
+	}
+	if n > rs.through+1 {
+		if rs.settled == nil {
+			rs.settled = make(map[uint64]struct{})
+		}
+		rs.settled[n] = struct{}{}
+		return nil
+	}
+	rs.through = n
+	for {
+		if _, ok := rs.settled[rs.through+1]; !ok {
+			break
+		}
+		delete(rs.settled, rs.through+1)
+		rs.through++
 	}
 	var ready []func()
-	for len(rs.waits) > 0 && rs.waits[0].through <= through {
+	for len(rs.waits) > 0 && rs.waits[0].through <= rs.through {
 		ready = append(ready, rs.waits[0].then)
 		rs.waits[0] = storesWait{}
 		rs.waits = rs.waits[1:]
@@ -152,30 +225,38 @@ func (rs *roomStores) settle(update []byte, stored bool) []func() {
 	return ready
 }
 
-// after runs then once every commit numbered so far is settled, at once when
-// every one is.
-func (rs *roomStores) after(then func()) {
+// after runs then once every commit numbered up to seq is settled, at once
+// when every one is. seq is the document's number when the answer was
+// decided (crdt.Doc.CommitSeq).
+func (rs *roomStores) after(seq uint64, then func()) {
 	rs.mu.Lock()
-	if len(rs.queue) == 0 {
+	if !rs.numbering || seq <= rs.through {
 		rs.mu.Unlock()
 		then()
 		return
 	}
-	rs.waits = append(rs.waits, storesWait{through: rs.numbered, then: then})
+	// Answers decided at once on two goroutines can arrive in either order.
+	i := len(rs.waits)
+	for i > 0 && rs.waits[i-1].through > seq {
+		i--
+	}
+	rs.waits = slices.Insert(rs.waits, i, storesWait{through: seq, then: then})
 	rs.mu.Unlock()
 }
 
 // answerOnceStored resolves a, a frame's SyncStatus, with applied and
-// closeWith once every commit of the room numbered by now is stored or
-// known not to be (roomStores.after): the frame's own commit when it made
-// one, and every other commit that may have put in the room what the frame
-// carries. An answer of 0 needs no store, and is ready at once.
+// closeWith once every commit the room's document had made when it was
+// decided is stored or known not to be (roomStores.after): the frame's own
+// commit when it made one, and every other commit that may have put in the
+// room what the frame carries, also one whose observers have not run yet. An
+// answer of 0 needs no store, and is ready at once.
 func (p *peer) answerOnceStored(a *peerAnswer, applied bool, closeWith *PeerClose) {
 	if !applied {
 		p.resolveAnswer(a, false, closeWith)
 		return
 	}
-	p.room.stores.after(func() { p.resolveAnswer(a, true, closeWith) })
+	seq := p.room.doc.CommitSeq()
+	p.room.stores.after(seq, func() { p.resolveAnswer(a, true, closeWith) })
 }
 
 // peerAnswers is what a peer is owed under AnswerOnceStored, in the order its

@@ -1052,8 +1052,9 @@ type Server struct {
 	// and sends it again after a store that failed. An update whose apply
 	// changed nothing - a SyncStep2 or a resend of what the room holds,
 	// perhaps only because another peer's commit put it there - waits for
-	// the newest store of the room still running, whoever's commit it
-	// stores, and takes its verdict; so does a read-only peer's SyncStep2
+	// the store of every commit the room made before its answer was
+	// decided, whoever made it, also a commit whose observers have not run
+	// yet, and takes their verdict; so does a read-only peer's SyncStep2
 	// the room holds. Once a commit of the room instance was not stored,
 	// every answer the instance sends is 0, a later commit that stored
 	// included, as the room holds content no store holds; a room loaded
@@ -1064,9 +1065,10 @@ type Server struct {
 	// refused, or that ClosePeer closes, goes out after the answers before
 	// it. The answer to a coalesced write (PersistCoalesceWindow) waits for
 	// the write that stores its batch, and a coalesced batch whose write
-	// failed counts as not stored though a retry may store it later. It is
-	// off by default: a peer is answered as soon as the room applies its
-	// update.
+	// failed counts as not stored though a retry may store it later. Set it
+	// before rooms load: a room loaded while it was off waits for no store.
+	// It is off by default: a peer is answered as soon as the room applies
+	// its update.
 	AnswerOnceStored bool
 
 	// ReadOnlySyncStep2MaxBytes, when positive, answers SyncStatus(0),
@@ -2198,6 +2200,11 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 		r.flushReq = make(chan chan bool)
 		s.startPersistenceWorker(r, name)
 		r.persistLocalOnly = s.PersistLocalOnly
+		if s.answersOnceStored() {
+			// Each commit the observer below sees then reaches the stores
+			// record with its number (crdt.Doc.OnCommit).
+			r.stores.numberCommits(r.doc)
+		}
 		r.doc.OnUpdate(func(update []byte, origin any) {
 			if r.persistLocalOnly && r.onlyRelayed(update, origin) {
 				return // the server the content arrived on stores it
