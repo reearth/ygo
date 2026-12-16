@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.63.0] — 2026-12-16
+
+### Added
+
+- **`provider/websocket`: `Server.OnPeerSend`, a hook that may hold each
+  message to one peer.** It is asked about each message the server is about
+  to queue for one peer (the relay, the answer to a SyncStep1,
+  `BroadcastUpdate`, the fan-out of `Apply` and of an injected update, a
+  SyncStatus, a Pong and the rest; not the connect frames), and told the
+  room, the document, the peer, its connection context, the message's kind
+  (`PeerSendKind`), its length and how many messages the peer holds. A
+  non-nil wait holds the message in the peer's own ordered list, before its
+  write queue, until the wait closes; held messages then reach the queue in
+  order. A nil wait queues it now, ahead of held messages only for
+  awareness, a Pong or an Auth answer; any other message, a SyncStatus
+  included, keeps its place behind them, so answers keep the order of the
+  frames they answer. Held messages count against `PeerWriteQueueSize` and
+  `PeerWriteQueueBytes`. A peer that closes drops what it holds, unsent. A
+  hook that panics closes its peer with 4205 and lets nothing past it. A
+  server that sets the hook refuses `SlowPeerResync`, which writes past the
+  write queue. Nil, the default, changes nothing.
+
 ## [1.62.1] — 2026-12-15
 
 ### Fixed
