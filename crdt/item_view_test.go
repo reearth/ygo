@@ -495,6 +495,6 @@ func TestUnit_SplitAtDeletes_SlicePieces(t *testing.T) {
 				assert.Equal(t, len(vals.Vals), cap(vals.Vals))
 			}
 		}
+		assert.Equal(t, 8, item.Content.Len())
 	}
-	assert.Equal(t, 8, item.Content.Len())
 }
