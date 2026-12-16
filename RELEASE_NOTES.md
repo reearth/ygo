@@ -2,9 +2,9 @@
 
 **Who is affected: `crdt` users with an `UndoManager`, documents that receive
 out-of-order updates, and `provider/websocket` servers.** No wire format
-change. New API: `crdt.WithFormatCleanup`, `Doc.SetFormatCleanup` and
-`Doc.SetMaxPendingItems`. Carried from @sjawhar's #367, #369 and the first
-two commits of #340.
+change. New API: `crdt.WithFormatCleanup`, `Doc.SetFormatCleanup`,
+`Doc.SetMaxPendingItems` and `Doc.SetParkedOutOfState`. Carried from
+@sjawhar's #367, #369, the first two commits of #340 and one commit of #419.
 
 **An update over the pending cap changes nothing.** An update that would park
 more out-of-order items than `WithMaxPendingItems` (`Server.MaxPendingItems`,
@@ -22,7 +22,10 @@ yourself. **A document's full state carries its parked delete ranges**, so a
 client whose cap is lower than what a room has parked, such as a default
 `provider/client` or `mobile` client joining a room whose stored state already
 holds more than 100,000 of them, now refuses that state instead of applying
-it; raise that client's `WithMaxPendingItems` to sync it.
+it. Either raise that client's `WithMaxPendingItems`, or turn on
+`Doc.SetParkedOutOfState(true)` for the room from `OnLoadDocument`: the room
+then answers joiners with only what it has integrated, and keeps what it has
+parked until its gap fills.
 
 **A failed apply that changed nothing fires no observer**, `OnAfterTransaction`
 included: an update refused by the cap, or malformed before any of it lands.

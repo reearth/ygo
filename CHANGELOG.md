@@ -12,18 +12,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`crdt.WithFormatCleanup(enabled)` and `Doc.SetFormatCleanup(enabled)`**
   turn off, for one document, the local transaction that follows a remote
   transaction changing formatted text and deletes the format markers it left
-  redundant (Yjs `cleanupYTextAfterTransaction`). Those deletions are only
-  safe once every peer receives them. A copy whose own updates reach no peer,
-  such as a read-only mirror that renders its texts, integrates concurrent
-  editors' changes in its own order, so its cleanup can delete a marker the
-  editors keep and its text then renders differently from theirs, as in Yjs.
-  With the cleanup off such a copy holds exactly the editors' state. The
-  default is unchanged, and a text that is never read as a text never runs
-  the cleanup. By @sjawhar (#369).
+  redundant (Yjs `cleanupYTextAfterTransaction`). Those deletions are only safe
+  once every peer receives them. A copy whose own updates reach no peer, such
+  as a read-only mirror that renders its texts, integrates concurrent editors'
+  changes in its own order, so its cleanup can delete a marker the editors keep
+  and its text then renders differently from theirs, as in Yjs. With the
+  cleanup off such a copy holds exactly the editors' state. The default is
+  unchanged, and a root text that is never read runs no cleanup. By @sjawhar
+  (#369).
 - **`crdt`: `Doc.SetMaxPendingItems(n)`** sets the `WithMaxPendingItems` cap
   after construction, so stored state over the cap can load first.
   `provider/websocket` now loads a room's stored state uncapped and applies
   `Server.MaxPendingItems` once it is in. By @sjawhar (from #340).
+- **`crdt`: `Doc.SetParkedOutOfState(on)` and `Doc.ParkedOutOfState()`** leave
+  what a document holds parked, structs and delete ranges waiting for structs
+  it lacks, out of `EncodeStateAsUpdateV1` and `EncodeStateAsUpdateV2`. Off by
+  default, as Yjs carries them. On, a peer answered with the state holds
+  nothing the document has not integrated, so a peer whose
+  `WithMaxPendingItems` is lower than what the document has parked can still
+  apply it. What is parked is kept, still drains when its gap fills, and
+  `PendingStats` still counts it. A `provider/websocket` server turns it on for
+  a room from `OnLoadDocument`. By @sjawhar (from #419).
 
 ### Fixed
 
@@ -52,8 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than the ranges a document has parked, such as a default `crdt.New()`,
   `provider/client` or `mobile` client joining a room whose stored state
   already holds more than 100,000, now refuses that state whole instead of
-  applying it; raise that peer's `WithMaxPendingItems` to sync it. By @sjawhar
-  (from #340).
+  applying it; raise that peer's `WithMaxPendingItems`, or call
+  `Doc.SetParkedOutOfState(true)` on the room, to sync it. By @sjawhar (from
+  #340).
 
 ### Performance
 

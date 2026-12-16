@@ -139,12 +139,13 @@ func EncodeStateAsUpdateV2(doc *Doc, sv StateVector) []byte {
 // pendingStructs and pendingDs; a snapshot that dropped them would lose them
 // once the filler arrives. Kept out of encodeV1Locked so OnUpdate payloads
 // stay transaction-only, as in Yjs. The state goes first, so where a parked
-// struct names clocks doc holds, the merge keeps doc's own structs.
+// struct names clocks doc holds, the merge keeps doc's own structs. A document
+// whose parked content is out of its state (SetParkedOutOfState) merges none.
 func withParked(doc *Doc, sv StateVector, state []byte,
 	encode func(map[ClientID][]*Item, DeleteSet, StateVector) []byte,
 	merge func(...[]byte) ([]byte, error)) []byte {
 	s := doc.store
-	if s.pending == nil && len(s.pendingDs.clients) == 0 {
+	if s.parkedOutOfState || s.pending == nil && len(s.pendingDs.clients) == 0 {
 		return state
 	}
 	updates := [][]byte{state}
