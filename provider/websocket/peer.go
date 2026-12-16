@@ -61,6 +61,15 @@ type peer struct {
 	// disconnectOnce runs handleDisconnect's teardown once when callers race,
 	// such as closeConn() waking the read loop during a ctx-cancel teardown.
 	disconnectOnce sync.Once
+
+	// held is the messages Server.OnPeerSend held, in the order it held them,
+	// and heldClosed is set once the peer is closing, after which it holds
+	// none; both under wmu. heldKick wakes runWriter when held gains a first
+	// message. All three are used only when the server sets OnPeerSend
+	// (send_hook.go), whose panic also sets queueClosed.
+	held       []heldMessage
+	heldClosed bool
+	heldKick   chan struct{}
 }
 
 // readOnlyAwarenessResponse is an awareness update with no entries, sent so a
@@ -474,6 +483,7 @@ func (p *peer) enqueueClose(code int, reason string) {
 	}
 	p.closeCode = code
 	p.closeReason = reason
+	p.closeHeldLocked()
 	p.wmu.Unlock()
 
 	func() {
@@ -602,6 +612,7 @@ func (p *peer) handleDisconnect() {
 		// state (closed=true is visible before writeCh is closed).
 		p.wmu.Lock()
 		p.closed = true
+		p.closeHeldLocked()
 		close(p.writeCh)
 		p.wmu.Unlock()
 
@@ -999,11 +1010,14 @@ func (p *peer) closeConn() {
 // and marks it so that the overflow is logged once.
 func (p *peer) closeQueueLocked() {
 	p.queueClosed = true
+	p.closeHeldLocked()
 	p.closeConn()
 }
 
 // runWriter is the dedicated per-peer broadcast writer, serialising writeCh
-// to the connection until writeCh closes or a write fails.
+// to the connection until writeCh closes or a write fails. With
+// Server.OnPeerSend set it also moves the messages the hook held into
+// writeCh as their waits close (nextFrame).
 //
 // This pattern mirrors Rust yrs-warp's per-peer sink task. It replaces
 // the previous "spawn one goroutine per peer per broadcast" model, which
@@ -1011,7 +1025,11 @@ func (p *peer) closeQueueLocked() {
 // and had no backpressure mechanism.
 func (p *peer) runWriter() {
 	defer close(p.writerDone)
-	for data := range p.writeCh {
+	for {
+		data, ok := p.nextFrame()
+		if !ok {
+			return
+		}
 		if data == nil {
 			// close-directive sentinel (#104 G1): flush is done; emit the WS
 			// close control frame on this goroutine, then stop.

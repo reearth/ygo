@@ -1,3 +1,40 @@
+## v1.63.0
+
+**Who is affected: `provider/websocket` servers that set the new
+`Server.OnPeerSend`.** No wire format change, and a server that does not set
+it behaves exactly as before.
+
+**`Server.OnPeerSend` can hold a message to one peer.** It is asked about each
+message the server is about to queue for one peer: the relay of another
+peer's update or awareness, the answer to the peer's SyncStep1,
+`BroadcastUpdate`, the fan-out of `Apply` and of an injected update, a
+SyncStatus, a Pong and every other message, but not the frames a peer is sent
+on connect. `PeerSendInfo` names the room, its document, the peer (as
+`PeerUpdateInfo.Origin` does), the connection's context, what the message
+carries (`PeerSendKind`), its length, and how many messages the peer holds.
+An embedder can use it to deliver an edit to a peer only after a decision it
+makes after the edit is applied, for example once the edit is stored.
+
+A non-nil wait holds the message in the peer's own ordered list, before its
+write queue; once its wait and the wait of every message held before it are
+closed, it moves into the queue, so held messages keep their order and the
+server's one writer for the peer still writes every frame. A nil wait queues
+the message now, ahead of held messages only for awareness, a Pong or an Auth
+answer. Any other message for a peer that holds messages, a SyncStatus
+included, keeps its place behind them, so a client still reads the answers in
+the order of the frames they answer and can pair each SyncStatus with its
+frame.
+
+Held messages count against `PeerWriteQueueSize` and `PeerWriteQueueBytes`
+from the moment they are held, so a peer whose queued and held messages reach
+either bound is closed as a slow peer is. A peer that closes, or is closed,
+drops what it holds, unsent. The hook runs with the peer's write lock held,
+so it must return at once and must not call into the server. A hook that
+panics is recovered and logged, and its peer is closed with 4205 "Reset
+Connection", as for a refused peer update, with the message and every held
+one dropped. A server that sets the hook refuses `SlowPeerResync`, which
+writes the room's state to a slow peer past its write queue.
+
 ## v1.62.1
 
 **Who is affected: `provider/websocket` servers with persistence that call
