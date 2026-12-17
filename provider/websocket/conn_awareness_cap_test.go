@@ -461,10 +461,7 @@ func TestConnAwarenessCap_PurgeCannotOpenTheGate(t *testing.T) {
 	}
 	nullFrame, staleFrame := awFrame(nulls...), awFrame(stale...)
 
-	// How many of the n IDs the room still knows, tombstones included. The
-	// sweep is what drives this down, so sampling it proves the purge path
-	// actually ran while the connection was hammering stale assertions —
-	// without that, this test passes whether or not a purge ever happens.
+	// IDs the room still knows, tombstones included; only the sweep lowers it.
 	known := func() int {
 		k := 0
 		for id := uint64(1_000_000); id < 1_000_000+n; id++ {
@@ -489,9 +486,9 @@ func TestConnAwarenessCap_PurgeCannotOpenTheGate(t *testing.T) {
 			minKnown = k
 		}
 	}
-	require.Less(t, minKnown, n,
-		"no tombstone was ever purged, so this test never exercised the race it guards")
+	// Cap first: a bypass revives the IDs, which hides the purge from known().
 	require.LessOrEqual(t, maxLive.Load(), int64(4), "the purge let a connection past its cap")
+	require.Less(t, minKnown, n, "no tombstone was ever purged")
 }
 
 // Introductions the cap refuses are not forwarded to the room's other peers.
