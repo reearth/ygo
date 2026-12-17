@@ -444,37 +444,34 @@ func TestConnAwarenessCap_PurgeCannotOpenTheGate(t *testing.T) {
 	rm, _, err := s.getOrCreateRoom(context.Background(), "room")
 	require.NoError(t, err)
 	defer s.releaseInflight(rm)
+
+	const base, n = uint64(1_000_000), 5000
 	var maxLive atomic.Int64
-	rm.awareness.OnChange(func(awareness.ChangeEvent) {
-		if n := int64(len(rm.awareness.GetStates())); n > maxLive.Load() {
-			maxLive.Store(n)
+	// A clock-1 assertion is admitted only once its clock-10 tombstone is
+	// purged, so seeing one added proves the sweep ran mid-stream.
+	var revived atomic.Bool
+	rm.awareness.OnChange(func(e awareness.ChangeEvent) {
+		if l := int64(len(rm.awareness.GetStates())); l > maxLive.Load() {
+			maxLive.Store(l)
+		}
+		for _, id := range e.Added {
+			if id >= base && id < base+n {
+				revived.Store(true)
+			}
 		}
 	})
 
 	conn := dialRoomInternal(t, ts, "room")
-	const n = 5000
 	nulls := make([]awEntry, 0, n)
 	stale := make([]awEntry, 0, n)
-	for id := uint64(1_000_000); id < 1_000_000+n; id++ {
+	for id := base; id < base+n; id++ {
 		nulls = append(nulls, nullEntry(id, 10))
 		stale = append(stale, liveEntry(id, 1))
 	}
 	nullFrame, staleFrame := awFrame(nulls...), awFrame(stale...)
 
-	// IDs the room still knows, tombstones included; only the sweep lowers it.
-	known := func() int {
-		k := 0
-		for id := uint64(1_000_000); id < 1_000_000+n; id++ {
-			if _, ok := rm.awareness.Meta(id); ok {
-				k++
-			}
-		}
-		return k
-	}
-
 	// Tombstone every ID, then keep asserting them at a lower clock across
 	// several purge cycles.
-	minKnown := n
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) && maxLive.Load() <= 4 {
 		sendAwFrame(t, conn, nullFrame)
@@ -482,13 +479,21 @@ func TestConnAwarenessCap_PurgeCannotOpenTheGate(t *testing.T) {
 		for time.Now().Before(end) {
 			sendAwFrame(t, conn, staleFrame)
 		}
-		if k := known(); k < minKnown {
-			minKnown = k
-		}
 	}
-	// Cap first: a bypass revives the IDs, which hides the purge from known().
+
+	// Removals are never capped, so once this one lands every stale frame
+	// sent before it has been judged. Stop the sweep so it cannot purge it.
+	rm.awareness.Destroy()
+	const barrier = 1 << 20
+	sendAwFrame(t, conn, awFrame(nullEntry(base, barrier)))
+	require.Eventually(t, func() bool {
+		m, ok := rm.awareness.Meta(base)
+		return ok && m.Clock == barrier
+	}, 2*time.Second, 5*time.Millisecond, "connection never processed the ordering frame")
+
+	// Cap first: a bypass also revives IDs.
 	require.LessOrEqual(t, maxLive.Load(), int64(4), "the purge let a connection past its cap")
-	require.Less(t, minKnown, n, "no tombstone was ever purged")
+	require.True(t, revived.Load(), "no tombstone was ever purged")
 }
 
 // Introductions the cap refuses are not forwarded to the room's other peers.
