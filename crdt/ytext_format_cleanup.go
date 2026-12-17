@@ -111,7 +111,7 @@ func (d *Doc) afterRemoteObservers(remote *Transaction) {
 // panic, so with type observers to fire the decision waits for them. Caller
 // must hold d.mu, after buildPhase2.
 func (d *Doc) prepareRemoteCleanup(txn *Transaction) bool {
-	if txn.Local {
+	if txn.Local || d.noFormatCleanup {
 		return false
 	}
 	if txn.typeObserved && changedText(txn) {

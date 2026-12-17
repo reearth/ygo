@@ -1332,10 +1332,8 @@ type Server struct {
 	// crdt.MergeUpdatesV1). Tests inject a failing merge to exercise fallback.
 	mergeFn func(...[]byte) ([]byte, error)
 
-	// MaxPendingItems caps the per-document pending-items queue depth. The
-	// queue holds items whose dependencies have not yet arrived, waiting for
-	// out-of-order delivery to resolve. Zero or negative uses the crdt default
-	// (100,000). See crdt.WithMaxPendingItems and issue #46.
+	// MaxPendingItems caps each document's parked items and, separately, parked
+	// delete ranges (crdt.WithMaxPendingItems).
 	MaxPendingItems int
 
 	// HandshakeTimeout caps how long a peer may stay connected without sending
@@ -1940,10 +1938,8 @@ func (s *Server) createRoomPlaceholder(name string, join bool) (*room, bool, err
 	if s.MaxRooms > 0 && len(s.rooms) >= s.MaxRooms {
 		return nil, false, ErrTooManyRooms
 	}
-	docOpts := []crdt.DocOption{}
-	if s.MaxPendingItems > 0 {
-		docOpts = append(docOpts, crdt.WithMaxPendingItems(s.MaxPendingItems))
-	}
+	// The pending cap stays lifted until loadRoom has loaded the stored state.
+	docOpts := []crdt.DocOption{crdt.WithMaxPendingItems(math.MaxInt)}
 	aw := awareness.New(0)
 	if s.MaxAwarenessBytesPerRoom > 0 {
 		aw.SetMaxBytes(s.MaxAwarenessBytesPerRoom)
@@ -2139,6 +2135,9 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 			}
 		}
 	}
+	// Cap only once the stored state is in, from the store or from
+	// OnLoadDocument, since it can hold more than the cap.
+	r.doc.SetMaxPendingItems(s.MaxPendingItems)
 
 	if loadErr != nil {
 		s.failRoomLoad(r, name, loadErr)

@@ -613,10 +613,16 @@ func nonEmptyRanges(ranges []DeleteRange) []DeleteRange {
 func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 	// Same panic recovery as applyV1Txn — guard against crafted V2 updates
 	// that force a Splice on non-splittable content types.
+	applying := false
 	defer func() {
 		if r := recover(); r != nil {
 			retErr = fmt.Errorf("%w: panic during item integration: %v", ErrInvalidUpdate, r)
 		}
+		if applying {
+			retErr = drainAfterApply(txn, retErr)
+		}
+		// A failed apply that left the store as it was must tell no observer.
+		txn.refused = retErr != nil && !txn.changedStore()
 	}()
 
 	dec, err := newV2Decoder(update)
@@ -629,8 +635,9 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 	budget := newPendingBudget(txn.doc, sv, update, true)
 	budget.v2Start = &initialV2
 	budget.v2Rest = *dec.restDec
-
-	numClients, err := dec.restDec.ReadVarUint()
+	// Peek on a copy, since the pending-cap check reads from the apply's start.
+	peek := budget.v2Rest
+	numClients, err := peek.ReadVarUint()
 	if err != nil {
 		return wrapUpdateErr(err)
 	}
@@ -641,15 +648,28 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 	}
 
 	var pending []*Item
-	var superseded groupSet
 	if numClients > 1 {
 		// Fail before integrating anything: a later malformed group must not
-		// leave earlier, superseded groups applied.
-		if superseded, err = supersededGroups(update, &initialV2, budget.v2Rest); err != nil {
+		// leave earlier, superseded groups applied; the walk also counts the
+		// structs, bounding the cap check.
+		if err := budget.knowSuperseded(); err != nil {
 			return wrapUpdateErr(err)
 		}
+	} else {
+		budget.setSuperseded(nil)
 	}
-	budget.setSuperseded(superseded)
+	superseded := budget.superseded
+	// The pending cap refuses an update before the apply changes anything, for
+	// its items (checkBeforeApply) or its delete ranges (checkParkedDeletes),
+	// both reading the update through the apply's one budget.
+	if err := budget.checkBeforeApply(len(update)); err != nil {
+		return err
+	}
+	if err := checkParkedDeletes(txn.doc, &budget); err != nil {
+		return err
+	}
+	*dec.restDec = peek
+	applying = true
 
 	totalStructs := uint64(0)
 	for i := uint64(0); i < numClients; i++ {
@@ -780,9 +800,6 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 			// the cross-update pending limit.
 			if clock > existingEnd {
 				pending = append(pending, item)
-				if err := budget.check(len(pending)); err != nil {
-					return err
-				}
 				clock = itemEnd
 				continue
 			}
@@ -809,9 +826,6 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 			// reference to a group not yet decoded) are deferred.
 			if item.Parent == nil {
 				pending = append(pending, item)
-				if err := budget.check(len(pending)); err != nil {
-					return err
-				}
 				clock = itemEnd
 				continue
 			}
@@ -825,9 +839,6 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 			if offset == 0 && item.OriginRight != nil &&
 				item.OriginRight.Clock >= txn.doc.store.NextClock(item.OriginRight.Client) {
 				pending = append(pending, item)
-				if err := budget.check(len(pending)); err != nil {
-					return err
-				}
 				clock = itemEnd
 				continue
 			}
@@ -851,79 +862,9 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 	if err != nil {
 		return wrapUpdateErr(err)
 	}
-	unresolvableDs := ds.applyToPartial(txn)
-	if len(unresolvableDs.clients) > 0 {
-		txn.doc.store.pendingDs.Merge(unresolvableDs)
-	}
-
-	// pendingDs may be drainable even if pending items aren't — integrated
-	// items from this update might be targets of previously-parked deletes.
-	if len(txn.doc.store.pendingDs.clients) > 0 {
-		retryPendingDs(txn)
-	}
-
-	// Drain pending items whose dependencies have been satisfied by
-	// this update. Inline rather than recursive (Go's sync.Mutex is not
-	// reentrant; ApplyUpdateV2 is already under d.mu via doc.Transact).
-	//
-	// Loop until no progress to handle chained dependencies:
-	//   A arriving satisfies B; B (now integrated) satisfies C; etc.
-	//
-	// Matches yrs' apply_update retry gate and Yjs JS's readUpdateV2
-	// recursion, but executed inline so everything integrated during
-	// this call surfaces in a single OnUpdate notification.
-	for txn.doc.store.pending != nil && txn.doc.store.retryable(txn.doc.store.pending.missing) {
-		items := txn.doc.store.pending.items
-		txn.doc.store.pending = nil
-
-		var stillPending []*Item
-		stillMissing := make(StateVector)
-		progressed := false
-
-		// Process items with panic-safety: if tryIntegrate panics, re-park
-		// unprocessed items and stillPending back into store.pending so a
-		// subsequent ApplyUpdate can retry them. The outer applyV2Txn recover
-		// (v1.1.1) then converts the panic to an error for the caller.
-		idx := 0
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					// Restore: anything already re-parked + the unprocessed tail.
-					restore := append(stillPending, items[idx:]...)
-					if len(restore) > 0 {
-						txn.doc.store.pending = &pendingUpdate{items: restore, missing: stillMissing}
-					}
-					panic(r) // re-raise for outer recover
-				}
-			}()
-			for idx = 0; idx < len(items); idx++ {
-				item := items[idx]
-				if tryIntegrate(txn, item) {
-					progressed = true
-				} else {
-					stillPending = append(stillPending, item)
-					if client, parkedAt, isFuture := itemFutureDep(item, txn.doc.store); isFuture {
-						mergePendingMissing(stillMissing, client, parkedAt)
-					} else if item.ID.Clock > txn.doc.store.NextClock(item.ID.Client) {
-						// Same-client gap still blocks it.
-						mergePendingMissing(stillMissing, item.ID.Client, txn.doc.store.NextClock(item.ID.Client))
-					}
-				}
-			}
-		}()
-
-		if len(stillPending) > 0 {
-			txn.doc.store.pending = &pendingUpdate{items: stillPending, missing: stillMissing}
-		}
-		// Retry pendingDs — freshly-integrated items may now be targets
-		// of previously-parked delete entries.
-		if progressed && len(txn.doc.store.pendingDs.clients) > 0 {
-			retryPendingDs(txn)
-		}
-		if !progressed {
-			// No progress this pass — infinite-loop guard. Items remain parked.
-			break
-		}
+	if unresolvableDs := ds.applyToPartial(txn); len(unresolvableDs.clients) > 0 {
+		txn.doc.store.parkDeletes(unresolvableDs)
+		txn.parked = true
 	}
 
 	return nil
@@ -1161,7 +1102,7 @@ func decodeContentV2(dec *v2Decoder, doc *Doc, tag byte) (Content, error) {
 		return NewContentMove(target, int(targetLen)), nil
 
 	default:
-		return nil, fmt.Errorf("unknown V2 content tag: %d", tag)
+		return nil, unknownTagErr(true, tag)
 	}
 }
 

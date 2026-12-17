@@ -592,10 +592,21 @@ func forceCloseUnderLoad(t *testing.T, load func(s *Server, url string, stop <-c
 		return rm.applying > 0
 	}), "no update was being applied")
 	releaseFlush()
+	// The close ends after a bounded number of passes, each waiting out an
+	// apply, so a starved runner can take seconds; only a close that never
+	// ends fails, with the goroutines dumped once it is slow to tell the two
+	// apart.
 	select {
 	case err := <-closed:
 		return err
 	case <-time.After(5 * time.Second):
+	}
+	buf := make([]byte, 1<<20)
+	t.Logf("the force close is still running after 5s:\n%s", buf[:runtime.Stack(buf, true)])
+	select {
+	case err := <-closed:
+		return err
+	case <-time.After(55 * time.Second):
 		t.Fatal("the load held the force close")
 		return nil
 	}

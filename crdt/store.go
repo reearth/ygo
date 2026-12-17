@@ -20,6 +20,14 @@ type StructStore struct {
 	// pendingDs holds delete-set entries targeting items not yet integrated.
 	// Accumulated across updates and retried whenever pending drains.
 	pendingDs DeleteSet
+	// pendingDsRanges counts pendingDs's ranges so an apply need not.
+	pendingDsRanges int
+	// pendingDsMoved holds the parked clients given a struct since the last
+	// retry, the only ones whose ranges can apply.
+	pendingDsMoved map[ClientID]struct{}
+	// parkedOutOfState is Doc.SetParkedOutOfState's setting: pending and
+	// pendingDs are kept out of every encode of the document's state.
+	parkedOutOfState bool
 
 	// pendingMoves holds, per target client, the ContentMove items whose target
 	// had not integrated when the move did (e.g. a fresh peer applying a merged
@@ -125,6 +133,42 @@ func (s *StructStore) Append(item *Item) {
 	if item.Content.Len() > 0 {
 		s.appended++
 	}
+	if _, parked := s.pendingDs.clients[item.ID.Client]; parked {
+		if s.pendingDsMoved == nil {
+			s.pendingDsMoved = make(map[ClientID]struct{})
+		}
+		s.pendingDsMoved[item.ID.Client] = struct{}{}
+	}
+}
+
+// parkDeletes merges ds into pendingDs.
+func (s *StructStore) parkDeletes(ds DeleteSet) {
+	for client := range ds.clients {
+		s.pendingDsRanges -= len(s.pendingDs.clients[client])
+	}
+	s.pendingDs.Merge(ds)
+	for client := range ds.clients {
+		s.pendingDsRanges += len(s.pendingDs.clients[client])
+	}
+}
+
+// takeReadyDeletes removes and returns the parked ranges of clients whose new
+// structs reach their lowest range, the only ones that can apply.
+func (s *StructStore) takeReadyDeletes() DeleteSet {
+	var ready DeleteSet
+	for client := range s.pendingDsMoved {
+		if ranges := s.pendingDs.clients[client]; len(ranges) > 0 && s.NextClock(client) > ranges[0].Clock {
+			if ready.clients == nil {
+				ready = newDeleteSet()
+			}
+			ready.clients[client] = ranges
+			ready.order = append(ready.order, client)
+			delete(s.pendingDs.clients, client)
+			s.pendingDsRanges -= len(ranges)
+		}
+	}
+	clear(s.pendingDsMoved)
+	return ready
 }
 
 // Find returns the Item that contains the given ID, or nil if not found.

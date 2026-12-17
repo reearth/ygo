@@ -56,7 +56,8 @@ func encodeStateAsUpdateV1Locked(doc *Doc, sv StateVector) []byte {
 // ApplyUpdateV1 decodes and integrates a V1 binary update into doc.
 // When it changes formatted text, a local transaction with a nil origin may
 // follow it, once its observers have fired, to clean up the format markers it
-// left redundant, as in Yjs, with its own update and observer callbacks.
+// left redundant, as in Yjs, with its own update and observer callbacks,
+// unless doc has WithFormatCleanup(false).
 func ApplyUpdateV1(doc *Doc, update []byte, origin any) error {
 	var applyErr error
 	doc.Transact(func(txn *Transaction) {
@@ -66,13 +67,9 @@ func ApplyUpdateV1(doc *Doc, update []byte, origin any) error {
 	return applyErr
 }
 
-// ApplyUpdateV1Landed is ApplyUpdateV1 for a caller that must forward what
-// a failed apply left behind. ApplyUpdateV1 integrates an update item by item,
-// so one it rejects (an update that overflows the pending cap, say) can leave
-// part of itself in doc. When the apply fails, landed is a V1 update of exactly
-// what this call integrated: the structs it added to doc's store and the
-// deletions it made, not structs still parked, nor the rest of the document.
-// landed is nil when the apply succeeds or when nothing integrated.
+// ApplyUpdateV1Landed is ApplyUpdateV1 that, when the apply fails partway, also
+// returns landed, a V1 update of exactly what this call integrated (nil if
+// nothing), for a caller that must forward it.
 func ApplyUpdateV1Landed(doc *Doc, update []byte, origin any) (landed []byte, err error) {
 	landed, _, err = ApplyUpdateV1Held(doc, update, origin)
 	return landed, err
@@ -142,12 +139,13 @@ func EncodeStateAsUpdateV2(doc *Doc, sv StateVector) []byte {
 // pendingStructs and pendingDs; a snapshot that dropped them would lose them
 // once the filler arrives. Kept out of encodeV1Locked so OnUpdate payloads
 // stay transaction-only, as in Yjs. The state goes first, so where a parked
-// struct names clocks doc holds, the merge keeps doc's own structs.
+// struct names clocks doc holds, the merge keeps doc's own structs. A document
+// whose parked content is out of its state (SetParkedOutOfState) merges none.
 func withParked(doc *Doc, sv StateVector, state []byte,
 	encode func(map[ClientID][]*Item, DeleteSet, StateVector) []byte,
 	merge func(...[]byte) ([]byte, error)) []byte {
 	s := doc.store
-	if s.pending == nil && len(s.pendingDs.clients) == 0 {
+	if s.parkedOutOfState || s.pending == nil && len(s.pendingDs.clients) == 0 {
 		return state
 	}
 	updates := [][]byte{state}
@@ -170,7 +168,8 @@ func withParked(doc *Doc, sv StateVector, state []byte,
 // ApplyUpdateV2 decodes and integrates a Yjs V2 binary update into doc.
 // When it changes formatted text, a local transaction with a nil origin may
 // follow it, once its observers have fired, to clean up the format markers it
-// left redundant, as in Yjs, with its own update and observer callbacks.
+// left redundant, as in Yjs, with its own update and observer callbacks,
+// unless doc has WithFormatCleanup(false).
 func ApplyUpdateV2(doc *Doc, update []byte, origin any) error {
 	var applyErr error
 	doc.Transact(func(txn *Transaction) {
@@ -578,10 +577,16 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	// (ContentBinary, ContentEmbed, ContentFormat, ContentType, ContentDoc).
 	// A malicious update can encode such a type with a clock offset that forces
 	// a split; without recovery the server would crash instead of returning an error.
+	applying := false
 	defer func() {
 		if r := recover(); r != nil {
 			retErr = fmt.Errorf("%w: panic during item integration: %v", ErrInvalidUpdate, r)
 		}
+		if applying {
+			retErr = drainAfterApply(txn, retErr)
+		}
+		// A failed apply that left the store as it was must tell no observer.
+		txn.refused = retErr != nil && !txn.changedStore()
 	}()
 
 	dec := encoding.NewDecoder(update)
@@ -596,11 +601,31 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	if numClients > uint64(len(update)/2) || numClients > maxV2Items {
 		return ErrInvalidUpdate
 	}
+	// The pending cap refuses an update before the apply changes anything, for
+	// its items (checkBeforeApply) or its delete ranges (checkParkedDeletes),
+	// both reading the update through the apply's one budget.
+	budget := newPendingBudget(txn.doc, sv, update, false)
+	if numClients > 1 {
+		// A later malformed group must not leave earlier, superseded groups
+		// applied; the walk also counts the structs, bounding the cap check.
+		if err := budget.knowSuperseded(); err != nil {
+			return wrapUpdateErr(err)
+		}
+	} else {
+		budget.setSuperseded(nil)
+	}
+	if err := budget.checkBeforeApply(len(update)); err != nil {
+		return err
+	}
+	if err := checkParkedDeletes(txn.doc, &budget); err != nil {
+		return err
+	}
+	applying = true
 
 	// 1. Decode all items, parking any with future-clock deps or same-client gaps.
 	//    Returns the within-update pending list (items whose parent might resolve
 	//    later in this same update).
-	withinUpdatePending, err := decodeAndPark(txn, dec, sv, numClients, update)
+	withinUpdatePending, err := decodeAndPark(txn, dec, sv, numClients, budget.superseded)
 	if err != nil {
 		return wrapUpdateErr(err)
 	}
@@ -614,14 +639,26 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	if err != nil {
 		return wrapUpdateErr(err)
 	}
-	unresolvableDs := ds.applyToPartial(txn)
-	if len(unresolvableDs.clients) > 0 {
-		txn.doc.store.pendingDs.Merge(unresolvableDs)
+	if unresolvableDs := ds.applyToPartial(txn); len(unresolvableDs.clients) > 0 {
+		txn.doc.store.parkDeletes(unresolvableDs)
+		txn.parked = true
 	}
 
-	drainPending(txn)
-
 	return nil
+}
+
+// drainAfterApply drains the pending queue last in every apply that began to
+// integrate, so one that fails partway drains on what it kept, as a peer
+// applying its update does; a drain panic is its error only when err is nil.
+func drainAfterApply(txn *Transaction, err error) (retErr error) {
+	retErr = err
+	defer func() {
+		if r := recover(); r != nil && retErr == nil {
+			retErr = fmt.Errorf("%w: panic during item integration: %v", ErrInvalidUpdate, r)
+		}
+	}()
+	drainPending(txn)
+	return retErr
 }
 
 // decodeAndPark walks the V1 update's per-client struct groups, decodes each
@@ -636,19 +673,8 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 //
 // Groups that a later group for the same client supersedes are decoded and
 // dropped (yjs parity). numClients is the count parsed from the header.
-func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numClients uint64, update []byte) ([]*Item, error) {
+func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numClients uint64, superseded groupSet) ([]*Item, error) {
 	var pending []*Item
-	budget := newPendingBudget(txn.doc, sv, update, false)
-	var superseded groupSet
-	if numClients > 1 {
-		// Fail before integrating anything: a later malformed group must not
-		// leave earlier, superseded groups applied.
-		var err error
-		if superseded, err = supersededGroups(update, nil, encoding.Decoder{}); err != nil {
-			return nil, err
-		}
-	}
-	budget.setSuperseded(superseded)
 
 	totalStructs := uint64(0)
 	for i := uint64(0); i < numClients; i++ {
@@ -712,9 +738,6 @@ func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numC
 			// the cross-update pending limit.
 			if clock > existingEnd {
 				pending = append(pending, item)
-				if err := budget.check(len(pending)); err != nil {
-					return nil, err
-				}
 				clock = itemEnd
 				continue
 			}
@@ -738,9 +761,6 @@ func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numC
 			// reference to a group not yet decoded) are deferred.
 			if item.Parent == nil {
 				pending = append(pending, item)
-				if err := budget.check(len(pending)); err != nil {
-					return nil, err
-				}
 				clock = itemEnd
 				continue
 			}
@@ -757,9 +777,6 @@ func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numC
 			if offset == 0 && item.OriginRight != nil &&
 				item.OriginRight.Clock >= txn.doc.store.NextClock(item.OriginRight.Client) {
 				pending = append(pending, item)
-				if err := budget.check(len(pending)); err != nil {
-					return nil, err
-				}
 				clock = itemEnd
 				continue
 			}
@@ -815,8 +832,8 @@ func resolveWithinUpdatePending(txn *Transaction, pending []*Item) error {
 // previously-parked delete-set entries (pendingDs), then loops over
 // store.pending as long as progress is being made, integrating items and
 // re-parking those still blocked. A panic-safety closure re-parks any
-// unprocessed items back into store.pending before re-raising, so the
-// outer applyV1Txn recover (v1.1.1) can convert the panic to an error.
+// unprocessed items back into store.pending before re-raising, so
+// drainAfterApply can convert the panic to an error.
 // Also retries pendingDs after each successful integration pass.
 func drainPending(txn *Transaction) {
 	// pendingDs may be drainable even if pending items aren't — integrated
@@ -827,7 +844,7 @@ func drainPending(txn *Transaction) {
 
 	// Drain pending items whose dependencies have been satisfied by
 	// this update. Inline rather than recursive (Go's sync.Mutex is not
-	// reentrant; ApplyUpdateV1 is already under d.mu via doc.Transact).
+	// reentrant; the apply is already under d.mu via doc.Transact).
 	//
 	// Loop until no progress to handle chained dependencies:
 	//   A arriving satisfies B; B (now integrated) satisfies C; etc.
@@ -841,8 +858,8 @@ func drainPending(txn *Transaction) {
 
 		// Process items with panic-safety: if tryIntegrate panics, re-park
 		// every item not yet integrated so a subsequent ApplyUpdate can retry
-		// them. The outer applyV1Txn recover (v1.1.1) then converts the panic
-		// to an error for the caller.
+		// them. drainAfterApply then converts the panic to an error for the
+		// caller.
 		done := make([]bool, len(items))
 		func() {
 			defer func() {
@@ -1196,7 +1213,7 @@ func decodeContent(dec *encoding.Decoder, doc *Doc, tag byte) (Content, error) {
 		return NewContentMove(target, int(targetLen)), nil
 
 	default:
-		return nil, fmt.Errorf("unknown content tag: %d", tag)
+		return nil, unknownTagErr(false, tag)
 	}
 }
 
@@ -1364,8 +1381,8 @@ func structEnd(clock, n uint64) (uint64, error) {
 // wrapUpdateErr names err as an invalid update once: an error that already is
 // one is returned as it is.
 func wrapUpdateErr(err error) error {
-	if err == nil {
-		return nil
+	if err == nil || errors.Is(err, ErrInvalidUpdate) {
+		return err
 	}
 	return fmt.Errorf("%w: %v", ErrInvalidUpdate, err)
 }

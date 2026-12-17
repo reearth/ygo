@@ -76,6 +76,23 @@ func WithGC(gc bool) DocOption {
 	return func(d *Doc) { d.gc = gc }
 }
 
+// WithFormatCleanup controls the local transaction Yjs runs after a remote one
+// to delete the format markers it left redundant; the default is true, as in
+// Yjs. Turn it off for a copy whose own updates reach no peer, such as a mirror
+// that renders its texts, since its cleanup can delete a marker the editors
+// keep. A root text the copy never reads runs no cleanup; a nested text does.
+func WithFormatCleanup(enabled bool) DocOption {
+	return func(d *Doc) { d.noFormatCleanup = !enabled }
+}
+
+// SetFormatCleanup is WithFormatCleanup after construction, such as for a
+// subdocument from OnSubdocs; it must not be called inside a transaction.
+func (d *Doc) SetFormatCleanup(enabled bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.noFormatCleanup = !enabled
+}
+
 // WithGUID sets the document's subdocument identifier. When a Doc is embedded
 // inside another Doc via ContentDoc, the GUID identifies it across peers.
 func WithGUID(guid string) DocOption {
@@ -100,23 +117,24 @@ func WithCollectionID(id string) DocOption {
 	}
 }
 
-// defaultMaxPendingItems is the default cap on items parked in the per-doc
-// pending queue waiting for out-of-order dependencies. It is smaller than the
-// decoder's per-update item limit (maxV2Items, 1<<20), so one legal update
-// applied to a document that lacks the state it depends on can exceed it. See
-// WithMaxPendingItems and #46.
+// defaultMaxPendingItems is the default cap on parked items and, separately,
+// parked delete ranges (see WithMaxPendingItems).
 const defaultMaxPendingItems = 100_000
 
-// WithMaxPendingItems caps the per-doc pending queue depth — items parked
-// waiting for out-of-order dependencies. Once the cap is reached, further
-// items that would be parked cause ApplyUpdate to return ErrInvalidUpdate.
-// Zero or negative uses the default (100,000).
-//
-// This is a defence against a malicious peer crafting an update full of
-// far-future-clock items, which would otherwise grow the pending queue
-// without bound. See issue #46.
+// WithMaxPendingItems caps parked items and, separately, parked delete ranges
+// (default 100,000 when n <= 0), refusing with ErrInvalidUpdate, before any
+// change, an update that would park past either, so a peer cannot grow them
+// without bound.
 func WithMaxPendingItems(n int) DocOption {
 	return func(d *Doc) { d.maxPendingItems = n }
+}
+
+// SetMaxPendingItems sets the WithMaxPendingItems cap after construction, so
+// stored state that exceeds it can load uncapped first.
+func (d *Doc) SetMaxPendingItems(n int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.maxPendingItems = n
 }
 
 // updateSub pairs a unique subscription ID with its callback so that
@@ -185,7 +203,8 @@ type Doc struct {
 	detached        bool   // true once an embedded Doc is removed or destroyed
 	subdocs         map[string]*Doc
 	onSubdocs       []subdocsSub
-	maxPendingItems int // 0 = use defaultMaxPendingItems; see WithMaxPendingItems and #46
+	maxPendingItems int  // 0 = use defaultMaxPendingItems; see WithMaxPendingItems and #46
+	noFormatCleanup bool // see WithFormatCleanup
 
 	store *StructStore
 	share map[string]sharedType // named root types
@@ -557,10 +576,14 @@ func (d *Doc) GetText(name string) *YText {
 // The closure takes the update collectAndEncodeLocked returned; OnUpdate
 // observers run only when it is not nil.
 //
-// Returns nil only if there is nothing to fire (no observers of any kind).
+// Returns nil only if there is nothing to fire: no observers of any kind, or
+// a refused update.
 // A type whose event cannot be built is skipped, and the last such panic is
 // returned for the caller to re-raise once the other observers have fired.
 func buildPhase2(d *Doc, txn *Transaction) (phase2 func(update []byte), panicked any) {
+	if txn.refused {
+		return nil, nil
+	}
 	// Snapshot per-type observer closures and deep-observer chains while the
 	// write lock is held. prepareFire copies each type's observer slice and
 	// builds the event struct, so concurrent Observe/Unobserve calls (which also
@@ -809,8 +832,8 @@ func withCommitObservers(d *Doc, txn *Transaction, phase2 func([]byte), update [
 // exposed to fn via Transaction.Ctx().
 //
 // fn's returned error is captured as the named return value retErr.
-// Observers fire regardless of whether fn returned an error; the error
-// is propagated to the caller only after the observers have fired.
+// Observers fire, unless a remote apply was refused (Transaction.refused),
+// before fn's error is returned.
 //
 // See docs/superpowers/specs/2026-04-21-transact-panic-safety-design.md
 // for the full rationale on the defer/recover structure.
@@ -1260,7 +1283,8 @@ type PendingStats struct {
 // PendingStats returns a snapshot of the pending-queue state. Cheap; takes
 // a read lock and copies a few values. Intended for operational monitoring
 // of out-of-order delta convergence; see v1.2.0 release notes for the
-// pending-structs machinery this exposes.
+// pending-structs machinery this exposes. It counts what the document holds
+// parked whether or not its encoded state carries it (SetParkedOutOfState).
 func (d *Doc) PendingStats() PendingStats {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -1276,9 +1300,7 @@ func (d *Doc) PendingStats() PendingStats {
 		sort.Slice(missing, func(i, j int) bool { return missing[i] < missing[j] })
 		stats.MissingFor = missing
 	}
-	for _, ranges := range d.store.pendingDs.clients {
-		stats.DeleteRanges += len(ranges)
-	}
+	stats.DeleteRanges = d.store.pendingDsRanges
 	return stats
 }
 
