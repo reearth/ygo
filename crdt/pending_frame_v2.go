@@ -163,7 +163,8 @@ func (f *v2Frame) content(tag byte) uint64 {
 		f.key()
 		f.any()
 	case wireType:
-		if ref := byte(uintInRun(&f.d.typeRefDec, f)); ref == 3 || ref == 5 {
+		// The raw ref, as readTypeRef clamps refs past a byte to none with a name.
+		if ref := uintInRun(&f.d.typeRefDec, f); ref == 3 || ref == 5 {
 			f.key()
 		}
 	case wireDoc:

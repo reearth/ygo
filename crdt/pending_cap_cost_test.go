@@ -2,11 +2,9 @@ package crdt
 
 import (
 	"errors"
-	"math"
 	"math/rand/v2"
 	"reflect"
 	"testing"
-	"time"
 )
 
 // The pending cap's check costs a keystroke no allocation in V1 and V2, and
@@ -70,9 +68,9 @@ func TestUnit_PendingBudget_CheckBeforeApplyAllocatesNothingForAKeystroke(t *tes
 	if start := v2.v2Rest; len(dec.restDec.RemainingBytes()) != len(start.RemainingBytes()) {
 		t.Fatal("the V2 check moved the apply's decoder")
 	}
-	// The exact check too reads copies, never the column cursors every pass
-	// starts from.
-	columns := initial
+	// The exact check too reads copies, never the cursors every pass starts
+	// from; the rest cursor is shared by pointer, so it is compared by length.
+	columns, restLeft := initial, len(dec.restDec.RemainingBytes())
 	exact := v2
 	exact.remaining = 0 // the keystroke parks nothing, so it passes only the exact check
 	if !exact.mayParkPastRoom(len(keystrokeV2)) {
@@ -83,6 +81,9 @@ func TestUnit_PendingBudget_CheckBeforeApplyAllocatesNothingForAKeystroke(t *tes
 	}
 	if !reflect.DeepEqual(columns, initial) || !reflect.DeepEqual(columns, *dec) {
 		t.Fatal("the V2 checks moved the column cursors")
+	}
+	if len(dec.restDec.RemainingBytes()) != restLeft {
+		t.Fatal("the exact V2 check moved the rest cursor")
 	}
 	if err := ApplyUpdateV2(doc, keystrokeV2, nil); err != nil {
 		t.Fatal(err)
@@ -248,62 +249,40 @@ func TestUnit_PendingBudget_LenientReadersAndStructCountMatchTheScanner(t *testi
 	count(t, EncodeStateAsUpdateV1(second, nil))
 }
 
-// emptyJSONUpdateV2 is a V2 update of structs ready to integrate, each a
-// ContentJSON of n empty values, which the lengths column holds in a few bytes,
-// and of ranges delete ranges for a client nobody has.
-func emptyJSONUpdateV2(structs, n, ranges int) []byte {
-	e2 := newV2Encoder()
-	e2.restEnc.WriteVarUint(1)
-	e2.restEnc.WriteVarUint(uint64(structs))
-	e2.writeClient(1)
-	e2.restEnc.WriteVarUint(0)
-	for range structs {
-		e2.writeInfo(wireJSON)
-		e2.writeParentInfo(true)
-		e2.writeString("t")
-		e2.writeLen(n)
-		for range n {
-			e2.writeString("")
-		}
-	}
-	ds := newDeleteSet()
-	for i := range ranges {
-		ds.add(ID{Client: 99, Clock: uint64(2 * i)}, 1)
-	}
-	encodeDeleteSetV2(e2, ds)
-	return e2.toBytes()
-}
-
 // The cap checks stop at an empty JSON value, as the apply does, rather than
-// walking every value the lengths column repeats for free: the item check
-// when the structs pass the room only by its exact check, and the parked
-// delete check when the delete set is what takes it past the room.
+// walk every value the lengths column repeats for free.
 func TestUnit_PendingBudget_EmptyJSONValueStopsTheCheck(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		limit, ranges int
-	}{
-		{"items", 1, 0},
-		{"parked deletes", 64, 200},
+	columns := func() *v2Decoder {
+		e2 := newV2Encoder()
+		e2.writeLen(3)
+		for _, v := range []string{"", "1", "2"} {
+			e2.writeString(v)
+		}
+		dec, err := newV2Decoder(e2.toBytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dec
+	}
+	for name, scan := range map[string]func(*v2Decoder) error{
+		"frame": func(d *v2Decoder) error {
+			f := v2Frame{d: d}
+			f.content(wireJSON)
+			return f.err
+		},
+		"lenient scanner": func(d *v2Decoder) error {
+			s := pendingScanner{v2: d, rest: d.restDec, lenient: true}
+			s.content(wireJSON)
+			return s.err
+		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cost := func(n int) time.Duration {
-				update := emptyJSONUpdateV2(32, n, tc.ranges)
-				best := time.Duration(math.MaxInt64)
-				for range 5 {
-					doc := New(WithMaxPendingItems(tc.limit))
-					start := time.Now()
-					err := ApplyUpdateV2(doc, update, nil)
-					best = min(best, time.Since(start))
-					if !errors.Is(err, ErrInvalidUpdate) {
-						t.Fatalf("err = %v", err)
-					}
-				}
-				return best
+		t.Run(name, func(t *testing.T) {
+			d := columns()
+			if err := scan(d); !errors.Is(err, ErrInvalidUpdate) {
+				t.Fatalf("err = %v, want ErrInvalidUpdate", err)
 			}
-			small, large := cost(1<<10), cost(1<<18)
-			if large > 8*small+time.Millisecond {
-				t.Fatalf("256 times the values cost %v against %v", large, small)
+			if next, err := d.stringDec.Read(); err != nil || next != "1" {
+				t.Fatalf("the next value is %q, %v: the scan read past the empty one", next, err)
 			}
 		})
 	}
