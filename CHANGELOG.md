@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.64.0] — 2026-12-18
+
+### Added
+
+- **`provider/websocket`: `ConnectionConfig.AwarenessWhileReadOnly` keeps a
+  read-only peer's awareness.** `ReadOnly` drops a peer's awareness updates
+  along with its sync updates, so a viewer's presence and cursor reach
+  nobody. The new field applies only while `ReadOnly` is set: the peer's
+  awareness updates are then applied and relayed as a read-write peer's are,
+  under the same caps, and its clients are removed when it leaves; its sync
+  updates are still dropped and answered as before. `Authorize` sets it at
+  the upgrade, and the `ConnectionConfig` that `OnTokenAuth` or
+  `OnTokenAuthContext` returns replaces it, so a token answer without it turns
+  it off. The zero value changes nothing. @hocuspocus/server shares a
+  read-only connection's awareness the same way. By @sjawhar.
+
 ## [1.63.0] — 2026-12-16
 
 ### Added

@@ -48,7 +48,8 @@ type peer struct {
 	closeCode         int           // #104: WS close code queued via enqueueClose (0 = none)
 	closeReason       string        // #104: WS close reason accompanying closeCode
 	limiter           *rate.Limiter // per-peer inbound-message rate limiter; nil = unlimited (#51)
-	readOnly          bool          // sync updates and awareness do not change the room; awareness gets an empty response
+	readOnly          bool          // sync updates do not change the room; nor does awareness, which gets an empty response, unless awarenessWhileRO
+	awarenessWhileRO  bool          // ConnectionConfig.AwarenessWhileReadOnly: while readOnly, awareness is applied and relayed as a read-write peer's; set with readOnly and read on the read loop
 	identity          any           // ConnectionConfig.Identity, handed to OnPeerUpdate; set and read on the read loop
 	hocuspocusFraming bool          // #104: docName-prefixed framing for this connection
 	inputClosed       atomic.Bool   // set before the server closes, or starts to close, the connection while the read loop runs; the read loop drops input from then on
@@ -123,8 +124,10 @@ func (p *peer) handleMessage(data []byte) {
 				"room", p.roomName, "err", err)
 			return
 		}
-		if p.readOnly {
-			// A viewer cannot change shared awareness, but its provider needs a reply to stay connected.
+		if p.readOnly && !p.awarenessWhileRO {
+			// A viewer cannot change shared awareness unless its connection keeps
+			// it (ConnectionConfig.AwarenessWhileReadOnly), but its provider needs
+			// a reply to stay connected.
 			p.write(readOnlyAwarenessResponse[:])
 			return
 		}
@@ -403,8 +406,8 @@ func (p *peer) handleAuth(dec *encoding.Decoder) {
 		return
 	}
 
-	// safe: both are only read on this read-loop goroutine
-	p.readOnly, p.identity = cfg.ReadOnly, cfg.Identity
+	// safe: all three are only read on this read-loop goroutine
+	p.readOnly, p.awarenessWhileRO, p.identity = cfg.ReadOnly, cfg.AwarenessWhileReadOnly, cfg.Identity
 	scope := "read-write"
 	if cfg.ReadOnly {
 		scope = "readonly"

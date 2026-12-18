@@ -1,3 +1,29 @@
+## v1.64.0
+
+**Who is affected: `provider/websocket` servers with read-only connections
+(`ConnectionConfig.ReadOnly`).** No wire format change. New API:
+`ConnectionConfig.AwarenessWhileReadOnly`. A server that does not set it
+behaves exactly as before.
+
+**A read-only peer can keep its presence.** `ReadOnly` drops a peer's sync
+updates and also its awareness updates, each of which gets an empty response,
+so a viewer's presence and cursor reach nobody. With `AwarenessWhileReadOnly`
+also set, the peer's awareness updates are applied and relayed as a
+read-write peer's are, under the same caps, and its clients are removed when
+it leaves. Its sync updates are still dropped and answered as before. Like a
+read-write peer, such a viewer can also update or remove the presence of
+another connection's clients. A read-only connection to @hocuspocus/server
+shares awareness the same way. In `Authorize`:
+
+```go
+return ygws.ConnectionConfig{ReadOnly: !isEditor(r), AwarenessWhileReadOnly: true}, true
+```
+
+**A token answer replaces it.** The `ConnectionConfig` that `OnTokenAuth` or
+`OnTokenAuthContext` returns replaces the one `Authorize` gave, so a token
+answer can set `AwarenessWhileReadOnly`, and one that leaves it unset turns it
+off.
+
 ## v1.63.0
 
 **Who is affected: `crdt` users with an `UndoManager`, documents that receive

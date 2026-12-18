@@ -842,10 +842,24 @@ func (s *Server) markIdleIfEmpty(r *room) {
 // Server.Authorize (issue #59). Additional per-connection settings can be added
 // here in a backward-compatible way.
 type ConnectionConfig struct {
-	// ReadOnly makes the peer receive broadcasts while its sync and awareness
-	// updates neither change the room nor reach other peers, and each awareness
-	// update it sends gets an empty response.
+	// ReadOnly makes the peer receive broadcasts while its sync updates
+	// neither change the room nor reach other peers. Unless
+	// AwarenessWhileReadOnly is set, its awareness updates do not either, and
+	// each awareness update it sends gets an empty response.
 	ReadOnly bool
+
+	// AwarenessWhileReadOnly applies only while ReadOnly is set. It applies
+	// and relays the peer's awareness updates as a read-write peer's are,
+	// under the same caps, and removes the peer's clients when it leaves, so
+	// a viewer's presence and cursor reach the room while its sync updates are
+	// still dropped and answered as ReadOnly says. Like a read-write peer, the
+	// viewer can then also update or remove the awareness state of another
+	// connection's clients. @hocuspocus/server shares a read-only
+	// connection's awareness the same way. The zero value keeps ReadOnly's
+	// behaviour. The ConnectionConfig that OnTokenAuth or OnTokenAuthContext
+	// returns replaces the connection's, so a token answer without it turns it
+	// off.
+	AwarenessWhileReadOnly bool
 
 	// Identity is whatever the embedder uses to name who opened the
 	// connection: a user ID, a session, a claims struct. ygo never reads it;
@@ -1046,10 +1060,12 @@ type Server struct {
 	// When OnTokenAuth and OnTokenAuthContext are both nil, tag-2 frames are
 	// silently ignored (unchanged legacy behavior).
 	// An accepted token replaces the connection's ConnectionConfig whole, as
-	// Authorize set it: its ReadOnly and its Identity, a nil Identity included,
-	// so the hook returns the identity the token names. A hook that returns
-	// only an Identity therefore clears ReadOnly, making a read-only
-	// connection read-write; return both.
+	// Authorize set it: its ReadOnly, its AwarenessWhileReadOnly and its
+	// Identity, a nil Identity included, so the hook returns the identity the
+	// token names. A hook that returns only an Identity therefore clears
+	// ReadOnly, making a read-only connection read-write; return both. One
+	// that returns ReadOnly without AwarenessWhileReadOnly turns
+	// AwarenessWhileReadOnly off.
 	//
 	// OnTokenAuth complements the HTTP-boundary AuthFunc/Authorize; it does not
 	// replace them. IMPORTANT: it is NOT a document-confidentiality gate — a
@@ -2283,8 +2299,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// both accepts/rejects and reports per-connection config (read-only). AuthFunc
 	// grants read-write. Rejecting either way is a 401 before the upgrade.
 	var (
-		readOnly bool
-		identity any
+		readOnly         bool
+		awarenessWhileRO bool
+		identity         any
 	)
 	switch {
 	case s.Authorize != nil:
@@ -2293,7 +2310,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		readOnly, identity = cfg.ReadOnly, cfg.Identity
+		readOnly, awarenessWhileRO, identity = cfg.ReadOnly, cfg.AwarenessWhileReadOnly, cfg.Identity
 	case s.AuthFunc != nil:
 		if !s.AuthFunc(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -2380,6 +2397,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeBudget:       s.PeerWriteQueueBytes,
 		limiter:           s.newPeerLimiter(),
 		readOnly:          readOnly,
+		awarenessWhileRO:  awarenessWhileRO,
 		identity:          identity,
 		hocuspocusFraming: s.HocuspocusFraming,
 		ctx:               connCtx,
