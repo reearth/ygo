@@ -396,18 +396,14 @@ func TestIntegration_StreamReader_AwarenessIsNotReplayed(t *testing.T) {
 	releaseRead := sync.OnceFunc(func() { close(witnessPublished) })
 	defer releaseRead() // also unblock Redis if an assertion fails
 	var boundary sync.Once
+	var awFrom string
 	mr.Server().SetPreHook(func(_ *server.Peer, cmd string, args ...string) bool {
 		if cmd == "XREAD" && sink.payloadSeen("pre-start-edit") {
 			boundary.Do(func() {
-				// One room contributes sync/awareness keys followed by their IDs.
-				// Rewrite ONLY while the cursor is still the tail sentinel. A
-				// reader that resolves awareness from anywhere else keeps the
-				// position it chose, so a replaying one still delivers the stale
-				// entry and fails below. The hook also cannot fire before sync
-				// replay reaches the sink, and readBatch reads sync and awareness
-				// in one command, so an unmodified awareness read always precedes
-				// this boundary.
-				if args[len(args)-1] == tailID {
+				// The last arg is this room's awareness ID (miniredis passes args
+				// to the handler as-is); pin "$" to the tail it would resolve to.
+				awFrom = args[len(args)-1]
+				if awFrom == tailID {
 					args[len(args)-1] = stale[0].ID
 				}
 				close(readReady)
@@ -429,6 +425,9 @@ func TestIntegration_StreamReader_AwarenessIsNotReplayed(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("reader did not establish its awareness read position")
 	}
+	// The stale entry is the only one before the boundary, so a cursor other
+	// than "$" means it was read and may still be queued behind sync.
+	require.Equal(t, tailID, awFrom, "awareness was read before the boundary")
 	require.NoError(t, b.Publish(ctx, cluster.Outbound{
 		Room: "room1", Kind: cluster.KindAwareness, Data: []byte("live-presence"),
 	}))
