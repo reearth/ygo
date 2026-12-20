@@ -11,9 +11,7 @@ import (
 	"github.com/reearth/ygo/encoding"
 )
 
-// fromAClient is the origin the applies below bound, as a server bounds its
-// own peers. Every other origin, such as that of an update relayed from
-// another node or loaded from storage, has no bound.
+// fromAClient is the one origin the applies below bound, as a server bounds only its peers.
 const fromAClient = "client"
 
 // scanBounds holds each test document's bound for origin fromAClient.
@@ -84,10 +82,7 @@ func requireSameState(t *testing.T, doc, want *Doc) {
 	}
 }
 
-// An apply whose scans pass the bound aborts partway with
-// ErrIntegrateScanBudget and keeps what it integrated, and each send of the
-// same update carries on from there until it completes. Each of the update's
-// 20 items scans the 200-item list, so a bound of 1,000 holds five of them.
+// An apply past the bound keeps what it integrated, so resends complete it, five of 20 scanning items at a time.
 func TestAnApplyPastTheBoundKeepsWhatItIntegrated(t *testing.T) {
 	const l, n, bound = 200, 20, 1_000
 	state := EncodeStateAsUpdateV1(chainedList(t, l), nil)
@@ -155,10 +150,7 @@ func listAfterARun(t *testing.T, l int) []byte {
 	return EncodeStateAsUpdateV1(a, nil)
 }
 
-// An update whose first item alone scans past the bound never completes, and
-// each send leaves the document byte for byte as it was, whole and readable,
-// though the item's left origin split a run before its scan: the commit merges
-// the halves back. Applied with no bound, as from another node, it completes.
+// An item whose own scan passes the bound leaves the document byte for byte unchanged on every send.
 func TestAnUpdateWhoseItemScansPastTheBoundNeverCompletes(t *testing.T) {
 	const l, n, bound = 200, 20, 100
 	state := listAfterARun(t, l)
@@ -189,13 +181,7 @@ func TestAnUpdateWhoseItemScansPastTheBoundNeverCompletes(t *testing.T) {
 	}
 }
 
-// When the drain of the parked queue passes what the apply left of the bound,
-// it keeps what it integrated and parks the rest, and the apply that filled the
-// gap succeeds: its sender did not send the parked items. Nothing tells that
-// sender to send them again, so a later apply, from any sender, tries them
-// again on what it leaves of its own bound: here, edits from other clients
-// that scan nothing each leave the drain the whole bound and integrate some,
-// until none is parked.
+// A drain past the bound parks the rest without failing the apply, and later applies from any sender drain them.
 func TestADrainPastTheBoundKeepsWhatItIntegratedAndParksTheRest(t *testing.T) {
 	const l, n, bound = 200, 20, 1_000
 	state := EncodeStateAsUpdateV1(chainedList(t, l), nil)
@@ -279,11 +265,7 @@ func characterAfter(clock uint64, origin ID) []byte {
 	return append([]byte(nil), enc.Bytes()...)
 }
 
-// A parked item whose scan alone passes the bound is tried again only by a
-// drain with more of the bound left than the scan that tripped had, or with no
-// bound. One later apply that leaves its drain the whole bound finds that the
-// item does not fit, the applies after it spend nothing on it, and an apply
-// with no bound integrates it.
+// A parked item too big for the bound costs later same-bound applies nothing until an unbounded one integrates it.
 func TestAParkedItemPastTheBoundCostsTheAppliesAfterItNothing(t *testing.T) {
 	const l, bound = 200, 100
 	state := EncodeStateAsUpdateV1(chainedList(t, l), nil)
@@ -405,10 +387,7 @@ type panicOnLen struct{ Content }
 
 func (panicOnLen) Len() int { panic("a parked struct that panics") }
 
-// The drain recovers only the bound's panic and raises any other again, so the
-// apply that filled the gap returns ErrInvalidUpdate naming the panic, bounded
-// or not, and the queue keeps what the drain did not integrate. Under a bound
-// of 199 the gap's item leaves the drain nothing of it.
+// A drain panic other than the bound's still fails the apply with ErrInvalidUpdate.
 func TestADrainRaisesAPanicThatIsNotTheBounds(t *testing.T) {
 	const l, n = 200, 2
 	state := EncodeStateAsUpdateV1(chainedList(t, l), nil)

@@ -39,16 +39,12 @@ const (
 // ErrInvalidUpdate is returned when a binary update cannot be decoded.
 var ErrInvalidUpdate = errors.New("crdt: invalid update")
 
-// ErrIntegrateScanBudget, which wraps ErrInvalidUpdate, is returned by an apply
-// whose conflict scans would pass ApplyOptions.MaxIntegrateScan. The apply
-// stopped partway and the document keeps what it integrated, which
-// ApplyUpdateV1With reports, so the same update sent again carries on from
-// there. An item whose own scan passes the bound stops every send.
+// ErrIntegrateScanBudget, wrapping ErrInvalidUpdate, reports an apply that
+// stopped partway at ApplyOptions.MaxIntegrateScan, keeping what it integrated.
 var ErrIntegrateScanBudget = fmt.Errorf("%w: its conflict scans pass the document's bound", ErrInvalidUpdate)
 
-// integrateScanBudgetExceeded is the panic Item.integrate raises when a
-// bounded apply's scans reach the bound. left is what the bound left item's
-// scan when it began: item needs more than that.
+// integrateScanBudgetExceeded is Item.integrate's panic at the bound; item
+// needs more than left, what the bound left its scan.
 type integrateScanBudgetExceeded struct {
 	left uint32
 	item *Item
@@ -71,22 +67,13 @@ func encodeStateAsUpdateV1Locked(doc *Doc, sv StateVector) []byte {
 // ApplyOptions tunes one remote apply. The zero value applies as ApplyUpdateV1
 // and ApplyUpdateV2 do.
 type ApplyOptions struct {
-	// MaxIntegrateScan, when positive, bounds the items the apply's conflict
-	// scans may pass, all of its items together. An item that names a left
-	// origin early in a list and no right origin scans to the list's end, so a
-	// small update of such items can hold the document's lock for seconds.
-	//
-	// Past the bound the apply stops partway with ErrIntegrateScanBudget and
-	// keeps what it integrated. A drain of the parked queue that passes what
-	// the apply left of the bound parks the rest without failing the apply;
-	// a later apply with more of its bound left, or none, tries them again.
-	//
-	// The bound sums over every item of one apply, such as a reconnecting
-	// client's offline edits, so set it well above what an honest update
-	// scans: an item whose own scan passes it is refused on every send, and
-	// the sender's later items park behind it until an apply with no bound,
-	// such as a relay from another node, delivers it. An apply with no bound
-	// drains parked items without one.
+	// MaxIntegrateScan, when positive, bounds the items all of the apply's
+	// conflict scans may pass, since an item with an early left origin and no
+	// right origin scans to the list's end. Past it the apply stops with
+	// ErrIntegrateScanBudget, keeping what it integrated; a parked-queue drain
+	// past it parks the rest and the apply succeeds. Set it well above what an
+	// honest update scans: an item whose own scan passes it is refused on
+	// every send until an apply with no bound delivers it.
 	MaxIntegrateScan int
 }
 
@@ -959,10 +946,7 @@ func unresolvedPending(store *StructStore, items []*Item, done []bool) ([]*Item,
 	return remaining, missing
 }
 
-// drainable reports whether txn's drain should try the parked queue: a clock
-// the queue waits on has advanced, a drain stopped at the bound before trying
-// every item, or an item the bound stopped needs no more than txn's drain has
-// left (or txn has no bound).
+// drainable reports whether txn's drain could integrate a parked item.
 func (txn *Transaction) drainable() bool {
 	s := txn.doc.store
 	if s.pending == nil {
@@ -974,12 +958,8 @@ func (txn *Transaction) drainable() bool {
 	return s.retryable(s.pending.missing)
 }
 
-// drainParked runs drain, the drain of the parked queue that ends an apply,
-// and raises again every panic but the bound's. When the drain's scans reach
-// what the apply left of the bound, the drain keeps what it integrated and
-// parks the rest again without failing the apply, whose sender did not send
-// the parked items; the item that tripped waits for a drain with more of the
-// bound left, and a later apply tries the others (drainable).
+// drainParked runs drain and turns a trip of the bound into parked items,
+// since the apply's sender did not send them; other panics propagate.
 func drainParked(txn *Transaction, drain func(*Transaction)) {
 	s := txn.doc.store
 	defer func() {
@@ -990,9 +970,7 @@ func drainParked(txn *Transaction, drain func(*Transaction)) {
 				panic(r)
 			}
 			if s.pending != nil {
-				// Ready items the drain did not reach wait on nothing in
-				// missing; scanUntried brings them back. missing keeps what
-				// the others wait on.
+				// Ready items the drain did not reach wait on scanUntried, not missing.
 				missing := make(StateVector)
 				for _, item := range s.pending.items {
 					if client, parkedAt, future := itemFutureDep(item, s); future {

@@ -1336,16 +1336,10 @@ type Server struct {
 	// delete ranges (crdt.WithMaxPendingItems).
 	MaxPendingItems int
 
-	// MaxIntegrateScan, when positive, bounds the items the conflict scans of
-	// one peer update may pass (crdt.ApplyOptions.MaxIntegrateScan). Updates
-	// relayed from another node and state loaded from storage are not bounded,
-	// so every node applies in full what the first one kept, and drains a
-	// peer's items parked on this node without the bound. An update past the
-	// bound is answered as one the room did not
-	// fully apply, and the part that landed is broadcast; OnPeerUpdate's apply
-	// returns crdt.ErrIntegrateScanBudget, so a hook can close the peer.
-	// Choose it as crdt.ApplyOptions.MaxIntegrateScan describes. Zero sets no
-	// bound.
+	// MaxIntegrateScan bounds each peer update's conflict scans
+	// (crdt.ApplyOptions.MaxIntegrateScan) so one peer cannot hold a room's
+	// lock for seconds; relayed and stored updates stay unbounded so every
+	// node keeps the same part. Zero sets no bound.
 	MaxIntegrateScan int
 
 	// HandshakeTimeout caps how long a peer may stay connected without sending
