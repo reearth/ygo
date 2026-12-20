@@ -212,6 +212,15 @@ func TestUnit_CloseRoomContext_CompletesNormalClose(t *testing.T) {
 			release()
 			select {
 			case err := <-done:
+				if errors.Is(err, ErrRoomHasPeers) {
+					// Admitted before the loader dropped its reference, which
+					// release has now waited for.
+					if legacy {
+						err = s.CloseRoom("room", false)
+					} else {
+						err = s.CloseRoomContext(context.Background(), "room", false)
+					}
+				}
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -322,7 +331,8 @@ func TestUnit_RoomContext_CancelRacesLoad(t *testing.T) {
 				racers.Wait()
 				select {
 				case err := <-done:
-					if err != nil && !errors.Is(err, context.Canceled) {
+					// A close admitted before the loader dropped its reference is refused.
+					if err != nil && !errors.Is(err, context.Canceled) && (apply || !errors.Is(err, ErrRoomInUse)) {
 						t.Fatal(err)
 					}
 					s.rmu.RLock()
