@@ -1,40 +1,66 @@
 package crdt
 
-import "testing"
+import (
+	"strings"
+	"testing"
 
-// drainTrippingAt runs drainParked on doc in a remote transaction whose scans
-// have left of the bound, with a drain that trips at once with tripLeft.
-func drainTrippingAt(doc *Doc, left, tripLeft uint32, drain func(*Transaction)) {
-	doc.Transact(func(txn *Transaction) {
-		txn.Local = false
-		txn.scanBounded, txn.scanLeft = true, left
-		drainParked(txn, func(txn *Transaction) {
-			if drain != nil {
-				drain(txn)
-			}
-			panic(integrateScanBudgetExceeded{left: tripLeft})
-		})
-	})
+	"github.com/reearth/ygo/encoding"
+)
+
+// tripChar is one character of client at clock, typed after origin.
+type tripChar struct {
+	client ClientID
+	clock  uint64
+	origin ID
+	s      string
 }
 
-// A drain that begins with none of the bound left keeps the queue's record of
-// what its tripped item needs; one that begins with some records its own trip.
-func TestUnit_IntegrateScan_DrainWithNothingLeftKeepsTheTripRecord(t *testing.T) {
-	for _, tc := range []struct {
-		name           string
-		left, tripLeft uint32
-		want           uint32
-	}{
-		{"nothing left", 0, 0, 7},
-		{"some left", 5, 3, 3},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			doc := New()
-			doc.store.pending = &pendingUpdate{missing: StateVector{}, tripped: true, scanLeft: 7}
-			drainTrippingAt(doc, tc.left, tc.tripLeft, nil)
-			p := doc.store.pending
-			if p == nil || !p.tripped || p.scanLeft != tc.want {
-				t.Fatalf("pending = %+v, want tripped with scanLeft %d", p, tc.want)
+// tripCharsUpdate encodes chars as a V1 update, one group per character, in order.
+func tripCharsUpdate(chars ...tripChar) []byte {
+	enc := encoding.NewEncoder()
+	enc.WriteVarUint(uint64(len(chars)))
+	for _, c := range chars {
+		enc.WriteVarUint(1)
+		enc.WriteVarUint(uint64(c.client))
+		enc.WriteVarUint(c.clock)
+		enc.WriteUint8(wireString | flagHasOrigin)
+		enc.WriteVarUint(uint64(c.origin.Client))
+		enc.WriteVarUint(c.origin.Clock)
+		enc.WriteVarString(c.s)
+	}
+	enc.WriteVarUint(0)
+	return append([]byte(nil), enc.Bytes()...)
+}
+
+// A parked item that fits the bound integrates on a later bounded apply, even
+// when the apply that filled its gap left its drain none of the bound.
+func TestUnit_IntegrateScan_ItemReadiedByATrippedApplyIntegratesLater(t *testing.T) {
+	const l, bound = 200, 100
+	state := EncodeStateAsUpdateV1(chainedList(t, l), nil)
+	fits := tripCharsUpdate(tripChar{20, 1, ID{5, 95}, "y"}) // waits on client 20's clock 0; scans about 10
+	tooBig := originAtTheStartFrom(1, 1)                     // waits on client 9's clock 0; scans 199
+	fillsGapThenTrips := tripCharsUpdate(
+		tripChar{20, 0, ID{6, 99}, "g"}, // fills the first item's gap
+		tripChar{7, 0, ID{5, 0}, "z"},   // scans 199
+	)
+	for _, form := range applyForms {
+		t.Run(form.name, func(t *testing.T) {
+			doc := boundTo(t, state, bound)
+			for _, u := range [][]byte{fits, tooBig, editFrom(9)} {
+				if err := form.apply(doc, u, fromAClient); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := form.apply(doc, fillsGapThenTrips, fromAClient); err == nil {
+				t.Fatal("the apply that fills the gap passes the bound, want ErrIntegrateScanBudget")
+			}
+			for i := range 3 {
+				if err := form.apply(doc, editFrom(ClientID(100+i)), fromAClient); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !strings.Contains(doc.GetText("t").ToString(), "y") {
+				t.Fatalf("the item that fits the bound is still parked with %d others", len(doc.store.pending.items)-1)
 			}
 		})
 	}
@@ -45,7 +71,14 @@ func TestUnit_IntegrateScan_DrainWithNothingLeftKeepsTheTripRecord(t *testing.T)
 func TestUnit_IntegrateScan_DrainTripWithNoQueue(t *testing.T) {
 	doc := New()
 	doc.store.pending = &pendingUpdate{missing: StateVector{}}
-	drainTrippingAt(doc, 4, 2, func(txn *Transaction) { txn.doc.store.pending = nil })
+	doc.Transact(func(txn *Transaction) {
+		txn.Local = false
+		txn.scanBounded, txn.scanLeft = true, 4
+		drainParked(txn, func(txn *Transaction) {
+			txn.doc.store.pending = nil
+			panic(integrateScanBudgetExceeded{left: 2})
+		})
+	})
 	if doc.store.pending != nil {
 		t.Fatalf("pending = %+v, want none", doc.store.pending)
 	}

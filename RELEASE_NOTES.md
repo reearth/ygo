@@ -17,10 +17,12 @@ a 40,000-item text, 11.5 s for 50 KB. Yjs and yrs have the same cost. Set
 update past it stops partway: the room keeps and broadcasts what landed,
 answers the sender as for an update it did not fully apply, and the same
 update sent again carries on from there. Updates relayed from other nodes and
-state loaded from storage are never bounded. **Choose the bound above the
-scan any honest edit needs**, roughly the item count of the longest list or
-text an edit lands in: an item whose own scan passes it is refused on every
-send, and the sender's later edits wait behind it. `OnPeerUpdate`'s `apply`
+state loaded from storage are never bounded. **The bound sums over every
+item of one update**, a reconnecting client's offline edits included, so set
+it well above what an honest update scans: an item whose own scan passes it is
+refused on every send, and the sender's later edits wait behind it. **Not
+covered yet:** a peer's items parked behind a gap drain without the bound when
+a relayed or stored update fills the gap. `OnPeerUpdate`'s `apply`
 returns `crdt.ErrIntegrateScanBudget` for such an update, so a hook can close
 the peer.
 

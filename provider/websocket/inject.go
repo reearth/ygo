@@ -275,8 +275,8 @@ func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte
 // fn returns. The doc state will drift from live peers in the same
 // way an unapplied BroadcastUpdate does.
 //
-// ctx bounds the wait for an existing room's load.
-// It does not interrupt a new room's persistence load or a running callback.
+// ctx bounds the wait for a room another caller is loading.
+// It does not cancel that load or a running callback.
 // Once fn commits, persistence and broadcast complete even if ctx is cancelled.
 //
 // IMPORTANT: if fn calls doc.Transact directly (bypassing the supplied

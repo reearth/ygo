@@ -78,11 +78,12 @@ type ApplyOptions struct {
 	// the apply left of the bound parks the rest without failing the apply;
 	// a later apply with more of its bound left, or none, tries them again.
 	//
-	// Set it above the scan any honest edit needs, roughly the item count of
-	// the longest list or text an edit lands in: an item whose own scan passes
-	// it is refused on every send, and the sender's later items park behind it
-	// until an apply with no bound, such as a relay from another node,
-	// delivers it.
+	// The bound sums over every item of one apply, such as a reconnecting
+	// client's offline edits, so set it well above what an honest update
+	// scans: an item whose own scan passes it is refused on every send, and
+	// the sender's later items park behind it until an apply with no bound,
+	// such as a relay from another node, delivers it. Items parked before an
+	// apply with no bound fills their gap drain without a bound.
 	MaxIntegrateScan int
 }
 
@@ -980,12 +981,6 @@ func (txn *Transaction) drainable() bool {
 // (drainable).
 func drainParked(txn *Transaction, drain func(*Transaction)) {
 	s := txn.doc.store
-	// A drain that begins with none of the bound left can integrate nothing
-	// that scans, so its trip says nothing new about what the queue needs.
-	keep, kept := txn.scanBounded && txn.scanLeft == 0 && s.pending != nil && s.pending.tripped, uint32(0)
-	if keep {
-		kept = s.pending.scanLeft
-	}
 	defer func() {
 		r := recover()
 		if r == nil {
@@ -1007,11 +1002,7 @@ func drainParked(txn *Transaction, drain func(*Transaction)) {
 					mergePendingMissing(missing, item.ID.Client, s.NextClock(item.ID.Client))
 				}
 			}
-			left := trip.left
-			if keep {
-				left = kept
-			}
-			s.pending.missing, s.pending.tripped, s.pending.scanLeft = missing, true, left
+			s.pending.missing, s.pending.tripped, s.pending.scanLeft = missing, true, trip.left
 		}
 		if len(s.pendingDs.clients) > 0 {
 			retryPendingDs(txn)
