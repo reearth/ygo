@@ -1886,7 +1886,9 @@ func (s *Server) getOrCreateRoomFor(ctx context.Context, name string, join bool)
 		case <-ctx.Done():
 		}
 		if err := ctx.Err(); err != nil {
-			s.releaseInflight(r)
+			if s.release(r, join) {
+				s.reapAsync(name, r)
+			}
 			return nil, false, err
 		}
 	}

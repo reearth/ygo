@@ -3,6 +3,7 @@ package websocket
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,32 @@ type roomWaitContext struct {
 func (c *roomWaitContext) Done() <-chan struct{} {
 	c.once.Do(func() { close(c.waiting) })
 	return c.Context.Done()
+}
+
+// expiringContext reports DeadlineExceeded only once the test expires it.
+type expiringContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+	done    chan struct{}
+	expired atomic.Bool
+}
+
+func (c *expiringContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.done
+}
+
+func (c *expiringContext) Err() error {
+	if c.expired.Load() {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (c *expiringContext) expire() {
+	c.expired.Store(true)
+	close(c.done)
 }
 
 // loadingContextRoom holds the real loader until the test releases persistence.
@@ -43,7 +70,8 @@ func loadingContextRoom(t *testing.T) (*Server, *room, func()) {
 		t.Fatal("loader did not enter persistence")
 	}
 	var once sync.Once
-	release := func() { once.Do(func() { a.release("room") }) }
+	// Wait for the loader to drop its reference: a force close refuses while it holds one.
+	release := func() { once.Do(func() { a.release("room") }); <-loaded }
 	t.Cleanup(func() {
 		release()
 		<-loaded
@@ -104,24 +132,28 @@ func TestUnit_CloseRoomContext_CancelsLoadingRoomWithoutClosing(t *testing.T) {
 			var unloaded atomic.Int32
 			s.OnUnloadDocument = func(context.Context, string) { unloaded.Add(1) }
 			base, cancel := context.WithCancel(context.Background())
-			want := context.Canceled
-			if deadline {
-				cancel()
-				base, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
-				want = context.DeadlineExceeded
-			}
 			defer cancel()
-			ctx := &roomWaitContext{Context: base, waiting: make(chan struct{})}
+			var (
+				ctx     context.Context
+				waiting chan struct{}
+				expire  = cancel
+				want    = context.Canceled
+			)
+			if deadline {
+				ec := &expiringContext{Context: base, waiting: make(chan struct{}), done: make(chan struct{})}
+				ctx, waiting, expire, want = ec, ec.waiting, ec.expire, context.DeadlineExceeded
+			} else {
+				wc := &roomWaitContext{Context: base, waiting: make(chan struct{})}
+				ctx, waiting = wc, wc.waiting
+			}
 			done := make(chan error, 1)
 			go func() { done <- s.CloseRoomContext(ctx, "room", true) }()
 			select {
-			case <-ctx.waiting:
+			case <-waiting:
 			case <-time.After(2 * time.Second):
 				t.Fatal("close did not select on cancellation")
 			}
-			if !deadline {
-				cancel()
-			}
+			expire()
 			select {
 			case err := <-done:
 				if !errors.Is(err, want) {
@@ -349,5 +381,65 @@ func TestUnit_Apply_CancellationWinsReadyLoad(t *testing.T) {
 	}
 	if err := s.CloseRoom("room", false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A join whose request is cancelled while the room loads must leave no join count behind.
+func TestUnit_ServeHTTP_CancelledJoinWaiterBalancesJoinCount(t *testing.T) {
+	s, rm, release := loadingContextRoom(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest("GET", "/room", nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	t.Logf("cancelled join status=%d body=%q", w.Code, w.Body.String())
+	rm.mu.Lock()
+	inflight, joining := rm.inflight, rm.joining
+	rm.mu.Unlock()
+	if inflight != 1 || joining != 0 {
+		t.Errorf("inflight=%d joining=%d, want 1 and 0", inflight, joining)
+	}
+	release()
+	if err := s.CloseRoom("room", false); err != nil {
+		t.Fatalf("close after a cancelled join: %v", err)
+	}
+}
+
+// evictOnDoneContext cancels from Done, after recording that the room's last peer left meanwhile.
+type evictOnDoneContext struct {
+	context.Context
+	cancel context.CancelFunc
+	rm     *room
+}
+
+func (c *evictOnDoneContext) Done() <-chan struct{} {
+	c.rm.mu.Lock()
+	c.rm.evictPending = true // what handToCaller sets when a peer leaves while a caller is inside
+	c.rm.mu.Unlock()
+	c.cancel()
+	return c.Context.Done()
+}
+
+// A cancelled waiter that is the last caller out must do the eager eviction it was handed.
+func TestUnit_Apply_CancelledLastWaiterReapsHandedEviction(t *testing.T) {
+	s := NewServer()
+	if err := s.Apply(context.Background(), "room", func(*crdt.Doc, func(func(*crdt.Transaction))) {}); !errors.Is(err, ErrNoChanges) {
+		t.Fatal(err)
+	}
+	s.rmu.RLock()
+	rm := s.rooms["room"]
+	s.rmu.RUnlock()
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := &evictOnDoneContext{Context: base, cancel: cancel, rm: rm}
+	if err := s.Apply(ctx, "room", func(*crdt.Doc, func(func(*crdt.Transaction))) {}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Apply = %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for s.GetDoc("room") != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("room handed for eviction stayed resident")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
