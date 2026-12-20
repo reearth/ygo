@@ -21,10 +21,11 @@ state loaded from storage are never bounded. **The bound sums over every
 item of one update**, a reconnecting client's offline edits included, so set
 it well above what an honest update scans: an item whose own scan passes it is
 refused on every send, and the sender's later edits wait behind it. **Not
-covered yet:** a peer's items parked behind a gap drain without the bound when
-a relayed or stored update fills the gap. `OnPeerUpdate`'s `apply`
-returns `crdt.ErrIntegrateScanBudget` for such an update, so a hook can close
-the peer.
+covered yet:** any apply without the bound, such as a relayed or stored update,
+drains a peer's parked items without it, whichever update filled their gap.
+`OnPeerUpdate`'s `apply` returns `crdt.ErrIntegrateScanBudget` when the
+update's own items pass the bound, so a hook can close the peer; a drain of
+parked items that passes it leaves them parked and the apply succeeds.
 
 **Cancelling a wait for a room that is loading.** `Server.CloseRoomContext`
 is `CloseRoom` with a context. `Apply` and a WebSocket upgrade now stop
