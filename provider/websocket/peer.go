@@ -265,10 +265,10 @@ func (p *peer) handleMessage(data []byte) {
 // room already holds everything in it and 0 otherwise, which is how
 // @hocuspocus/server answers when the update decodes. Two differences: (1) an
 // update the room does not fully apply (ApplyUpdateV1 fails: its V1 bytes do
-// not decode, or it overflows MaxPendingItems) is answered 0, where
-// @hocuspocus/server answers 1, since Yjs has no pending cap and y-protocols
-// swallows the decode error; 1 would tell the client the room holds an edit it
-// does not. Whatever part of such an update did integrate is still broadcast,
+// not decode, it overflows MaxPendingItems, or it passes MaxIntegrateScan) is
+// answered 0, where @hocuspocus/server answers 1, since Yjs has no pending cap
+// and y-protocols swallows the decode error; 1 would tell the client the room
+// holds an edit it does not. Whatever part of such an update did integrate is still broadcast,
 // on either framing. (2) A read-only peer's SyncStep2 whose update does not
 // decode is answered 0, where @hocuspocus/server closes with 4403, which would
 // stop @hocuspocus/provider from reconnecting. A sync message whose own framing
@@ -299,7 +299,7 @@ var errRoomClosed = errors.New("ygo/websocket: room closed")
 
 // applyToRoom applies update to the room's document and reports whether the
 // room already held all of it. ApplyUpdateV1 integrates item by item, so an
-// update that overflows MaxPendingItems can leave part of itself in the room;
+// update that passes MaxIntegrateScan can leave part of itself in the room;
 // when it fails, applyToRoom broadcasts that part, and only that part, to the
 // room's other peers.
 func (p *peer) applyToRoom(update []byte) (bool, error) {
@@ -316,7 +316,8 @@ func (p *peer) applyToRoom(update []byte) (bool, error) {
 		rm.applying--
 		rm.mu.Unlock()
 	}()
-	landed, held, err := crdt.ApplyUpdateV1Held(p.room.doc, update, p)
+	opts := crdt.ApplyOptions{MaxIntegrateScan: p.server.MaxIntegrateScan}
+	landed, held, err := crdt.ApplyUpdateV1With(p.room.doc, update, p, opts)
 	if err != nil && landed != nil {
 		p.broadcastSync(ygsync.EncodeUpdate(landed))
 	}
