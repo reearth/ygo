@@ -34,6 +34,10 @@ type StructStore struct {
 	// it. scanBlockedMin is its least value.
 	scanBlocked    map[*Item]uint32
 	scanBlockedMin uint32
+	// typesCollected counts the nested types the GC collected; a change since
+	// scanBlockedSeen may let a scan-blocked item resolve without its scan.
+	typesCollected  uint64
+	scanBlockedSeen uint64
 	// scanUntried is set when a drain stopped at the scan bound before trying
 	// every parked item, so some may be ready with nothing in missing.
 	scanUntried bool
@@ -476,8 +480,9 @@ func (s *StructStore) IterateFrom(sv StateVector, fn func(*Item)) {
 }
 
 // refreshScanBlocked drops scanBlocked once nothing is parked and recomputes
-// scanBlockedMin.
+// scanBlockedMin, after a drain has seen every collection so far.
 func (s *StructStore) refreshScanBlocked() {
+	s.scanBlockedSeen = s.typesCollected
 	if s.pending == nil {
 		s.scanBlocked, s.scanBlockedMin = nil, 0
 		return

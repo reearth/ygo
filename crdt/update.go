@@ -953,7 +953,7 @@ func (txn *Transaction) drainable() bool {
 	if s.pending == nil {
 		return false
 	}
-	if s.scanUntried || len(s.scanBlocked) > 0 && (!txn.scanBounded || txn.scanLeft > s.scanBlockedMin) {
+	if s.scanUntried || len(s.scanBlocked) > 0 && (!txn.scanBounded || txn.scanLeft > s.scanBlockedMin || s.typesCollected != s.scanBlockedSeen) {
 		return true
 	}
 	return s.retryable(s.pending.missing)

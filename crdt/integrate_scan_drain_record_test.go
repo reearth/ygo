@@ -156,6 +156,55 @@ func TestUnit_IntegrateScan_DrainDropsAnItemAResendCovered(t *testing.T) {
 	}
 }
 
+// A parked item the bound stopped resolves on a later same-bound apply once
+// the GC collects its parent, though no clock it waits on advances.
+func TestUnit_IntegrateScan_ItemWhoseParentIsCollectedResolves(t *testing.T) {
+	const l, bound = 200, 100
+	a, b := New(WithClientID(5)), New(WithClientID(6))
+	am := a.GetMap("m")
+	a.Transact(func(txn *Transaction) { am.Set(txn, "k", NewTextPrelim()) })
+	if err := ApplyUpdateV1(b, EncodeStateAsUpdateV1(a, nil), nil); err != nil {
+		t.Fatal(err)
+	}
+	nested := func(d *Doc) *YText { v, _ := d.GetMap("m").Get("k"); return v.(*YText) }
+	for i := range l {
+		from, to := a, b
+		if i%2 == 1 {
+			from, to = b, a
+		}
+		sv := to.StateVector()
+		text := nested(from)
+		from.Transact(func(txn *Transaction) { text.Insert(txn, text.Len(), "c", nil) })
+		if err := ApplyUpdateV1(to, EncodeStateAsUpdateV1(from, sv), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := EncodeStateAsUpdateV1(a, nil)
+	sv := a.StateVector()
+	a.Transact(func(txn *Transaction) { am.Delete(txn, "k") })
+	deleteParent := EncodeStateAsUpdateV1(a, sv)
+
+	for _, form := range applyForms {
+		t.Run(form.name, func(t *testing.T) {
+			doc := boundTo(t, state, bound)
+			for _, u := range [][]byte{
+				tripCharsUpdate(tripChar{9, 1, ID{5, 1}, "x"}),  // waits on client 9's clock 0; scans 199
+				tripCharsUpdate(tripChar{9, 0, ID{6, 99}, "q"}), // readies it; the drain trips
+				editFrom(100), // tries it again: still too big
+				deleteParent,  // the GC collects its parent
+				editFrom(101),
+			} {
+				if err := form.apply(doc, u, fromAClient); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if p := doc.store.pending; p != nil {
+				t.Fatalf("%d items still parked, want none", len(p.items))
+			}
+		})
+	}
+}
+
 // A drain that trips with no queue left to park records nothing and does not
 // panic.
 func TestUnit_IntegrateScan_DrainTripWithNoQueue(t *testing.T) {
