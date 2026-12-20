@@ -15,8 +15,11 @@ a 40,000-item text, 11.5 s for 50 KB. Yjs and yrs have the same cost. Set
 `Server.MaxIntegrateScan` (or pass `crdt.ApplyOptions{MaxIntegrateScan: n}` to
 `ApplyUpdateV1With`) to bound the items one peer update's scans may pass. An
 update past it stops partway: the room keeps and broadcasts what landed,
-answers the sender as for an update it did not fully apply, and the same
-update sent again carries on from there. Updates relayed from other nodes and
+answers the sender as for an update it did not fully apply, and sends it a
+SyncStep1, so its client answers with the rest without a reconnect. Each answer
+lands one bound more, and the lock is free between answers. One SyncStep1 at a
+time is outstanding per peer, and a trip that landed nothing asks for nothing.
+Updates relayed from other nodes and
 state loaded from storage are never bounded. **The bound sums over every
 item of one update**, a reconnecting client's offline edits included, so set
 it well above what an honest update scans: an item whose own scan passes it is
