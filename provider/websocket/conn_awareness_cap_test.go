@@ -451,8 +451,13 @@ func TestConnAwarenessCap_PurgeCannotOpenTheGate(t *testing.T) {
 	// purged, so each one counted here proves the sweep ran mid-stream.
 	var revived atomic.Int64
 	rm.awareness.OnChange(func(e awareness.ChangeEvent) {
-		if l := int64(len(rm.awareness.GetStates())); l > maxLive.Load() {
-			maxLive.Store(l)
+		// Apply and expiry fire observers concurrently, so raise the peak by CAS.
+		l := int64(len(rm.awareness.GetStates()))
+		for {
+			cur := maxLive.Load()
+			if l <= cur || maxLive.CompareAndSwap(cur, l) {
+				break
+			}
 		}
 		for _, id := range e.Added {
 			if id >= base && id < base+n {
