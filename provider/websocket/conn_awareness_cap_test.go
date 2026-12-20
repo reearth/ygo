@@ -483,9 +483,8 @@ func TestConnAwarenessCap_PurgeCannotOpenTheGate(t *testing.T) {
 		}
 	}
 
-	// Removals are never capped, so once one lands every stale frame sent
-	// before it has been judged. Each is a fresh tombstone that outlives the
-	// purge grace, so the sweep cannot hide them all.
+	// Uncapped removals of fresh IDs, each outliving the purge grace: the first
+	// one seen means every stale frame sent before it has been judged.
 	for id := base + n; ; id++ {
 		require.Less(t, id, base+n+1000, "connection never processed an ordering frame")
 		sendAwFrame(t, conn, awFrame(nullEntry(id, 1)))
