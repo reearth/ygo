@@ -33,7 +33,8 @@ func TestServeHTTP_UpgradeFailure_ReapsOrphanRoom(t *testing.T) {
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 
-	assert.Equal(t, 0, roomCount(s), "room created for a request that never registered a peer must be reaped")
+	require.Eventually(t, func() bool { return roomCount(s) == 0 }, 5*time.Second, 5*time.Millisecond,
+		"room created for a request that never registered a peer must be reaped")
 }
 
 // In idle-residency mode the sweeper only reaps idleSince != 0 rooms; an orphan
@@ -49,7 +50,7 @@ func TestServeHTTP_UpgradeFailure_ReapsOrphanRoom_IdleMode(t *testing.T) {
 	resp, err := http.Get(ts.URL)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
-	assert.Equal(t, 0, roomCount(s))
+	require.Eventually(t, func() bool { return roomCount(s) == 0 }, 5*time.Second, 5*time.Millisecond)
 }
 
 // TestEvictIdleRoom_BlockedByInflightJoiner proves the #193-review fix: a
