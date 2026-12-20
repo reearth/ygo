@@ -41,7 +41,7 @@ var ErrInvalidUpdate = errors.New("crdt: invalid update")
 
 // ErrIntegrateScanBudget, wrapping ErrInvalidUpdate, reports an apply that
 // stopped partway at ApplyOptions.MaxIntegrateScan, keeping what it integrated.
-var ErrIntegrateScanBudget = fmt.Errorf("%w: its conflict scans pass the document's bound", ErrInvalidUpdate)
+var ErrIntegrateScanBudget = fmt.Errorf("%w: its conflict scans pass the apply's bound", ErrInvalidUpdate)
 
 // integrateScanBudgetExceeded is Item.integrate's panic at the bound; item
 // needs more than left, what the bound left its scan.
@@ -73,7 +73,8 @@ type ApplyOptions struct {
 	// ErrIntegrateScanBudget, keeping what it integrated; a parked-queue drain
 	// past it parks the rest and the apply succeeds. Set it well above what an
 	// honest update scans: an item whose own scan passes it is refused on
-	// every send until an apply with no bound delivers it.
+	// every send until an apply with no bound delivers it. An apply with no
+	// bound drains parked items with no bound either.
 	MaxIntegrateScan int
 }
 

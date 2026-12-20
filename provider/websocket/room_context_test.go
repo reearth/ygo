@@ -402,7 +402,6 @@ func TestUnit_ServeHTTP_CancelledJoinWaiterBalancesJoinCount(t *testing.T) {
 	req := httptest.NewRequest("GET", "/room", nil).WithContext(ctx)
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, req)
-	t.Logf("cancelled join status=%d body=%q", w.Code, w.Body.String())
 	rm.mu.Lock()
 	inflight, joining := rm.inflight, rm.joining
 	rm.mu.Unlock()

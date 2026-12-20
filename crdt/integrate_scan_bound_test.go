@@ -414,8 +414,8 @@ func TestADrainRaisesAPanicThatIsNotTheBounds(t *testing.T) {
 	}
 }
 
-// A document applies an update with no bound as one without a budget does,
-// when its budget sets no bound for the origin, and a bound that never trips
+// An apply with no bound applies an update as ApplyUpdateV1 does, and a bound
+// that never trips
 // places every item where no bound does.
 func TestAnApplyWithNoBoundIsAsWithoutABudget(t *testing.T) {
 	const l, n = 200, 20

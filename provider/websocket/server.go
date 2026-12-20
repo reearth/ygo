@@ -1339,7 +1339,9 @@ type Server struct {
 	// MaxIntegrateScan bounds each peer update's conflict scans
 	// (crdt.ApplyOptions.MaxIntegrateScan) so one peer cannot hold a room's
 	// lock for seconds; relayed and stored updates stay unbounded so every
-	// node keeps the same part. Zero sets no bound.
+	// node keeps the same part, and they drain the peer's parked items with no
+	// bound. A peer whose update passes it is sent a SyncStep1 for the rest.
+	// Zero or negative sets no bound.
 	MaxIntegrateScan int
 
 	// HandshakeTimeout caps how long a peer may stay connected without sending
