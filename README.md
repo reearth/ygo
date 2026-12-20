@@ -628,6 +628,12 @@ server.Authorize = func(r *http.Request) (ygws.ConnectionConfig, bool) {
 }
 ```
 
+To keep a read-only peer's presence, also set `ConnectionConfig.AwarenessWhileReadOnly` (v1.64.0). It applies only while `ReadOnly` is set: the peer's awareness updates are then applied and relayed as a read-write peer's are, under the same caps, so a viewer's cursor reaches the other peers, while its sync updates are still dropped and answered as [Hocuspocus sync status](#hocuspocus-sync-status) says for a read-only connection. A read-only connection to Hocuspocus shares awareness the same way. Like a read-write peer, such a viewer can also update or remove the presence of another connection's awareness clients. `OnTokenAuth` and `OnTokenAuthContext` can set it too: the `ConnectionConfig` they return replaces the one `Authorize` gave, so a token answer without it turns it off.
+
+```go
+return ygws.ConnectionConfig{ReadOnly: !isEditor(r), AwarenessWhileReadOnly: true}, true
+```
+
 `ConnectionConfig.Identity` (v1.56.0) attaches whatever names the connection's user, a user ID or a session. ygo never reads it; `Server.OnPeerUpdate` receives it as `PeerUpdateInfo.Identity` with each update that connection sends, so the hook can tell which authenticated connection a frame arrived on:
 
 ```go
@@ -650,7 +656,7 @@ server.OnPeerUpdate = func(info ygws.PeerUpdateInfo, apply func() error) error {
 
 **`Identity` names the connection that transmitted the update, not the author of the items inside it.** A reconnecting client answers sync step-1 with a step-2 carrying everything it holds, including items other users authored, and that frame reaches the hook under the reconnecting connection's identity. Treat it as "this connection sent these bytes" — for per-item authorship, read the client IDs in `info.Update`, which are the CRDT's own and are not an authenticated identity either.
 
-Two more limits worth knowing. `OnPeerUpdate` fires only for peers connected to this node: updates relayed in from other cluster nodes, and `Server.Apply`, bypass the hook and carry no identity, so what a single node records is not the whole document's history. And an in-band token accepted by `Server.OnTokenAuth` (or `Server.OnTokenAuthContext`) replaces the connection's `ConnectionConfig` whole — its `Identity`, and also its `ReadOnly`, which reverts to false unless the hook sets it.
+Two more limits worth knowing. `OnPeerUpdate` fires only for peers connected to this node: updates relayed in from other cluster nodes, and `Server.Apply`, bypass the hook and carry no identity, so what a single node records is not the whole document's history. And an in-band token accepted by `Server.OnTokenAuth` (or `Server.OnTokenAuthContext`) replaces the connection's `ConnectionConfig` whole — its `Identity`, and also its `ReadOnly` and `AwarenessWhileReadOnly`, which revert to false unless the hook sets them.
 
 ### Graceful shutdown
 
