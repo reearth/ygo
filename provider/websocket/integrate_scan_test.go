@@ -5,11 +5,13 @@ import (
 	"testing"
 	"time"
 
+	gws "github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/reearth/ygo/cluster"
 	"github.com/reearth/ygo/crdt"
+	"github.com/reearth/ygo/encoding"
 	ygws "github.com/reearth/ygo/provider/websocket"
 	ygsync "github.com/reearth/ygo/sync"
 )
@@ -99,4 +101,117 @@ func TestInteg_MaxIntegrateScan_BoundsPeersNotTheRelay(t *testing.T) {
 	assert.Equal(t, full, roomText(open))
 	assert.Eventually(t, func() bool { return roomText(bounded) == full }, 5*time.Second, 5*time.Millisecond,
 		"the relay brings the rest to the bounded node unbounded")
+}
+
+// untilPong sends a Ping and reads frames until its Pong, returning every
+// SyncStatus flag and every SyncStep1 on the way, in order.
+func untilPong(t *testing.T, conn *gws.Conn, room string) (statuses []uint64, step1s [][]byte) {
+	t.Helper()
+	hpSend(t, conn, room, tagPing, nil)
+	for {
+		tag, body, err := hpRead(conn, room, 2*time.Second)
+		require.NoError(t, err)
+		switch tag {
+		case tagPong:
+			return statuses, step1s
+		case tagSyncStatus:
+			flag, err := encoding.NewDecoder(body).ReadVarUint()
+			require.NoError(t, err)
+			statuses = append(statuses, flag)
+		case tagSync:
+			if sub, _, err := ygsync.ReadSyncMessage(body); err == nil && sub == ygsync.MsgSyncStep1 {
+				step1s = append(step1s, body)
+			}
+		}
+	}
+}
+
+// A peer whose update passes the bound is sent a SyncStep1, so its client
+// answers with the rest and each answer lands one bound more, without a
+// reconnect.
+func TestInteg_MaxIntegrateScan_TripAsksThePeerForTheRest(t *testing.T) {
+	const l, n = 200, 4
+	state := crdt.EncodeStateAsUpdateV1(unmergedText(t, l), nil)
+	update := scanningUpdate(t, n)
+	client := crdt.New()
+	require.NoError(t, crdt.ApplyUpdateV1(client, state, nil))
+	require.NoError(t, crdt.ApplyUpdateV1(client, update, nil))
+
+	srv, ts := hocuspocusServer(t, func(srv *ygws.Server) { srv.MaxIntegrateScan = 3 * l / 2 })
+	conn := hpDial(t, ts, "room", false, crdt.New())
+	hpSend(t, conn, "room", tagSync, ygsync.EncodeUpdate(state))
+	statuses, step1s := untilPong(t, conn, "room")
+	require.Equal(t, []uint64{1}, statuses)
+	require.Empty(t, step1s, "an apply within the bound asks for nothing")
+
+	hpSend(t, conn, "room", tagSync, ygsync.EncodeUpdate(update))
+	statuses, step1s = untilPong(t, conn, "room")
+	require.Equal(t, []uint64{0}, statuses, "the update passes the bound")
+	require.Len(t, step1s, 1, "the server asks the peer for the rest")
+
+	for range n {
+		reply, err := ygsync.ApplySyncMessage(client, step1s[0], nil)
+		require.NoError(t, err)
+		hpSend(t, conn, "room", tagSync, reply)
+		statuses, step1s = untilPong(t, conn, "room")
+		if len(statuses) == 1 && statuses[0] == 1 {
+			break
+		}
+		require.Equal(t, []uint64{0}, statuses)
+		require.Len(t, step1s, 1, "each answer that lands part of the rest asks for more")
+	}
+	require.Equal(t, []uint64{1}, statuses, "the answers deliver the whole update")
+	require.Empty(t, step1s)
+	assert.Equal(t, client.GetText("t").ToString(), srv.GetDoc("room").GetText("t").ToString())
+}
+
+// The server waits for the peer's answer before it asks again, so updates
+// sent meanwhile do not each draw a SyncStep1.
+func TestInteg_MaxIntegrateScan_OneQuestionAtATime(t *testing.T) {
+	const l, n = 200, 4
+	state := crdt.EncodeStateAsUpdateV1(unmergedText(t, l), nil)
+	update := scanningUpdate(t, n)
+	client := crdt.New()
+	require.NoError(t, crdt.ApplyUpdateV1(client, state, nil))
+	require.NoError(t, crdt.ApplyUpdateV1(client, update, nil))
+
+	_, ts := hocuspocusServer(t, func(srv *ygws.Server) { srv.MaxIntegrateScan = 3 * l / 2 })
+	conn := hpDial(t, ts, "room", false, crdt.New())
+	hpSend(t, conn, "room", tagSync, ygsync.EncodeUpdate(state))
+	_, _ = untilPong(t, conn, "room")
+
+	hpSend(t, conn, "room", tagSync, ygsync.EncodeUpdate(update))
+	_, first := untilPong(t, conn, "room")
+	require.Len(t, first, 1)
+	hpSend(t, conn, "room", tagSync, ygsync.EncodeUpdate(update))
+	statuses, step1s := untilPong(t, conn, "room")
+	require.Equal(t, []uint64{0}, statuses, "the resend lands one bound more")
+	require.Empty(t, step1s, "the first question is still unanswered")
+
+	reply, err := ygsync.ApplySyncMessage(client, first[0], nil)
+	require.NoError(t, err)
+	hpSend(t, conn, "room", tagSync, reply)
+	statuses, step1s = untilPong(t, conn, "room")
+	require.Equal(t, []uint64{0}, statuses)
+	require.Len(t, step1s, 1, "the answer frees the server to ask again")
+}
+
+// A trip that lands nothing asks for nothing, since the same scan would trip
+// again on the answer.
+func TestInteg_MaxIntegrateScan_TripLandingNothingAsksNothing(t *testing.T) {
+	const l, n = 200, 4
+	state := crdt.EncodeStateAsUpdateV1(unmergedText(t, l), nil)
+	update := scanningUpdate(t, n)
+
+	srv, ts := hocuspocusServer(t, func(srv *ygws.Server) { srv.MaxIntegrateScan = l / 2 })
+	conn := hpDial(t, ts, "room", false, crdt.New())
+	hpSend(t, conn, "room", tagSync, ygsync.EncodeUpdate(state))
+	_, _ = untilPong(t, conn, "room")
+	before := srv.GetDoc("room").StateVector()
+
+	hpSend(t, conn, "room", tagSync, ygsync.EncodeUpdate(update))
+	statuses, step1s := untilPong(t, conn, "room")
+	require.Equal(t, []uint64{0}, statuses, "no item's own scan fits the bound")
+	require.Equal(t, before, srv.GetDoc("room").StateVector(), "nothing landed")
+	assert.Empty(t, step1s)
 }
