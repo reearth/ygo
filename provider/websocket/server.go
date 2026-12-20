@@ -1336,6 +1336,15 @@ type Server struct {
 	// delete ranges (crdt.WithMaxPendingItems).
 	MaxPendingItems int
 
+	// MaxIntegrateScan bounds each peer update's conflict scans
+	// (crdt.ApplyOptions.MaxIntegrateScan) so one peer cannot hold a room's
+	// lock for seconds; relayed and stored updates stay unbounded so every
+	// node keeps the same part, and they drain the peer's parked items with no
+	// bound. A peer whose update passes it, once part of the update landed, is
+	// sent a SyncStep1 for the rest.
+	// Zero or negative sets no bound.
+	MaxIntegrateScan int
+
 	// HandshakeTimeout caps how long a peer may stay connected without sending
 	// any message after the WebSocket upgrade completes. This is the first-line
 	// defense against slow-loris-style attacks where an attacker completes the
@@ -1880,8 +1889,17 @@ func (s *Server) getOrCreateRoomFor(ctx context.Context, name string, join bool)
 			}
 		}
 	} else {
-		// Someone else is (or was) loading this room; wait for the barrier.
-		<-r.ready
+		// Cancelling one waiter must not cancel the shared load.
+		select {
+		case <-r.ready:
+		case <-ctx.Done():
+		}
+		if err := ctx.Err(); err != nil {
+			if s.release(r, join) {
+				s.reapAsync(name, r)
+			}
+			return nil, false, err
+		}
 	}
 	if r.loadErr != nil {
 		return nil, false, r.loadErr

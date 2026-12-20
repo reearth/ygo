@@ -39,6 +39,17 @@ const (
 // ErrInvalidUpdate is returned when a binary update cannot be decoded.
 var ErrInvalidUpdate = errors.New("crdt: invalid update")
 
+// ErrIntegrateScanBudget, wrapping ErrInvalidUpdate, reports an apply that
+// stopped partway at ApplyOptions.MaxIntegrateScan, keeping what it integrated.
+var ErrIntegrateScanBudget = fmt.Errorf("%w: its conflict scans pass the apply's bound", ErrInvalidUpdate)
+
+// integrateScanBudgetExceeded is Item.integrate's panic at the bound; item
+// needs more than left, what the bound left its scan.
+type integrateScanBudgetExceeded struct {
+	left uint32
+	item *Item
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
 
 // EncodeStateAsUpdateV1 encodes the part of doc newer than sv as a V1 binary
@@ -51,6 +62,20 @@ func EncodeStateAsUpdateV1(doc *Doc, sv StateVector) []byte {
 
 func encodeStateAsUpdateV1Locked(doc *Doc, sv StateVector) []byte {
 	return withParked(doc, sv, encodeV1Locked(doc, sv, buildDeleteSet(doc.store)), encodeStructStoreV1, MergeUpdatesV1)
+}
+
+// ApplyOptions tunes one remote apply. The zero value applies as ApplyUpdateV1
+// and ApplyUpdateV2 do.
+type ApplyOptions struct {
+	// MaxIntegrateScan, when positive, bounds the items all of the apply's
+	// conflict scans may pass, since an item with an early left origin and no
+	// right origin scans to the list's end. Past it the apply stops with
+	// ErrIntegrateScanBudget, keeping what it integrated; a parked-queue drain
+	// past it parks the rest and the apply succeeds. Set it well above what an
+	// honest update scans: an item whose own scan passes it is refused on
+	// every send until an apply with no bound delivers it. An apply with no
+	// bound drains parked items with no bound either.
+	MaxIntegrateScan int
 }
 
 // ApplyUpdateV1 decodes and integrates a V1 binary update into doc.
@@ -80,9 +105,15 @@ func ApplyUpdateV1Landed(doc *Doc, update []byte, origin any) (landed []byte, er
 // peer that holds the same document needs none of it. It decides under the
 // lock the apply holds, so a concurrent apply cannot change the answer.
 func ApplyUpdateV1Held(doc *Doc, update []byte, origin any) (landed []byte, held bool, err error) {
+	return ApplyUpdateV1With(doc, update, origin, ApplyOptions{})
+}
+
+// ApplyUpdateV1With is ApplyUpdateV1Held with opts.
+func ApplyUpdateV1With(doc *Doc, update []byte, origin any, opts ApplyOptions) (landed []byte, held bool, err error) {
 	var failed *[]byte
 	doc.Transact(func(txn *Transaction) {
 		txn.Local = false // Yjs readUpdate: transact(..., local=false)
+		txn.boundScans(opts.MaxIntegrateScan)
 		if err = applyV1Txn(txn, update); err != nil {
 			// Encoded at commit, after the GC, as OnUpdate's update is. Only a
 			// failed apply allocates the slot, so a successful one stays free.
@@ -171,9 +202,15 @@ func withParked(doc *Doc, sv StateVector, state []byte,
 // left redundant, as in Yjs, with its own update and observer callbacks,
 // unless doc has WithFormatCleanup(false).
 func ApplyUpdateV2(doc *Doc, update []byte, origin any) error {
+	return ApplyUpdateV2With(doc, update, origin, ApplyOptions{})
+}
+
+// ApplyUpdateV2With is ApplyUpdateV2 with opts.
+func ApplyUpdateV2With(doc *Doc, update []byte, origin any, opts ApplyOptions) error {
 	var applyErr error
 	doc.Transact(func(txn *Transaction) {
 		txn.Local = false // Yjs readUpdate: transact(..., local=false)
+		txn.boundScans(opts.MaxIntegrateScan)
 		applyErr = applyV2Txn(txn, update)
 	}, origin)
 	return applyErr
@@ -580,7 +617,7 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	applying := false
 	defer func() {
 		if r := recover(); r != nil {
-			retErr = fmt.Errorf("%w: panic during item integration: %v", ErrInvalidUpdate, r)
+			retErr = recoveredApplyErr(r)
 		}
 		if applying {
 			retErr = drainAfterApply(txn, retErr)
@@ -657,7 +694,7 @@ func drainAfterApply(txn *Transaction, err error) (retErr error) {
 			retErr = fmt.Errorf("%w: panic during item integration: %v", ErrInvalidUpdate, r)
 		}
 	}()
-	drainPending(txn)
+	drainParked(txn, drainPending)
 	return retErr
 }
 
@@ -852,7 +889,7 @@ func drainPending(txn *Transaction) {
 	// Matches yrs' apply_update retry gate and Yjs JS's readUpdateV2
 	// recursion, but executed inline so everything integrated during
 	// this call surfaces in a single OnUpdate notification.
-	for txn.doc.store.pending != nil && txn.doc.store.retryable(txn.doc.store.pending.missing) {
+	for txn.drainable() {
 		items := txn.doc.store.pending.items
 		txn.doc.store.pending = nil
 
@@ -908,6 +945,63 @@ func unresolvedPending(store *StructStore, items []*Item, done []bool) ([]*Item,
 		}
 	}
 	return remaining, missing
+}
+
+// drainable reports whether txn's drain could integrate a parked item.
+func (txn *Transaction) drainable() bool {
+	s := txn.doc.store
+	if s.pending == nil {
+		return false
+	}
+	if s.scanUntried || len(s.scanBlocked) > 0 && (!txn.scanBounded || txn.scanLeft > s.scanBlockedMin || s.typesCollected != s.scanBlockedSeen) {
+		return true
+	}
+	return s.retryable(s.pending.missing)
+}
+
+// drainParked runs drain and turns a trip of the bound into parked items,
+// since the apply's sender did not send them; other panics propagate.
+func drainParked(txn *Transaction, drain func(*Transaction)) {
+	s := txn.doc.store
+	defer func() {
+		r := recover()
+		if r != nil {
+			trip, ok := r.(integrateScanBudgetExceeded)
+			if !ok {
+				panic(r)
+			}
+			if s.pending != nil {
+				// Ready items the drain did not reach wait on scanUntried, not missing.
+				missing := make(StateVector)
+				for _, item := range s.pending.items {
+					if client, parkedAt, future := itemFutureDep(item, s); future {
+						mergePendingMissing(missing, client, parkedAt)
+					} else if item.ID.Clock > s.NextClock(item.ID.Client) {
+						mergePendingMissing(missing, item.ID.Client, s.NextClock(item.ID.Client))
+					}
+				}
+				s.pending.missing = missing
+				if s.scanBlocked == nil {
+					s.scanBlocked = make(map[*Item]uint32)
+				}
+				s.scanBlocked[trip.item] = trip.left
+			}
+			if len(s.pendingDs.clients) > 0 {
+				retryPendingDs(txn)
+			}
+		}
+		s.scanUntried = r != nil && s.pending != nil
+		s.refreshScanBlocked()
+	}()
+	drain(txn)
+}
+
+// recoveredApplyErr is the error an apply returns for a panic it recovered.
+func recoveredApplyErr(r any) error {
+	if _, ok := r.(integrateScanBudgetExceeded); ok {
+		return ErrIntegrateScanBudget
+	}
+	return fmt.Errorf("%w: panic during item integration: %v", ErrInvalidUpdate, r)
 }
 
 func decodeItem(dec *encoding.Decoder, doc *Doc, client ClientID, clock uint64) (*Item, error) {
@@ -1711,6 +1805,11 @@ func tryIntegrate(txn *Transaction, item *Item) bool {
 		return true
 	}
 
+	// Only the scan waits for a bound big enough; the paths above resolve
+	// without one.
+	if need, blocked := store.scanBlocked[item]; blocked && txn.scanBounded && txn.scanLeft <= need {
+		return false
+	}
 	// A parked range may now overlap the store; integrate only its new suffix.
 	item.integrate(txn, int(existingEnd-item.ID.Clock))
 	return true

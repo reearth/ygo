@@ -1226,9 +1226,16 @@ func BenchmarkYText_InsertEmbedFormatted(b *testing.B) {
 // each item's conflict scan passes the whole list.
 func BenchmarkApplyUpdateV1_ConflictScan(b *testing.B) { benchConflictScan(b, 2_000, 200) }
 
+// BenchmarkApplyUpdateV1_ConflictScanBounded is
+// BenchmarkApplyUpdateV1_ConflictScan on a document whose bound never trips.
+func BenchmarkApplyUpdateV1_ConflictScanBounded(b *testing.B) {
+	benchConflictScan(b, 2_000, 200, 1<<30)
+}
+
 // benchConflictScan applies originAtTheStart(n) to a fresh copy of
-// chainedList(l) on each iteration; loading the copy is not timed.
-func benchConflictScan(b *testing.B, l, n int) {
+// chainedList(l) on each iteration, its scans bounded by bound when positive;
+// loading the copy is not timed.
+func benchConflictScan(b *testing.B, l, n int, bound ...int) {
 	state := EncodeStateAsUpdateV1(chainedList(b, l), nil)
 	update := originAtTheStart(n)
 	b.ReportAllocs()
@@ -1239,8 +1246,12 @@ func benchConflictScan(b *testing.B, l, n int) {
 		if err := ApplyUpdateV1(doc, state, nil); err != nil {
 			b.Fatal(err)
 		}
+		var opts ApplyOptions
+		if len(bound) > 0 {
+			opts.MaxIntegrateScan = bound[0]
+		}
 		b.StartTimer()
-		if err := ApplyUpdateV1(doc, update, nil); err != nil {
+		if _, _, err := ApplyUpdateV1With(doc, update, nil, opts); err != nil {
 			b.Fatal(err)
 		}
 	}

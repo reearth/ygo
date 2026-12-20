@@ -404,6 +404,7 @@ func gcTxnDeleteSet(doc *Doc, txn *Transaction) {
 				case *ContentType:
 					if c.Type != nil {
 						gcTypeItems(c.Type, &contents)
+						doc.store.typesCollected++
 					}
 				}
 				item.Content = contents.get(item.Content.Len())
@@ -508,14 +509,17 @@ func parentCollected(item *Item) bool {
 }
 
 // collectHolder replaces the ContentType that collectDeletedLocked left on a
-// deleted holder, once every item has been checked against the holder.
-func collectHolder(item *Item, contents *gcContents) {
+// deleted holder, once every item has been checked against the holder, and
+// reports whether it did.
+func collectHolder(item *Item, contents *gcContents) bool {
 	if !item.Deleted {
-		return
+		return false
 	}
 	if ct, ok := item.Content.(*ContentType); ok && ct.Type != nil {
 		item.Content = contents.get(ct.Len())
+		return true
 	}
+	return false
 }
 
 // RunGC replaces the content of deleted items with lightweight ContentDeleted
@@ -546,7 +550,9 @@ func RunGC(doc *Doc) {
 		// Compact in place: kept never passes the item being read.
 		kept := items[:0]
 		for _, item := range items {
-			collectHolder(item, &contents)
+			if collectHolder(item, &contents) {
+				doc.store.typesCollected++
+			}
 			var prev *Item
 			var prevCD *ContentDeleted
 			if len(kept) > 0 {

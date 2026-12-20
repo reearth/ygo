@@ -199,6 +199,7 @@ func integratePending(txn *Transaction, pending []*Item, done []bool) {
 			continue
 		}
 		done[index] = true
+		delete(store.scanBlocked, item)
 		heap := waiters[item.ID.Client]
 		if len(heap) == 0 {
 			continue
