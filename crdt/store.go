@@ -29,6 +29,15 @@ type StructStore struct {
 	// pendingDs are kept out of every encode of the document's state.
 	parkedOutOfState bool
 
+	// scanBlocked holds each parked item whose own conflict scan passed what
+	// the scan bound left it, with that amount: only a drain with more tries
+	// it. scanBlockedMin is its least value.
+	scanBlocked    map[*Item]uint32
+	scanBlockedMin uint32
+	// scanUntried is set when a drain stopped at the scan bound before trying
+	// every parked item, so some may be ready with nothing in missing.
+	scanUntried bool
+
 	// pendingMoves holds, per target client, the ContentMove items whose target
 	// had not integrated when the move did (e.g. a fresh peer applying a merged
 	// update where the move's client sorts before the target's client). Each
@@ -114,18 +123,11 @@ func (h pendingMoveHeap) heapify() {
 // pendingUpdate holds decoded items parked because of unresolved
 // dependencies, plus a per-client watermark of the store's clock at
 // park time. A retry is worth attempting when the store's current
-// clock for any client in `missing` has advanced past its recorded value,
-// or, once the scan bound tripped in the drain that last tried the items,
-// when a drain has more of the bound left than the scan that tripped had.
+// clock for any client in `missing` has advanced past its recorded value
+// (see also StructStore.scanBlocked and scanUntried).
 type pendingUpdate struct {
 	items   []*Item     // parked items, in arrival order
 	missing StateVector // clientID -> store clock at park time for that client
-	// tripped is set when the drain that parked these items again tripped
-	// the scan bound (ApplyOptions.MaxIntegrateScan), so some of them may wait on
-	// nothing in missing; scanLeft is what the bound left the scan that
-	// tripped when it began.
-	tripped  bool
-	scanLeft uint32
 }
 
 func newStructStore() *StructStore {
@@ -482,6 +484,21 @@ func (s *StructStore) IterateFrom(sv StateVector, fn func(*Item)) {
 // Matches yrs' `for (client, &clock) in pending.missing.iter()
 // { if clock < store.blocks.get_clock(client) { retry = true; break; } }`
 // and Yjs JS's equivalent gate in readUpdateV2.
+// refreshScanBlocked drops scanBlocked once nothing is parked and recomputes
+// scanBlockedMin.
+func (s *StructStore) refreshScanBlocked() {
+	if s.pending == nil {
+		s.scanBlocked, s.scanBlockedMin = nil, 0
+		return
+	}
+	first := true
+	for _, need := range s.scanBlocked {
+		if first || need < s.scanBlockedMin {
+			s.scanBlockedMin, first = need, false
+		}
+	}
+}
+
 func (s *StructStore) retryable(missing StateVector) bool {
 	for client, parkedAt := range missing {
 		if s.NextClock(client) > parkedAt {

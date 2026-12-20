@@ -189,6 +189,11 @@ func integratePending(txn *Transaction, pending []*Item, done []bool) {
 		index := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		item := pending[index]
+		if need, blocked := store.scanBlocked[item]; blocked && txn.scanBounded && txn.scanLeft <= need {
+			// Too big for what this drain has left; items that do not
+			// depend on it go on.
+			continue
+		}
 		if !tryIntegrate(txn, item) {
 			if client, clock, ok := pendingBlocker(item, store); ok {
 				if waiters == nil {
@@ -199,6 +204,7 @@ func integratePending(txn *Transaction, pending []*Item, done []bool) {
 			continue
 		}
 		done[index] = true
+		delete(store.scanBlocked, item)
 		heap := waiters[item.ID.Client]
 		if len(heap) == 0 {
 			continue

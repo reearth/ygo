@@ -66,6 +66,66 @@ func TestUnit_IntegrateScan_ItemReadiedByATrippedApplyIntegratesLater(t *testing
 	}
 }
 
+// An item too big for the bound does not keep an independent item that fits
+// parked: a later apply with the same bound integrates the one that fits.
+func TestUnit_IntegrateScan_OversizedItemDoesNotBlockOneThatFits(t *testing.T) {
+	const l, bound = 200, 100
+	state := EncodeStateAsUpdateV1(chainedList(t, l), nil)
+	for _, form := range applyForms {
+		t.Run(form.name, func(t *testing.T) {
+			doc := boundTo(t, state, bound)
+			for _, u := range [][]byte{
+				originAtTheStartFrom(1, 1),                       // waits on client 9's clock 0; scans 199
+				tripCharsUpdate(tripChar{20, 1, ID{5, 95}, "y"}), // waits on client 20's clock 0; scans about 10
+				editFrom(9), // readies the first
+				tripCharsUpdate(tripChar{20, 0, ID{6, 99}, "g"}), // readies the second
+			} {
+				if err := form.apply(doc, u, fromAClient); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := range 3 {
+				if err := form.apply(doc, editFrom(ClientID(100+i)), fromAClient); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !strings.Contains(doc.GetText("t").ToString(), "y") {
+				t.Fatalf("the item that fits the bound is still parked with %d others", len(doc.store.pending.items)-1)
+			}
+			if got := len(doc.store.pending.items); got != 1 {
+				t.Fatalf("%d items parked, want only the one too big for the bound", got)
+			}
+		})
+	}
+}
+
+// An item the drain did not reach before it tripped on another is tried by a
+// later apply with the same bound.
+func TestUnit_IntegrateScan_ItemADrainDidNotReachIsTriedLater(t *testing.T) {
+	const l, bound = 200, 100
+	state := EncodeStateAsUpdateV1(chainedList(t, l), nil)
+	for _, form := range applyForms {
+		t.Run(form.name, func(t *testing.T) {
+			doc := boundTo(t, state, bound)
+			for _, u := range [][]byte{
+				originAtTheStartFrom(1, 1),                      // waits on client 9's clock 0; scans 199
+				tripCharsUpdate(tripChar{21, 0, ID{9, 0}, "y"}), // waits on client 9's clock 0; scans nothing
+				tripCharsUpdate(tripChar{9, 0, ID{6, 99}, "q"}), // readies both; the drain trips on the first
+			} {
+				if err := form.apply(doc, u, fromAClient); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := form.apply(doc, editFrom(100), fromAClient); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(doc.GetText("t").ToString(), "y") {
+				t.Fatalf("the item the drain did not reach is still parked with %d others", len(doc.store.pending.items)-1)
+			}
+		})
+	}
+}
+
 // A drain that trips with no queue left to park records nothing and does not
 // panic.
 func TestUnit_IntegrateScan_DrainTripWithNoQueue(t *testing.T) {

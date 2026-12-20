@@ -160,7 +160,7 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 				if txn.scanLeft == 0 {
 					// A parked item tried again resolves its neighbours again.
 					item.Left, item.Right = nil, nil
-					panic(integrateScanBudgetExceeded{left: scanFrom})
+					panic(integrateScanBudgetExceeded{left: scanFrom, item: item})
 				}
 				txn.scanLeft--
 			}
