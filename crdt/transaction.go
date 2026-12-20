@@ -26,7 +26,7 @@ type Transaction struct {
 	// commit the check is best-effort. It sits beside Local so the two share
 	// a word.
 	done        bool
-	scanBounded bool // this remote apply's conflict scans may pass only scanLeft more items (WithIntegrateScanBudget)
+	scanBounded bool // this remote apply's conflict scans may pass only scanLeft more items (ApplyOptions.MaxIntegrateScan)
 	scanLeft    uint32
 	deleteSet   DeleteSet
 	beforeState StateVector

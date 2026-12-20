@@ -39,13 +39,11 @@ const (
 // ErrInvalidUpdate is returned when a binary update cannot be decoded.
 var ErrInvalidUpdate = errors.New("crdt: invalid update")
 
-// ErrIntegrateScanBudget, which wraps ErrInvalidUpdate as the pending cap's
-// error does, is returned by a remote apply whose conflict scans would pass the
-// bound WithIntegrateScanBudget set for its origin. The apply aborted partway
-// and the document keeps what it integrated, which ApplyUpdateV1Landed reports,
-// and the same update sent again carries on from there until an item whose
-// scan alone passes the bound, where each send from then on stops with nothing
-// landed.
+// ErrIntegrateScanBudget, which wraps ErrInvalidUpdate, is returned by an apply
+// whose conflict scans would pass ApplyOptions.MaxIntegrateScan. The apply
+// stopped partway and the document keeps what it integrated, which
+// ApplyUpdateV1With reports, so the same update sent again carries on from
+// there. An item whose own scan passes the bound stops every send.
 var ErrIntegrateScanBudget = fmt.Errorf("%w: its conflict scans pass the document's bound", ErrInvalidUpdate)
 
 // integrateScanBudgetExceeded is the panic Item.integrate raises when a
@@ -67,17 +65,36 @@ func encodeStateAsUpdateV1Locked(doc *Doc, sv StateVector) []byte {
 	return withParked(doc, sv, encodeV1Locked(doc, sv, buildDeleteSet(doc.store)), encodeStructStoreV1, MergeUpdatesV1)
 }
 
+// ApplyOptions tunes one remote apply. The zero value applies as ApplyUpdateV1
+// and ApplyUpdateV2 do.
+type ApplyOptions struct {
+	// MaxIntegrateScan, when positive, bounds the items the apply's conflict
+	// scans may pass, all of its items together. An item that names a left
+	// origin early in a list and no right origin scans to the list's end, so a
+	// small update of such items can hold the document's lock for seconds.
+	//
+	// Past the bound the apply stops partway with ErrIntegrateScanBudget and
+	// keeps what it integrated. A drain of the parked queue that passes what
+	// the apply left of the bound parks the rest without failing the apply;
+	// a later apply with more of its bound left, or none, tries them again.
+	//
+	// Set it above the scan any honest edit needs, roughly the item count of
+	// the longest list or text an edit lands in: an item whose own scan passes
+	// it is refused on every send, and the sender's later items park behind it
+	// until an apply with no bound, such as a relay from another node,
+	// delivers it.
+	MaxIntegrateScan int
+}
+
 // ApplyUpdateV1 decodes and integrates a V1 binary update into doc.
 // When it changes formatted text, a local transaction with a nil origin may
 // follow it, once its observers have fired, to clean up the format markers it
 // left redundant, as in Yjs, with its own update and observer callbacks,
 // unless doc has WithFormatCleanup(false).
 func ApplyUpdateV1(doc *Doc, update []byte, origin any) error {
-	bound := doc.scanBudget(origin)
 	var applyErr error
 	doc.Transact(func(txn *Transaction) {
 		txn.Local = false // Yjs readUpdate: transact(..., local=false)
-		txn.boundScans(bound)
 		applyErr = applyV1Txn(txn, update)
 	}, origin)
 	return applyErr
@@ -96,11 +113,15 @@ func ApplyUpdateV1Landed(doc *Doc, update []byte, origin any) (landed []byte, er
 // peer that holds the same document needs none of it. It decides under the
 // lock the apply holds, so a concurrent apply cannot change the answer.
 func ApplyUpdateV1Held(doc *Doc, update []byte, origin any) (landed []byte, held bool, err error) {
-	bound := doc.scanBudget(origin)
+	return ApplyUpdateV1With(doc, update, origin, ApplyOptions{})
+}
+
+// ApplyUpdateV1With is ApplyUpdateV1Held with opts.
+func ApplyUpdateV1With(doc *Doc, update []byte, origin any, opts ApplyOptions) (landed []byte, held bool, err error) {
 	var failed *[]byte
 	doc.Transact(func(txn *Transaction) {
 		txn.Local = false // Yjs readUpdate: transact(..., local=false)
-		txn.boundScans(bound)
+		txn.boundScans(opts.MaxIntegrateScan)
 		if err = applyV1Txn(txn, update); err != nil {
 			// Encoded at commit, after the GC, as OnUpdate's update is. Only a
 			// failed apply allocates the slot, so a successful one stays free.
@@ -189,11 +210,15 @@ func withParked(doc *Doc, sv StateVector, state []byte,
 // left redundant, as in Yjs, with its own update and observer callbacks,
 // unless doc has WithFormatCleanup(false).
 func ApplyUpdateV2(doc *Doc, update []byte, origin any) error {
-	bound := doc.scanBudget(origin)
+	return ApplyUpdateV2With(doc, update, origin, ApplyOptions{})
+}
+
+// ApplyUpdateV2With is ApplyUpdateV2 with opts.
+func ApplyUpdateV2With(doc *Doc, update []byte, origin any, opts ApplyOptions) error {
 	var applyErr error
 	doc.Transact(func(txn *Transaction) {
 		txn.Local = false // Yjs readUpdate: transact(..., local=false)
-		txn.boundScans(bound)
+		txn.boundScans(opts.MaxIntegrateScan)
 		applyErr = applyV2Txn(txn, update)
 	}, origin)
 	return applyErr
@@ -954,6 +979,13 @@ func (txn *Transaction) drainable() bool {
 // the parked items; a later apply, from any sender, tries them again
 // (drainable).
 func drainParked(txn *Transaction, drain func(*Transaction)) {
+	s := txn.doc.store
+	// A drain that begins with none of the bound left can integrate nothing
+	// that scans, so its trip says nothing new about what the queue needs.
+	keep, kept := txn.scanBounded && txn.scanLeft == 0 && s.pending != nil && s.pending.tripped, uint32(0)
+	if keep {
+		kept = s.pending.scanLeft
+	}
 	defer func() {
 		r := recover()
 		if r == nil {
@@ -966,16 +998,21 @@ func drainParked(txn *Transaction, drain func(*Transaction)) {
 		// The drain tripped the bound, so an item may wait on nothing but a
 		// drain with more of the bound left: nothing tells the parked items'
 		// sender to send them again. missing keeps what they do wait on.
-		s := txn.doc.store
-		missing := make(StateVector)
-		for _, item := range s.pending.items {
-			if client, parkedAt, future := itemFutureDep(item, s); future {
-				mergePendingMissing(missing, client, parkedAt)
-			} else if item.ID.Clock > s.NextClock(item.ID.Client) {
-				mergePendingMissing(missing, item.ID.Client, s.NextClock(item.ID.Client))
+		if s.pending != nil {
+			missing := make(StateVector)
+			for _, item := range s.pending.items {
+				if client, parkedAt, future := itemFutureDep(item, s); future {
+					mergePendingMissing(missing, client, parkedAt)
+				} else if item.ID.Clock > s.NextClock(item.ID.Client) {
+					mergePendingMissing(missing, item.ID.Client, s.NextClock(item.ID.Client))
+				}
 			}
+			left := trip.left
+			if keep {
+				left = kept
+			}
+			s.pending.missing, s.pending.tripped, s.pending.scanLeft = missing, true, left
 		}
-		s.pending.missing, s.pending.tripped, s.pending.scanLeft = missing, true, trip.left
 		if len(s.pendingDs.clients) > 0 {
 			retryPendingDs(txn)
 		}

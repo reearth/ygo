@@ -5,29 +5,48 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/reearth/ygo/encoding"
 )
 
-// fromAClient is the origin boundTo bounds. Every other origin, such as that
-// of an update relayed from another node or loaded from storage, has no bound.
+// fromAClient is the origin the applies below bound, as a server bounds its
+// own peers. Every other origin, such as that of an update relayed from
+// another node or loaded from storage, has no bound.
 const fromAClient = "client"
 
-// boundTo is a document holding state, loaded with no bound, whose remote
-// applies with origin fromAClient may scan at most bound items.
+// scanBounds holds each test document's bound for origin fromAClient.
+var scanBounds sync.Map // *Doc -> int
+
+// boundDoc is an empty document whose applies with origin fromAClient may scan
+// at most bound items.
+func boundDoc(t *testing.T, bound int) *Doc {
+	t.Helper()
+	doc := New()
+	scanBounds.Store(doc, bound)
+	t.Cleanup(func() { scanBounds.Delete(doc) })
+	return doc
+}
+
+// boundTo is boundDoc holding state, loaded with no bound.
 func boundTo(t *testing.T, state []byte, bound int) *Doc {
 	t.Helper()
-	doc := New(WithIntegrateScanBudget(func(origin any) int {
-		if origin == fromAClient {
-			return bound
-		}
-		return 0
-	}))
+	doc := boundDoc(t, bound)
 	if err := ApplyUpdateV1(doc, state, nil); err != nil {
 		t.Fatal(err)
 	}
 	return doc
+}
+
+// optsFor is the ApplyOptions an apply to doc with origin gets.
+func optsFor(doc *Doc, origin any) ApplyOptions {
+	if origin != fromAClient {
+		return ApplyOptions{}
+	}
+	bound, _ := scanBounds.Load(doc)
+	n, _ := bound.(int)
+	return ApplyOptions{MaxIntegrateScan: n}
 }
 
 // applyForms are the remote applies a bound covers.
@@ -35,13 +54,16 @@ var applyForms = []struct {
 	name  string
 	apply func(doc *Doc, update []byte, origin any) error
 }{
-	{"V1", ApplyUpdateV1},
+	{"V1", func(doc *Doc, update []byte, origin any) error {
+		_, _, err := ApplyUpdateV1With(doc, update, origin, optsFor(doc, origin))
+		return err
+	}},
 	{"V2", func(doc *Doc, update []byte, origin any) error {
 		v2, err := UpdateV1ToV2(update)
 		if err != nil {
 			return err
 		}
-		return ApplyUpdateV2(doc, v2, origin)
+		return ApplyUpdateV2With(doc, v2, origin, optsFor(doc, origin))
 	}},
 }
 
@@ -98,7 +120,7 @@ func TestAnApplyPastTheBoundKeepsWhatItIntegrated(t *testing.T) {
 		doc := boundTo(t, state, bound)
 		for send := 1; send < n/5; send++ {
 			before := EncodeStateAsUpdateV1(doc, nil)
-			landed, err := ApplyUpdateV1Landed(doc, update, fromAClient)
+			landed, _, err := ApplyUpdateV1With(doc, update, fromAClient, optsFor(doc, fromAClient))
 			if !errors.Is(err, ErrIntegrateScanBudget) {
 				t.Fatalf("send %d returned %v, want ErrIntegrateScanBudget", send, err)
 			}
@@ -162,7 +184,7 @@ func TestAnUpdateWhoseItemScansPastTheBoundNeverCompletes(t *testing.T) {
 		})
 	}
 	doc := boundTo(t, state, bound)
-	if landed, err := ApplyUpdateV1Landed(doc, update, fromAClient); landed != nil || !errors.Is(err, ErrIntegrateScanBudget) {
+	if landed, _, err := ApplyUpdateV1With(doc, update, fromAClient, optsFor(doc, fromAClient)); landed != nil || !errors.Is(err, ErrIntegrateScanBudget) {
 		t.Fatalf("ApplyUpdateV1Landed returned %d bytes and %v, want none and ErrIntegrateScanBudget", len(landed), err)
 	}
 }
@@ -429,7 +451,7 @@ func TestAnApplyWithNoBoundIsAsWithoutABudget(t *testing.T) {
 	for _, form := range applyForms {
 		for name, apply := range map[string]func(t *testing.T) *Doc{
 			"zero for every origin": func(t *testing.T) *Doc {
-				doc := New(WithIntegrateScanBudget(func(any) int { return 0 }))
+				doc := boundDoc(t, 0)
 				for _, u := range [][]byte{state, update} {
 					if err := form.apply(doc, u, fromAClient); err != nil {
 						t.Fatal(err)
@@ -462,7 +484,7 @@ func TestAnApplyWithNoBoundIsAsWithoutABudget(t *testing.T) {
 			t.Fatal(err)
 		}
 		doc := boundTo(t, state, 1<<30)
-		if err := ApplyUpdateV1(doc, merged, fromAClient); err != nil {
+		if err := applyForms[0].apply(doc, merged, fromAClient); err != nil {
 			t.Fatal(err)
 		}
 		if got, want := doc.GetText("t").ToString(), loadText(t, state, merged); got != want {
@@ -484,7 +506,7 @@ func TestABoundedDocumentAppliesRemoteMovesAndSubdocuments(t *testing.T) {
 
 	for _, form := range applyForms {
 		t.Run(form.name, func(t *testing.T) {
-			doc := New(WithIntegrateScanBudget(func(any) int { return 1 }))
+			doc := boundDoc(t, 1)
 			var added []*Doc
 			doc.OnSubdocs(func(e SubdocsEvent) { added = append(added, e.Added...) })
 			if err := form.apply(doc, update, fromAClient); err != nil {

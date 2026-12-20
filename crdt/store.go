@@ -121,7 +121,7 @@ type pendingUpdate struct {
 	items   []*Item     // parked items, in arrival order
 	missing StateVector // clientID -> store clock at park time for that client
 	// tripped is set when the drain that parked these items again tripped
-	// the scan bound (WithIntegrateScanBudget), so some of them may wait on
+	// the scan bound (ApplyOptions.MaxIntegrateScan), so some of them may wait on
 	// nothing in missing; scanLeft is what the bound left the scan that
 	// tripped when it began.
 	tripped  bool
