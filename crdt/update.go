@@ -1805,6 +1805,11 @@ func tryIntegrate(txn *Transaction, item *Item) bool {
 		return true
 	}
 
+	// Only the scan waits for a bound big enough; the paths above resolve
+	// without one.
+	if need, blocked := store.scanBlocked[item]; blocked && txn.scanBounded && txn.scanLeft <= need {
+		return false
+	}
 	// A parked range may now overlap the store; integrate only its new suffix.
 	item.integrate(txn, int(existingEnd-item.ID.Clock))
 	return true

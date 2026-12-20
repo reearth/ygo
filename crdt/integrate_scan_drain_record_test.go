@@ -126,6 +126,36 @@ func TestUnit_IntegrateScan_ItemADrainDidNotReachIsTriedLater(t *testing.T) {
 	}
 }
 
+// A drain removes a parked item that a resend already integrated, though the
+// bound once stopped its scan.
+func TestUnit_IntegrateScan_DrainDropsAnItemAResendCovered(t *testing.T) {
+	const l, bound = 200, 100
+	state := EncodeStateAsUpdateV1(chainedList(t, l), nil)
+	for _, form := range applyForms {
+		t.Run(form.name, func(t *testing.T) {
+			doc := boundTo(t, state, bound)
+			for _, u := range [][]byte{originAtTheStartFrom(1, 1), editFrom(9)} {
+				if err := form.apply(doc, u, fromAClient); err != nil {
+					t.Fatal(err)
+				}
+			}
+			scanBounds.Store(doc, 2*bound) // a resend that fits, leaving its drain too little
+			if err := form.apply(doc, originAtTheStartFrom(1, 1), fromAClient); err != nil {
+				t.Fatal(err)
+			}
+			scanBounds.Store(doc, bound)
+			for _, u := range [][]byte{tripCharsUpdate(tripChar{20, 1, ID{6, 99}, "y"}), editFrom(20)} {
+				if err := form.apply(doc, u, fromAClient); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if p := doc.store.pending; p != nil {
+				t.Fatalf("%d items still parked, want none", len(p.items))
+			}
+		})
+	}
+}
+
 // A drain that trips with no queue left to park records nothing and does not
 // panic.
 func TestUnit_IntegrateScan_DrainTripWithNoQueue(t *testing.T) {
