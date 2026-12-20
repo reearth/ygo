@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.64.0] — 2026-12-20
+
+### Added
+
+- **`crdt`: `ApplyOptions.MaxIntegrateScan` bounds one remote apply's
+  conflict scans**, through the new `ApplyUpdateV1With` and
+  `ApplyUpdateV2With`. YATA places an item by scanning right from its left
+  origin, and an item that names an early left origin and no right origin
+  scans to the end of the list, so a 10 KB update into a 40,000-item text held
+  the document's lock for 2.3 s, and a 50 KB one for 11.5 s. Past the bound the
+  apply stops partway with `ErrIntegrateScanBudget`, which wraps
+  `ErrInvalidUpdate`: the document keeps what it integrated, `ApplyUpdateV1With`
+  reports that part, and the same update sent again carries on from there. An
+  item whose own scan passes the bound is refused on every send. A drain of the
+  parked queue that passes what the apply left of the bound parks the rest
+  without failing the apply, and a later apply with more of its bound left, or
+  none, tries them again. Remote moves and subdocuments apply as before. By
+  @sjawhar (#381).
+- **`provider/websocket`: `Server.MaxIntegrateScan`** sets that bound for peer
+  updates only. Relayed updates and stored state apply unbounded, so every node
+  applies in full what the first one kept. Zero, the default, sets no bound.
+- **`provider/websocket`: `Server.CloseRoomContext(ctx, name, force)`** is
+  `CloseRoom` with a cancellable wait for a room that is still loading.
+  Cancellation before the close starts returns `ctx.Err()` and leaves the room
+  as it was. By @sjawhar (#375).
+
+### Changed
+
+- **`provider/websocket`: a caller waiting for another caller's room load can
+  cancel.** `Apply`'s context, and a WebSocket upgrade request's, now also bound
+  the wait for a room that another caller is loading; the shared load carries
+  on. Cancellation still does not interrupt the caller that loads the room, or
+  an `Apply` callback that has started. By @sjawhar (#375).
+
 ## [1.63.0] — 2026-12-16
 
 ### Added

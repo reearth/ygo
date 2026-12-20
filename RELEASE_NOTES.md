@@ -1,3 +1,34 @@
+## v1.64.0
+
+**Who is affected: `crdt` users that apply updates from untrusted senders, and
+`provider/websocket` servers.** No wire format change, and nothing changes
+unless you opt in. New API: `crdt.ApplyOptions`, `crdt.ApplyUpdateV1With`,
+`crdt.ApplyUpdateV2With`, `crdt.ErrIntegrateScanBudget`,
+`Server.MaxIntegrateScan` and `Server.CloseRoomContext`. Carried from
+@sjawhar's #381 and #375.
+
+**A bound on how long one update can hold a document's lock.** YATA places an
+inserted item by scanning right from its left origin. An item that names an
+early left origin and no right origin scans to the end of the list, so a small
+crafted update can hold the document's lock for seconds: 2.3 s for 10 KB into
+a 40,000-item text, 11.5 s for 50 KB. Yjs and yrs have the same cost. Set
+`Server.MaxIntegrateScan` (or pass `crdt.ApplyOptions{MaxIntegrateScan: n}` to
+`ApplyUpdateV1With`) to bound the items one peer update's scans may pass. An
+update past it stops partway: the room keeps and broadcasts what landed,
+answers the sender as for an update it did not fully apply, and the same
+update sent again carries on from there. Updates relayed from other nodes and
+state loaded from storage are never bounded. **Choose the bound above the
+scan any honest edit needs**, roughly the item count of the longest list or
+text an edit lands in: an item whose own scan passes it is refused on every
+send, and the sender's later edits wait behind it. `OnPeerUpdate`'s `apply`
+returns `crdt.ErrIntegrateScanBudget` for such an update, so a hook can close
+the peer.
+
+**Cancelling a wait for a room that is loading.** `Server.CloseRoomContext`
+is `CloseRoom` with a context. `Apply` and a WebSocket upgrade now stop
+waiting when their context ends while another caller loads the room, without
+cancelling the load.
+
 ## v1.63.0
 
 **Who is affected: `crdt` users with an `UndoManager`, documents that receive
