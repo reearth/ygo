@@ -26,8 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`provider/websocket`: `Server.MaxIntegrateScan`** sets that bound for peer
   updates only. Relayed updates and stored state apply unbounded, so every node
   applies in full what the first one kept. A peer whose update passes it is
-  sent a SyncStep1, one at a time, so its client answers with the rest without
-  a reconnect; a trip that landed nothing asks for nothing. Zero, the default,
+  sent a SyncStep1 so its client answers with the rest without a reconnect;
+  the server asks again only once the peer has sent a SyncStep2, and a trip
+  that landed nothing asks for nothing. Zero, the default,
   sets no bound.
 - **`provider/websocket`: `Server.CloseRoomContext(ctx, name, force)`** is
   `CloseRoom` with a cancellable wait for a room that is still loading.

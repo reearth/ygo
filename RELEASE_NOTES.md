@@ -17,8 +17,10 @@ a 40,000-item text, 11.5 s for 50 KB. Yjs and yrs have the same cost. Set
 update past it stops partway: the room keeps and broadcasts what landed,
 answers the sender as for an update it did not fully apply, and sends it a
 SyncStep1, so its client answers with the rest without a reconnect. Each answer
-lands one bound more, and the lock is free between answers. One SyncStep1 at a
-time is outstanding per peer, and a trip that landed nothing asks for nothing.
+lands one bound more, and the lock is free between answers. The server asks
+again only once the peer has sent a SyncStep2, and a trip that landed nothing
+asks for nothing. Each answer carries all the room still lacks, so a backlog
+that needs several rounds is sent and decoded once per round.
 Updates relayed from other nodes and
 state loaded from storage are never bounded. **The bound sums over every
 item of one update**, a reconnecting client's offline edits included, so set

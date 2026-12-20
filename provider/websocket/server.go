@@ -1340,7 +1340,8 @@ type Server struct {
 	// (crdt.ApplyOptions.MaxIntegrateScan) so one peer cannot hold a room's
 	// lock for seconds; relayed and stored updates stay unbounded so every
 	// node keeps the same part, and they drain the peer's parked items with no
-	// bound. A peer whose update passes it is sent a SyncStep1 for the rest.
+	// bound. A peer whose update passes it, once part of the update landed, is
+	// sent a SyncStep1 for the rest.
 	// Zero or negative sets no bound.
 	MaxIntegrateScan int
 

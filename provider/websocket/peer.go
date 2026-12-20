@@ -52,8 +52,8 @@ type peer struct {
 	identity          any           // ConnectionConfig.Identity, handed to OnPeerUpdate; set and read on the read loop
 	hocuspocusFraming bool          // #104: docName-prefixed framing for this connection
 	inputClosed       atomic.Bool   // set before the server closes, or starts to close, the connection while the read loop runs; the read loop drops input from then on
-	// askedForRest is set while a SyncStep1 sent after a trip of
-	// Server.MaxIntegrateScan awaits the peer's SyncStep2.
+	// askedForRest is set from a SyncStep1 sent after a trip of
+	// Server.MaxIntegrateScan until the peer's next SyncStep2.
 	askedForRest atomic.Bool
 	// ctx is the request context ServeHTTP served this connection on, which
 	// Server.OnTokenAuthContext receives; closeConn and ServeHTTP's return
@@ -307,8 +307,9 @@ var errRoomClosed = errors.New("ygo/websocket: room closed")
 // room already held all of it. ApplyUpdateV1 integrates item by item, so an
 // update that passes MaxIntegrateScan can leave part of itself in the room;
 // when it fails, applyToRoom broadcasts that part, and only that part, to the
-// room's other peers. When that part is not empty it also sends the peer a
-// SyncStep1, one at a time, so its client answers with the rest.
+// room's other peers. When the bound stopped it and that part is not empty,
+// it also sends the peer a SyncStep1 so its client answers with the rest; it
+// asks again only once the peer has sent a SyncStep2.
 func (p *peer) applyToRoom(update []byte) (bool, error) {
 	rm := p.room
 	rm.mu.Lock()
