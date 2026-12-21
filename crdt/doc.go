@@ -64,9 +64,13 @@ type DocOption func(*Doc)
 
 // WithClientID sets a fixed ClientID instead of generating a random one.
 // Useful in tests and server-side scenarios where the ID must be deterministic.
-// Keep it at most 2^55-1, the largest client V2 carries, or other documents
-// refuse this one's updates.
+// id must be at most 2^55-1, the largest client a V2 update can carry; a larger
+// one panics here, since the document could not encode its own writes in V2
+// and every decoder refuses them. Yjs client IDs fit in 53 bits.
 func WithClientID(id ClientID) DocOption {
+	if id > maxClient {
+		panic(fmt.Sprintf("crdt: WithClientID(%d): a client ID must be at most 2^55-1", id))
+	}
 	return func(d *Doc) { d.clientID = id }
 }
 
@@ -124,7 +128,8 @@ const defaultMaxPendingItems = 100_000
 // WithMaxPendingItems caps parked items and, separately, parked delete ranges
 // (default 100,000 when n <= 0), refusing with ErrInvalidUpdate, before any
 // change, an update that would park past either, so a peer cannot grow them
-// without bound.
+// without bound. A struct sent again parks without the clocks the queue already
+// holds at its start and end, and one the queue holds whole does not count.
 func WithMaxPendingItems(n int) DocOption {
 	return func(d *Doc) { d.maxPendingItems = n }
 }
@@ -1190,6 +1195,26 @@ func (d *Doc) StateVector() StateVector {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.store.StateVector()
+}
+
+// StructCount returns how many structs the document holds, deleted and
+// garbage-collected ones included; a split run counts each piece. Parked
+// structs (PendingStats) and a subdocument's are not counted. It allocates
+// nothing and takes the read lock, so do not call it inside Transact.
+func (d *Doc) StructCount() int {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.store.count()
+}
+
+// ClientCount returns how many clients the document holds structs from, as
+// StateVector would; a client that only deleted, or whose structs are all
+// parked, is not counted. It allocates nothing and takes the read lock, so do
+// not call it inside Transact.
+func (d *Doc) ClientCount() int {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return len(d.store.clients)
 }
 
 // EncodeStateAsUpdate encodes the full document state as a V1 binary update.

@@ -239,20 +239,25 @@ func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte
 	if rm.loadErr != nil {
 		return ErrRoomNotFound
 	}
-	rm.mu.Lock()
-	targets := make([]*peer, 0, len(rm.peers))
-	for p := range rm.peers {
-		targets = append(targets, p)
-	}
-	rm.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	rm.writeUpdate(update)
+	return nil
+}
+
+// writeUpdate sends a V1 update to every peer in the room.
+func (r *room) writeUpdate(update []byte) {
+	r.mu.Lock()
+	targets := make([]*peer, 0, len(r.peers))
+	for p := range r.peers {
+		targets = append(targets, p)
+	}
+	r.mu.Unlock()
 	data := encodeBroadcastWire(update)
 	for _, p := range targets {
 		p.write(data)
 	}
-	return nil
 }
 
 // Apply auto-creates the room if needed, runs fn with a bound transact

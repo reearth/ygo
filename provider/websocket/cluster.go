@@ -1024,7 +1024,8 @@ func (s *Server) teardownRelayRoom(r *room, name string) {
 // cluster.Sink. KindSync updates are applied to the room's doc with the relay
 // sentinel origin (so the local doc.OnUpdate observer does NOT re-publish them)
 // and rebroadcast to local peers via BroadcastUpdate, unless the room already
-// held all of the update. KindAwareness updates are merged into the room's
+// held all of the update; one that fails partway fans out only what it left in
+// the room (crdt.ApplyUpdateV1Landed). KindAwareness updates are merged into the room's
 // awareness with the sentinel origin; the awareness fan-out to peers is driven
 // by the awareness OnUpdate path the server already runs for local peers — but
 // inbound merges fire OnUpdate with the sentinel origin, which the relay
@@ -1060,9 +1061,17 @@ func (s *Server) Inject(ctx context.Context, in cluster.Inbound) error {
 		rm.clearIdle() // #183: relay activity mutates immediately; no registration delay.
 		// see markIdleIfEmpty
 		defer s.markIdleIfEmpty(rm)
-		held, err := rm.applyRelayed(in.Data)
-		if err != nil || held {
+		landed, held, err := rm.applyRelayed(in.Data)
+		if err != nil {
+			// The room and its observers already hold landed, so local peers get it
+			// whatever its size, as a peer's partly applied update reaches them.
+			if landed != nil {
+				rm.writeUpdate(landed)
+			}
 			return err
+		}
+		if held {
+			return nil
 		}
 		// Rebroadcast to locally-connected peers. broadcastUpdate re-validates
 		// and frames; it does not re-apply to the doc (already applied above).
@@ -1122,7 +1131,8 @@ type relayedApply struct {
 	deletes *crdt.IDSet
 }
 
-// applyRelayed applies an update the relay delivered, with the relay's origin.
+// applyRelayed applies an update the relay delivered, with the relay's origin,
+// returning what landed when it fails partway.
 // Under Server.PersistLocalOnly it first records what the update delivers, for
 // onlyRelayed. An update whose content IDs do not decode is recorded as
 // nothing, so its commit is stored, as is one applied without a relay sentinel
@@ -1132,7 +1142,7 @@ type relayedApply struct {
 // one of those can reach Inject for this room again, which a lock held here
 // would deadlock. A concurrent or nested apply may therefore replace the
 // record; onlyRelayed says why that is safe.
-func (r *room) applyRelayed(data []byte) (held bool, err error) {
+func (r *room) applyRelayed(data []byte) (landed []byte, held bool, err error) {
 	origin := roomRelaySentinel(r)
 	if r.persistLocalOnly && origin != nil {
 		if ids, idErr := crdt.ContentIDsFromUpdateV1(data); idErr == nil {
@@ -1147,8 +1157,7 @@ func (r *room) applyRelayed(data []byte) (held bool, err error) {
 			defer r.relayed.CompareAndSwap(rec, nil)
 		}
 	}
-	_, held, err = crdt.ApplyUpdateV1Held(r.doc, data, origin)
-	return held, err
+	return crdt.ApplyUpdateV1Held(r.doc, data, origin)
 }
 
 // onlyRelayed reports whether a commit, the update the persistence observer

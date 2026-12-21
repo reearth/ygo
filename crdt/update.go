@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -93,8 +94,9 @@ func ApplyUpdateV1(doc *Doc, update []byte, origin any) error {
 }
 
 // ApplyUpdateV1Landed is ApplyUpdateV1 that, when the apply fails partway, also
-// returns landed, a V1 update of exactly what this call integrated (nil if
-// nothing), for a caller that must forward it.
+// returns landed, a V1 update of exactly what this call left in doc (nil if
+// nothing): what it integrated and the structs and deletions it parked, for a
+// caller that must forward it, so a peer parks what doc parks.
 func ApplyUpdateV1Landed(doc *Doc, update []byte, origin any) (landed []byte, err error) {
 	landed, _, err = ApplyUpdateV1Held(doc, update, origin)
 	return landed, err
@@ -132,11 +134,13 @@ func ApplyUpdateV1With(doc *Doc, update []byte, origin any, opts ApplyOptions) (
 	return landed, held, err
 }
 
-// encodeTxnV1Locked encodes the structs txn has added to the store so far and
-// the deletions it has made, or returns nil when there are none. Each client's
-// new structs are found by binary search from txn.beforeState, so the cost is
-// proportional to the clients in the store plus what txn added. Called with
-// the document lock held.
+// encodeTxnV1Locked encodes the structs txn has added to the store so far, the
+// deletions it has made and the structs and deletions it parked, or returns nil
+// when there are none. Each client's new structs are found by binary search
+// from txn.beforeState, so the cost is proportional to the clients in the
+// store plus what txn added and parked. A client's parked structs sit among its
+// added ones by clock, whole, past a skip where the store has a gap, so a
+// reader parks each as the store did. Called with the document lock held.
 func encodeTxnV1Locked(txn *Transaction) []byte {
 	store := txn.doc.store
 	perClient := make(map[ClientID][]*Item)
@@ -149,11 +153,57 @@ func encodeTxnV1Locked(txn *Transaction) []byte {
 			perClient[client] = items[i:]
 		}
 	}
+	parked := make(map[ClientID][]*Item)
+	if len(txn.parkedItems) > 0 && store.pending != nil {
+		// Only the structs still parked: one that a drain integrated before a
+		// later failure is already among the added structs.
+		pending := make(map[*Item]struct{}, len(store.pending.items))
+		for _, it := range store.pending.items {
+			pending[it] = struct{}{}
+		}
+		for _, it := range txn.parkedItems {
+			if _, ok := pending[it]; ok {
+				parked[it.ID.Client] = append(parked[it.ID.Client], it)
+			}
+		}
+	}
+	sv, svCopied := txn.beforeState, false
 	ds := cloneDeleteSet(txn.deleteSet)
+	for client, items := range parked {
+		slices.SortFunc(items, func(a, b *Item) int { return cmp.Compare(a.ID.Clock, b.ID.Clock) })
+		perClient[client] = mergeByClock(perClient[client], items)
+		if first := items[0].ID.Clock; first < sv.Clock(client) {
+			// A parked struct that starts below what the reader holds is sent
+			// whole, as the store parked it, not cut at the reader's clock.
+			if !svCopied {
+				sv, svCopied = maps.Clone(txn.beforeState), true
+			}
+			sv[client] = first
+		}
+	}
+	// The delete ranges this apply parked travel too: a drain that fails
+	// after the delete set parked them leaves them parked in doc.
+	if txn.parkedDeletes.clients != nil {
+		ds.Merge(txn.parkedDeletes)
+	}
 	if len(perClient) == 0 && len(ds.clients) == 0 {
 		return nil
 	}
-	return encodeStructStoreV1(perClient, ds, txn.beforeState)
+	return encodeStructStoreV1(perClient, ds, sv)
+}
+
+// mergeByClock merges two clock-ordered struct slices into a new one, a's
+// struct first where both start at the same clock.
+func mergeByClock(a, b []*Item) []*Item {
+	out := make([]*Item, 0, len(a)+len(b))
+	for len(a) > 0 && len(b) > 0 {
+		if b[0].ID.Clock < a[0].ID.Clock {
+			out, b = append(out, b[0]), b[1:]
+		} else {
+			out, a = append(out, a[0]), a[1:]
+		}
+	}
+	return append(append(out, a...), b...)
 }
 
 // EncodeStateAsUpdateV2 encodes the document state using the Yjs V2
@@ -678,7 +728,7 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	}
 	if unresolvableDs := ds.applyToPartial(txn); len(unresolvableDs.clients) > 0 {
 		txn.doc.store.parkDeletes(unresolvableDs)
-		txn.parked = true
+		txn.noteParkedDeletes(unresolvableDs)
 	}
 
 	return nil

@@ -1,3 +1,36 @@
+## v1.65.0
+
+**Who is affected: `provider/websocket` and cluster servers, and `crdt` users
+that relay `ApplyUpdateV1Landed`'s result or use `WithClientID`.** No wire
+format change. New API: `Doc.StructCount` and `Doc.ClientCount`. Carried from
+@sjawhar's #340 (its first four fixes) and #383.
+
+**Peers no longer drift after an update that fails partway.** When a peer's
+update failed after part of it integrated, the room broadcast only what
+integrated, not the structs it parked waiting for a missing dependency. Once
+that dependency arrived, the room showed content its other peers never got.
+`ApplyUpdateV1Landed` now returns the parked structs and delete ranges too,
+the websocket server relays them, and `Server.Inject` now relays that part to
+local peers when a relayed update fails partway, where it sent nothing.
+
+**Reconnects no longer fill the pending queue with copies.** A re-sent struct
+the queue already holds parks once, as in Yjs: it parks without the clocks the
+queue holds at its start and end, and one the queue holds whole does not count
+toward the pending cap.
+
+**Deleted content arrives deleted.** An item that arrives with deleted content
+is deleted as it integrates and its range joins the transaction's delete set,
+as in Yjs, so `OnUpdate`, encoded state and snapshots carry the deletion.
+
+**Document size at a glance.** `Doc.StructCount` and `Doc.ClientCount` take
+only the read lock and allocate nothing: a document split into many small structs or
+written by many clients costs more to encode than its content suggests.
+
+**Behaviour changes.** `WithClientID` panics for an ID past 2^55−1, which no
+other document could load and which made `EncodeStateAsUpdateV2` panic. A
+caller that forwards `ApplyUpdateV1Landed`'s result now forwards parked
+structs as well.
+
 ## v1.64.0
 
 **Who is affected: `crdt` users that apply updates from untrusted senders, and

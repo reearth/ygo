@@ -132,6 +132,10 @@ func (h pendingMoveHeap) heapify() {
 type pendingUpdate struct {
 	items   []*Item     // parked items, in arrival order
 	missing StateVector // clientID -> store clock at park time for that client
+	// cover is the clocks items span, built when first asked for and kept
+	// by add (pending_cover.go). A writer that replaces or cuts back items
+	// builds a new pendingUpdate, or sets cover to nil.
+	cover *pendingCover
 }
 
 func newStructStore() *StructStore {
@@ -428,6 +432,17 @@ func (s *StructStore) resolvePendingMoves(txn *Transaction, client ClientID) {
 	}
 	s.compactPendingMoves()
 	s.shrinkPendingMoveMap()
+}
+
+// count returns how many structs the store holds, every client's together. It
+// sums the clients' slices because a running total would have to be kept in
+// step by every write to them.
+func (s *StructStore) count() int {
+	n := 0
+	for _, items := range s.clients {
+		n += len(items)
+	}
+	return n
 }
 
 // StateVector computes the current state vector: for each client, the clock of

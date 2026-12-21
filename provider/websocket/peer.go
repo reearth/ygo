@@ -304,10 +304,9 @@ func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 var errRoomClosed = errors.New("ygo/websocket: room closed")
 
 // applyToRoom applies update to the room's document and reports whether the
-// room already held all of it. ApplyUpdateV1 integrates item by item, so an
-// update that passes MaxIntegrateScan can leave part of itself in the room;
-// when it fails, applyToRoom broadcasts that part, and only that part, to the
-// room's other peers. When the bound stopped it and that part is not empty,
+// room already held all of it. An update that fails partway can leave part of
+// itself in the room, integrated or parked; applyToRoom then broadcasts that
+// part, and only that part, to the room's other peers. When the bound stopped it and that part is not empty,
 // it also sends the peer a SyncStep1 so its client answers with the rest; it
 // asks again only once the peer has sent a SyncStep2.
 func (p *peer) applyToRoom(update []byte) (bool, error) {

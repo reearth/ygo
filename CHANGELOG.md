@@ -5,6 +5,51 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.65.0] — 2026-12-21
+
+### Added
+
+- **`crdt`: `Doc.StructCount` and `Doc.ClientCount`** report how many structs
+  and clients a document holds, under the read lock and without allocating, so
+  a server can see what a document will cost to encode before encoding it.
+  Parked structs are not counted (`PendingStats` reports them). By @sjawhar
+  (#383).
+
+### Changed
+
+- **`crdt`: `ApplyUpdateV1Landed` also returns the structs and delete ranges a
+  failed apply left parked**, not only what it integrated, so a peer given that
+  update parks what the document parks. `provider/websocket` relays it as
+  before, and **`Server.Inject`** now broadcasts it to local peers when a
+  relayed update fails partway, where it used to send nothing, whatever
+  `MaxUpdateBytes` is, since the room already holds it. From @sjawhar's #340.
+- **`crdt`: `WithClientID` panics for a client ID past 2^55−1**, the largest a
+  V2 update can carry. Such a document already panicked in
+  `EncodeStateAsUpdateV2`, and every decoder refused its updates. From
+  @sjawhar's #340.
+
+### Fixed
+
+- **`crdt`: a re-sent parked struct parks once, as in Yjs.** A reconnecting
+  peer re-sends structs a room already holds parked, and each copy parked
+  again, so reconnects could fill `MaxPendingItems` with copies. A struct
+  sent again now parks without the clocks the queue already holds at its start
+  and end, and one the queue holds whole does not count toward the pending cap.
+  From @sjawhar's #340.
+- **`crdt`: an item that arrives with deleted content is deleted when it
+  integrates**, and its range joins the transaction's delete set, as Yjs
+  `ContentDeleted.integrate` does, so `OnUpdate` bytes, encoded state and
+  snapshots carry the deletion. A V2 GC struct no longer adds its range to the
+  delete set. From @sjawhar's #340.
+- **`crdt`: a failed apply's landed update writes parked structs in clock
+  order**, and the V1 encoder writes a struct an earlier one overlaps only
+  from where that one ends, so no struct goes out at a clock it does not hold.
+- **`crdt`: parking a struct in front of those parked before it no longer moves
+  every parked span.** The pending queue's clock cover keeps its spans in blocks
+  of at most 1,024, so a park moves at most one block's spans. Finding the
+  block is a binary search, and a block that splits shifts the list of blocks,
+  so both still grow with the queue, far more slowly.
+
 ## [1.64.0] — 2026-12-20
 
 ### Added
