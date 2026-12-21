@@ -14,8 +14,9 @@ the websocket server relays them, and `Server.Inject` now relays that part to
 local peers when a relayed update fails partway, where it sent nothing.
 
 **Reconnects no longer fill the pending queue with copies.** A re-sent struct
-the queue already holds parks once, as in Yjs, and the pending cap counts only
-the clocks a park adds.
+the queue already holds parks once, as in Yjs: it parks without the clocks the
+queue holds at its start and end, and one the queue holds whole does not count
+toward the pending cap.
 
 **Deleted content arrives deleted.** An item that arrives with deleted content
 is deleted as it integrates and its range joins the transaction's delete set,

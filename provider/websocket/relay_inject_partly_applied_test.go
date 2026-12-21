@@ -180,3 +180,28 @@ func TestInteg_Inject_PartlyAppliedUpdateReachesLocalPeers(t *testing.T) {
 		})
 	}
 }
+
+// A landed part past MaxUpdateBytes still reaches local peers: the room already holds it.
+func TestInteg_Inject_PartlyAppliedUpdatePastMaxUpdateBytesReachesLocalPeers(t *testing.T) {
+	relay := cluster.NewMemRelay()
+	defer func() { require.NoError(t, relay.Close()) }()
+	srv := ygws.NewServer()
+	srv.MaxUpdateBytes = 1
+	require.NoError(t, srv.AttachRelay(relay))
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	peerDoc := crdt.New(crdt.WithClientID(7))
+	conn := dial(t, ts, "room")
+	drainHandshake(t, conn, peerDoc)
+	err := srv.Inject(context.Background(), cluster.Inbound{Room: "room", Kind: cluster.KindSync, Data: invalidStringEdit(t)})
+	require.ErrorIs(t, err, crdt.ErrInvalidUpdate)
+	require.NotErrorIs(t, err, ygws.ErrUpdateTooLarge)
+	room := srv.GetDoc("room")
+	require.Equal(t, "hello", room.GetText("t").ToString())
+
+	outer, payload := readOne(t, conn, 2*time.Second)
+	require.Equal(t, uint64(0), outer)
+	applySync(t, peerDoc, payload)
+	require.Equal(t, crdt.EncodeStateAsUpdateV1(room, nil), crdt.EncodeStateAsUpdateV1(peerDoc, nil))
+}

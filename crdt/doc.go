@@ -1204,7 +1204,7 @@ func (d *Doc) StateVector() StateVector {
 func (d *Doc) StructCount() int {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return d.store.Count()
+	return d.store.count()
 }
 
 // ClientCount returns how many clients the document holds structs from, as

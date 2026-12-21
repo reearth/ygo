@@ -1063,11 +1063,10 @@ func (s *Server) Inject(ctx context.Context, in cluster.Inbound) error {
 		defer s.markIdleIfEmpty(rm)
 		landed, held, err := rm.applyRelayed(in.Data)
 		if err != nil {
-			// The room and its observers already hold landed, so local peers need it too.
+			// The room and its observers already hold landed, so local peers get it
+			// whatever its size, as a peer's partly applied update reaches them.
 			if landed != nil {
-				if berr := s.broadcastUpdate(ctx, in.Room, landed, false); berr != nil {
-					return errors.Join(err, berr)
-				}
+				rm.writeUpdate(landed)
 			}
 			return err
 		}

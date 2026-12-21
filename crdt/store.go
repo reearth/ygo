@@ -434,10 +434,10 @@ func (s *StructStore) resolvePendingMoves(txn *Transaction, client ClientID) {
 	s.shrinkPendingMoveMap()
 }
 
-// Count returns how many structs the store holds, every client's together. It
+// count returns how many structs the store holds, every client's together. It
 // sums the clients' slices because a running total would have to be kept in
 // step by every write to them.
-func (s *StructStore) Count() int {
+func (s *StructStore) count() int {
 	n := 0
 	for _, items := range s.clients {
 		n += len(items)

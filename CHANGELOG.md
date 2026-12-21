@@ -21,8 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed apply left parked**, not only what it integrated, so a peer given that
   update parks what the document parks. `provider/websocket` relays it as
   before, and **`Server.Inject`** now broadcasts it to local peers when a
-  relayed update fails partway, where it used to send nothing. From @sjawhar's
-  #340.
+  relayed update fails partway, where it used to send nothing, whatever
+  `MaxUpdateBytes` is, since the room already holds it. From @sjawhar's #340.
 - **`crdt`: `WithClientID` panics for a client ID past 2^55−1**, the largest a
   V2 update can carry. Such a document already panicked in
   `EncodeStateAsUpdateV2`, and every decoder refused its updates. From
@@ -33,8 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`crdt`: a re-sent parked struct parks once, as in Yjs.** A reconnecting
   peer re-sends structs a room already holds parked, and each copy parked
   again, so reconnects could fill `MaxPendingItems` with copies. A struct
-  whose clocks the queue holds now parks without them, and the pending cap
-  counts only the clocks a park adds. From @sjawhar's #340.
+  sent again now parks without the clocks the queue already holds at its start
+  and end, and one the queue holds whole does not count toward the pending cap.
+  From @sjawhar's #340.
 - **`crdt`: an item that arrives with deleted content is deleted when it
   integrates**, and its range joins the transaction's delete set, as Yjs
   `ContentDeleted.integrate` does, so `OnUpdate` bytes, encoded state and
