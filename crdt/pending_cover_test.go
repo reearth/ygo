@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -347,7 +348,7 @@ func TestUnit_PendingBudget_AGCCopyInACollectedGroupCounts(t *testing.T) {
 	require.Equal(t, 1, room.PendingStats().Items)
 }
 
-// A park whose insertions would move more than coverInsertWork spans merges
+// A batch park whose structs fill the gap below a span merges
 // them in one pass per client; the cover then equals the one built from
 // scratch, and the batch joins the span it touches.
 func TestUnit_PendingCover_ABatchParkJoinsTheSpanItTouches(t *testing.T) {
@@ -360,7 +361,7 @@ func TestUnit_PendingCover_ABatchParkJoinsTheSpanItTouches(t *testing.T) {
 		p.items = append(p.items, item(4*i+100, 1))
 	}
 	p.coverOf()
-	const k = coverInsertWork/spans + 1 // more insertion work than the bound
+	const k = 60
 	batch := make([]*Item, 0, k+1)
 	for c := range uint64(k) {
 		batch = append(batch, item(c, 1))
@@ -368,8 +369,8 @@ func TestUnit_PendingCover_ABatchParkJoinsTheSpanItTouches(t *testing.T) {
 	batch = append(batch, item(k, 100-k))
 	p.items = append(p.items, batch...)
 	p.addCover(batch)
-	require.Equal(t, sortedSpans(p.items, false), p.cover.spans)
-	require.Equal(t, clockSpan{0, 101}, p.cover.spans[2][0], "the batch joins the span at clock 100")
+	require.Equal(t, sortedSpans(p.items, false), coverAll(p.cover.spans))
+	require.Equal(t, clockSpan{0, 101}, p.cover.spans[2].all()[0], "the batch joins the span at clock 100")
 }
 
 // A batch park that merges as one span touching the end of the cover joins
@@ -384,15 +385,15 @@ func TestUnit_PendingCover_ASingleSpanBatchJoinsTheLastSpan(t *testing.T) {
 		p.items = append(p.items, item(4*i+100, 1))
 	}
 	p.coverOf()
-	last := p.cover.spans[2][spans-1].end
-	const k = coverInsertWork/spans + 1 // more insertion work than the bound
+	last := p.cover.spans[2].all()[spans-1].end
+	const k = 60
 	batch := make([]*Item, 0, k)
 	for c := range uint64(k) {
 		batch = append(batch, item(last+c, 1))
 	}
 	p.items = append(p.items, batch...)
 	p.addCover(batch)
-	got := p.cover.spans[2]
+	got := p.cover.spans[2].all()
 	require.Len(t, got, spans)
 	require.Equal(t, clockSpan{last - 1, last + k}, got[spans-1])
 	for i := 1; i < len(got); i++ {
@@ -458,7 +459,7 @@ func TestUnit_PendingCover_Spans(t *testing.T) {
 	for _, it := range []*Item{item(10, 2), item(4, 2), item(12, 3), item(6, 1), item(20, 1)} {
 		add(it)
 	}
-	require.Equal(t, []clockSpan{{4, 7}, {10, 15}, {20, 21}}, p.coverOf().spans[1])
+	require.Equal(t, []clockSpan{{4, 7}, {10, 15}, {20, 21}}, p.coverOf().spans[1].all())
 	for _, tc := range []struct{ start, end, want uint64 }{
 		{4, 7, 7}, {5, 6, 6}, {4, 9, 7}, {3, 5, 3}, {10, 15, 15}, {14, 16, 15}, {15, 16, 15}, {7, 10, 7}, {20, 21, 21}, {8, 8, 8},
 	} {
@@ -475,8 +476,8 @@ func TestUnit_PendingCover_Spans(t *testing.T) {
 	add(item(30, 1))
 	add(item(25, 1))
 	add(item(7, 3))
-	require.Equal(t, []clockSpan{{4, 15}, {20, 21}, {25, 26}, {30, 31}}, p.cover.spans[1])
-	require.Equal(t, sortedSpans(p.items, false), p.cover.spans)
+	require.Equal(t, []clockSpan{{4, 15}, {20, 21}, {25, 26}, {30, 31}}, p.cover.spans[1].all())
+	require.Equal(t, sortedSpans(p.items, false), coverAll(p.cover.spans))
 }
 
 // A resend whose one struct spans the parked tail and new clocks is sliced at
@@ -505,4 +506,68 @@ func TestUnit_PendingQueue_AResentStructSpanningTheParkedTailIsSliced(t *testing
 		require.Equal(t, writer.GetText("t").ToString(), room.GetText("t").ToString(), "v2=%v", v2)
 		require.Equal(t, EncodeStateAsUpdateV1(writer, nil), EncodeStateAsUpdateV1(room, nil), "v2=%v", v2)
 	}
+}
+
+// coverAll is each client's spans in m, in order.
+func coverAll(m map[ClientID]*spanList) map[ClientID][]clockSpan {
+	out := make(map[ClientID][]clockSpan, len(m))
+	for c, l := range m {
+		out[c] = l.all()
+	}
+	return out
+}
+
+// A spanList built by single adds, in any order and across block splits, holds
+// the spans a sort and merge of the same structs gives.
+func TestUnit_SpanList_AddsMatchASortAndMerge(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 9))
+	for _, n := range []int{1, 50, 5 * spanBlock} {
+		l := &spanList{}
+		var items []*Item
+		for range n {
+			start := rng.Uint64N(uint64(8 * n))
+			length := 1 + rng.IntN(4)
+			if rng.IntN(50) == 0 {
+				length = 1 + rng.IntN(16*n) // one that swallows many spans, across blocks
+			}
+			items = append(items, &Item{ID: ID{Client: 1, Clock: start}, Content: NewContentDeleted(length)})
+			l.add(start, start+uint64(length))
+			for _, b := range l.blocks {
+				require.NotEmpty(t, b)
+				require.LessOrEqual(t, len(b), spanBlock)
+			}
+		}
+		require.Equal(t, sortedSpans(items, false)[1], l.all(), "n=%d", n)
+	}
+}
+
+// Parking each struct in front of those parked before it costs the same per
+// struct however many are parked.
+func TestPerf_PendingCover_ParkingInFrontIsLinear(t *testing.T) {
+	// Instrumented builds distort the ratio.
+	if testing.Short() || raceEnabled || testing.CoverMode() != "" {
+		t.Skip("timing test")
+	}
+	parkInFront := func(n int) time.Duration {
+		ups := make([][]byte, n)
+		for i := range n {
+			it := &Item{ID: ID{Client: 2, Clock: uint64(2 * (n - i))}, Origin: &ID{Client: 9}, Content: NewContentString("x")}
+			ups[i] = encodeStructStoreV1(map[ClientID][]*Item{2: {it}}, newDeleteSet(), nil)
+		}
+		room := New(WithClientID(1), WithMaxPendingItems(1<<20))
+		start := time.Now()
+		for _, u := range ups {
+			require.NoError(t, ApplyUpdateV1(room, u, nil))
+		}
+		return time.Since(start)
+	}
+	const small, large = 5000, 40000 // 8×: linear ≈ 8×, quadratic ≈ 64×
+	// Interleaved, so CPU load during the run hits both sizes alike.
+	var s, l time.Duration
+	for range 3 {
+		s += parkInFront(small)
+		l += parkInFront(large)
+	}
+	t.Logf("%v → %v", s, l)
+	require.Less(t, l, 24*s+20*time.Millisecond, "parking in front of the queue grows superlinearly")
 }

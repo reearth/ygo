@@ -14,14 +14,111 @@ type clockSpan struct{ start, end uint64 }
 // pendingCover is the clock spans a pending queue holds per client, with GC
 // structs kept apart because only a parked GC struct holds a GC copy.
 type pendingCover struct {
-	spans map[ClientID][]clockSpan
-	gc    map[ClientID][]clockSpan
+	spans map[ClientID]*spanList
+	gc    map[ClientID]*spanList
+}
+
+// spanBlock is the most spans a spanList block holds before it splits.
+const spanBlock = 1024
+
+// spanList is a client's sorted, coalesced spans, kept in blocks so an insert
+// moves at most one block and the block list, not every span after it.
+type spanList struct{ blocks [][]clockSpan }
+
+// newSpanList holds the sorted, coalesced spans.
+func newSpanList(spans []clockSpan) *spanList {
+	l := &spanList{}
+	for len(spans) > 0 {
+		n := min(len(spans), spanBlock/2)
+		l.blocks = append(l.blocks, slices.Clone(spans[:n]))
+		spans = spans[n:]
+	}
+	return l
+}
+
+// all is the list's spans in order, in a new slice.
+func (l *spanList) all() []clockSpan {
+	if l == nil {
+		return nil
+	}
+	var out []clockSpan
+	for _, b := range l.blocks {
+		out = append(out, b...)
+	}
+	return out
+}
+
+// first is the position of the first span whose end is above clock, or at or
+// above it when touch; b is len(l.blocks) when there is none.
+func (l *spanList) first(clock uint64, touch bool) (b, k int) {
+	if l == nil {
+		return 0, 0
+	}
+	past := func(sp clockSpan) bool { return sp.end > clock || touch && sp.end == clock }
+	b = sort.Search(len(l.blocks), func(i int) bool { return past(l.blocks[i][len(l.blocks[i])-1]) })
+	if b == len(l.blocks) {
+		return b, 0
+	}
+	blk := l.blocks[b]
+	return b, sort.Search(len(blk), func(i int) bool { return past(blk[i]) })
+}
+
+// at is the span at a position first returned, if there is one.
+func (l *spanList) at(b, k int) (clockSpan, bool) {
+	if l == nil || b >= len(l.blocks) {
+		return clockSpan{}, false
+	}
+	return l.blocks[b][k], true
+}
+
+// add adds [start, end), merging the spans it overlaps or touches.
+func (l *spanList) add(start, end uint64) {
+	b, k := l.first(start, true)
+	if sp, ok := l.at(b, k); !ok || sp.start > end {
+		l.insertAt(b, k, clockSpan{start, end})
+		return
+	}
+	merged := clockSpan{min(start, l.blocks[b][k].start), end}
+	for {
+		sp, ok := l.at(b, k)
+		if !ok || sp.start > merged.end {
+			break
+		}
+		merged.end = max(merged.end, sp.end)
+		l.blocks[b] = slices.Delete(l.blocks[b], k, k+1)
+		if len(l.blocks[b]) == 0 {
+			l.blocks = slices.Delete(l.blocks, b, b+1)
+		} else if k == len(l.blocks[b]) {
+			b, k = b+1, 0
+		}
+	}
+	b, k = l.first(merged.start, false)
+	l.insertAt(b, k, merged)
+}
+
+// insertAt puts sp at the position, splitting a block that grows past spanBlock.
+func (l *spanList) insertAt(b, k int, sp clockSpan) {
+	if len(l.blocks) == 0 {
+		l.blocks = [][]clockSpan{{sp}}
+		return
+	}
+	if b == len(l.blocks) {
+		b, k = b-1, len(l.blocks[b-1])
+	}
+	blk := slices.Insert(l.blocks[b], k, sp)
+	if len(blk) <= spanBlock {
+		l.blocks[b] = blk
+		return
+	}
+	half := len(blk) / 2
+	l.blocks[b] = slices.Clip(blk[:half])
+	l.blocks = slices.Insert(l.blocks, b+1, slices.Clone(blk[half:]))
 }
 
 // isGCStruct reports whether it is a GC placeholder (wire tag 0).
 func isGCStruct(it *Item) bool { return it.Deleted && it.isGCOrphan() }
 
-func (c *pendingCover) of(gc bool) map[ClientID][]clockSpan {
+func (c *pendingCover) of(gc bool) map[ClientID]*spanList {
 	if gc {
 		return c.gc
 	}
@@ -31,9 +128,18 @@ func (c *pendingCover) of(gc bool) map[ClientID][]clockSpan {
 // coverOf is p's cover, built on first use and kept current by addCover.
 func (p *pendingUpdate) coverOf() *pendingCover {
 	if p.cover == nil {
-		p.cover = &pendingCover{spans: sortedSpans(p.items, false), gc: sortedSpans(p.items, true)}
+		p.cover = &pendingCover{spans: spanLists(sortedSpans(p.items, false)), gc: spanLists(sortedSpans(p.items, true))}
 	}
 	return p.cover
+}
+
+// spanLists keeps each client's sorted spans in a spanList.
+func spanLists(m map[ClientID][]clockSpan) map[ClientID]*spanList {
+	out := make(map[ClientID]*spanList, len(m))
+	for c, spans := range m {
+		out[c] = newSpanList(spans)
+	}
+	return out
 }
 
 // sortedSpans is the merged spans of items (GC structs only when gcOnly) per
@@ -95,89 +201,32 @@ func coalesce(list []clockSpan) []clockSpan {
 	return merged
 }
 
-// coverInsertWork is the span-move count above which addCover merges per
-// client, since insertion stops being cheaper there.
-const coverInsertWork = 1 << 19
-
 // addCover adds the clocks of items just parked in p to p's cover, if any.
 func (p *pendingUpdate) addCover(items []*Item) {
 	if p.cover == nil {
 		return
 	}
-	work := 0
 	for _, it := range items {
-		work += len(p.cover.spans[it.ID.Client]) + 1
+		insertSpan(p.cover.spans, it)
 		if isGCStruct(it) {
-			work += len(p.cover.gc[it.ID.Client]) + 1
-		}
-		if work > coverInsertWork {
-			break
-		}
-	}
-	if work <= coverInsertWork {
-		for _, it := range items {
-			insertSpan(p.cover.spans, it)
-			if isGCStruct(it) {
-				insertSpan(p.cover.gc, it)
-			}
-		}
-		return
-	}
-	for _, gc := range []bool{false, true} {
-		add := sortedSpans(items, gc)
-		m := p.cover.of(gc)
-		for client, list := range add {
-			m[client] = mergeSpans(m[client], list)
+			insertSpan(p.cover.gc, it)
 		}
 	}
 }
 
 // insertSpan adds its clocks to m, merging the spans they overlap or touch.
-func insertSpan(m map[ClientID][]clockSpan, it *Item) {
+func insertSpan(m map[ClientID]*spanList, it *Item) {
 	start := it.ID.Clock
 	end := start + uint64(it.Content.Len())
 	if end <= start {
 		return
 	}
-	spans := m[it.ID.Client]
-	i := sort.Search(len(spans), func(k int) bool { return spans[k].end >= start })
-	j := i
-	for j < len(spans) && spans[j].start <= end {
-		j++
+	l := m[it.ID.Client]
+	if l == nil {
+		l = &spanList{}
+		m[it.ID.Client] = l
 	}
-	if i == j {
-		spans = slices.Insert(spans, i, clockSpan{start, end})
-	} else {
-		spans[i] = clockSpan{min(start, spans[i].start), max(end, spans[j-1].end)}
-		spans = slices.Delete(spans, i+1, j)
-	}
-	m[it.ID.Client] = spans
-}
-
-// mergeSpans merges two sorted, coalesced span lists into one.
-func mergeSpans(a, b []clockSpan) []clockSpan {
-	if len(a) == 0 {
-		return b
-	}
-	if len(b) == 1 && b[0].start > a[len(a)-1].end {
-		return append(a, b[0])
-	}
-	out := make([]clockSpan, 0, len(a)+len(b))
-	i, j := 0, 0
-	for i < len(a) || j < len(b) {
-		var s clockSpan
-		if j == len(b) || (i < len(a) && a[i].start <= b[j].start) {
-			s, i = a[i], i+1
-		} else {
-			s, j = b[j], j+1
-		}
-		if n := len(out); n > 0 && s.start <= out[n-1].end {
-			out[n-1].end = max(out[n-1].end, s.end)
-		} else {
-			out = append(out, s)
-		}
-	}
-	return out
+	l.add(start, end)
 }
 
 // heldUntil is the first clock of [max(clock, from), end) of client that p
@@ -187,12 +236,12 @@ func (p *pendingUpdate) heldUntil(client ClientID, clock, from, end uint64, gc b
 	if p == nil || start >= end {
 		return start
 	}
-	spans := p.coverOf().of(gc)[client]
-	i := sort.Search(len(spans), func(k int) bool { return spans[k].end > start })
-	if i == len(spans) || spans[i].start > start {
+	l := p.coverOf().of(gc)[client]
+	sp, ok := l.at(l.first(start, false))
+	if !ok || sp.start > start {
 		return start
 	}
-	return min(spans[i].end, end)
+	return min(sp.end, end)
 }
 
 // holds reports whether p holds every clock of [max(clock, from), end) of
@@ -204,12 +253,12 @@ func (p *pendingUpdate) holds(client ClientID, clock, from, end uint64, gc bool)
 // heldTailFrom is where the span of p holding end-1 of [start, end) starts,
 // when it starts after start, or else end.
 func (p *pendingUpdate) heldTailFrom(client ClientID, start, end uint64, gc bool) uint64 {
-	spans := p.coverOf().of(gc)[client]
-	i := sort.Search(len(spans), func(k int) bool { return spans[k].end >= end })
-	if i == len(spans) || spans[i].start >= end || spans[i].start <= start {
+	l := p.coverOf().of(gc)[client]
+	sp, ok := l.at(l.first(end, true))
+	if !ok || sp.start >= end || sp.start <= start {
 		return end
 	}
-	return spans[i].start
+	return sp.start
 }
 
 // unparked trims only item's held front and tail, so an arrival spanning a gap in the queue's clocks parks the clocks past the gap again.

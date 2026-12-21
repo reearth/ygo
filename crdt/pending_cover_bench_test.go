@@ -181,7 +181,7 @@ func BenchmarkPendingParkOutOfOrder(b *testing.B) {
 
 // BenchmarkPendingParkBatch times one update parking k structs of client 2
 // between the s spans the queue holds for client 2 (out of order, each behind
-// a gap): addCover's insertion below coverInsertWork, its merge above.
+// a gap): addCover's insertion.
 func BenchmarkPendingParkBatch(b *testing.B) {
 	item := func(clock uint64) *Item {
 		return &Item{ID: ID{Client: 2, Clock: clock}, Origin: &ID{Client: 9, Clock: 0}, Content: NewContentDeleted(1)}
@@ -258,8 +258,8 @@ func BenchmarkPendingParkGCBatch(b *testing.B) {
 					b.Fatal(err)
 				}
 				c := doc.store.pending.coverOf()
-				if len(c.spans[2]) != 1 || len(c.gc[2]) != s {
-					b.Fatalf("spans %d, gc spans %d", len(c.spans[2]), len(c.gc[2]))
+				if len(c.spans[2].all()) != 1 || len(c.gc[2].all()) != s {
+					b.Fatalf("spans %d, gc spans %d", len(c.spans[2].all()), len(c.gc[2].all()))
 				}
 				b.StartTimer()
 				if err := ApplyUpdateV1(doc, u, nil); err != nil {
