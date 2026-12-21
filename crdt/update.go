@@ -138,9 +138,9 @@ func ApplyUpdateV1With(doc *Doc, update []byte, origin any, opts ApplyOptions) (
 // deletions it has made and the structs it parked, or returns nil when there
 // are none. Each client's new structs are found by binary search from
 // txn.beforeState, so the cost is proportional to the clients in the store
-// plus what txn added and parked. A client's parked structs follow its added
-// ones, whole, past a skip where the store has a gap, so a reader parks each
-// as the store did. Called with the document lock held.
+// plus what txn added and parked. A client's parked structs sit among its
+// added ones by clock, whole, past a skip where the store has a gap, so a
+// reader parks each as the store did. Called with the document lock held.
 func encodeTxnV1Locked(txn *Transaction) []byte {
 	store := txn.doc.store
 	perClient := make(map[ClientID][]*Item)
@@ -171,8 +171,7 @@ func encodeTxnV1Locked(txn *Transaction) []byte {
 	ds := cloneDeleteSet(txn.deleteSet)
 	for client, items := range parked {
 		slices.SortFunc(items, func(a, b *Item) int { return cmp.Compare(a.ID.Clock, b.ID.Clock) })
-		// Clip so the append copies rather than writing past the store's slice.
-		perClient[client] = append(slices.Clip(perClient[client]), items...)
+		perClient[client] = mergeByClock(perClient[client], items)
 		if first := items[0].ID.Clock; first < sv.Clock(client) {
 			// A parked struct that starts below what the reader holds is sent
 			// whole, as the store parked it, not cut at the reader's clock.
@@ -197,6 +196,20 @@ func encodeTxnV1Locked(txn *Transaction) []byte {
 		return nil
 	}
 	return encodeStructStoreV1(perClient, ds, sv)
+}
+
+// mergeByClock merges two clock-ordered struct slices into a new one, a's
+// struct first where both start at the same clock.
+func mergeByClock(a, b []*Item) []*Item {
+	out := make([]*Item, 0, len(a)+len(b))
+	for len(a) > 0 && len(b) > 0 {
+		if b[0].ID.Clock < a[0].ID.Clock {
+			out, b = append(out, b[0]), b[1:]
+		} else {
+			out, a = append(out, a[0]), a[1:]
+		}
+	}
+	return append(append(out, a...), b...)
 }
 
 // withoutParked is the sorted, disjoint ranges less the clocks at or above

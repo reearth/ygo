@@ -274,8 +274,8 @@ func (h *candidateHeap) pop() {
 	}
 }
 
-// encodeStructStoreV1 encodes per-client struct slices (clock-ordered,
-// non-overlapping) plus a delete set into a V1 update. Clock gaps within a
+// encodeStructStoreV1 encodes per-client clock-ordered struct slices plus a
+// delete set into a V1 update; a struct's part an earlier one covers is left out. Clock gaps within a
 // client are filled with skip structs (info tag 10). sv filters out structs
 // fully below the receiver's state.
 func encodeStructStoreV1(perClient map[ClientID][]*Item, ds DeleteSet, sv StateVector) []byte {
@@ -324,6 +324,14 @@ func encodeStructStoreV1(perClient map[ClientID][]*Item, ds DeleteSet, sv StateV
 					startClock = clk
 					expected = clk
 					started = true
+				}
+				if clk < expected {
+					// An earlier struct already covers this one's start.
+					if end <= expected {
+						continue
+					}
+					offset += int(expected - clk)
+					clk = expected
 				}
 				if clk > expected {
 					ents = append(ents, entry{skip: clk - expected})
