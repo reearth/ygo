@@ -6,10 +6,7 @@ import (
 	"testing"
 )
 
-// failingAfterParking is a V1 update in which client 6 inserts "ok", which
-// integrates, and client 5 inserts "xy" after client 9's "Z", which the
-// receiver lacks, so it parks; its delete set is cut short, so the apply fails
-// after both. filler is client 9's "Z".
+// failingAfterParking integrates "ok", parks "xy" behind the missing "Z" (filler) and then fails.
 func failingAfterParking(t *testing.T) (update, filler []byte) {
 	t.Helper()
 	z := New(WithClientID(9))
@@ -51,10 +48,7 @@ func requireSame(t *testing.T, room, peer *Doc, when string) {
 	}
 }
 
-// A failed apply's landed update carries what it parked, so a peer that
-// applies it parks the same structs and, once the missing predecessor arrives
-// and both apply it, shows what the room shows. V1 through ApplyUpdateV1Landed,
-// V2 through the same encoding of the transaction.
+// A peer given a failed apply's landed update must park what the room parked, in V1 and V2.
 func TestUnit_ApplyUpdateLanded_CarriesWhatTheFailedApplyParked(t *testing.T) {
 	v1, filler := failingAfterParking(t)
 	valid := append(v1[:len(v1)-3:len(v1)-3], 0)

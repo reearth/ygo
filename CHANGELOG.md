@@ -44,9 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`crdt`: a failed apply's landed update writes parked structs in clock
   order**, and the V1 encoder writes a struct an earlier one overlaps only
   from where that one ends, so no struct goes out at a clock it does not hold.
-- **`crdt`: parking a struct in front of those parked before it costs the same
-  however many are parked.** The pending queue's clock cover keeps its spans
-  in blocks, so one update no longer moves every span after the one it adds.
+- **`crdt`: parking a struct in front of those parked before it no longer moves
+  every parked span.** The pending queue's clock cover keeps its spans in blocks
+  of at most 1,024, so a park moves at most one block's spans. Finding the
+  block is a binary search, and a block that splits shifts the list of blocks,
+  so both still grow with the queue, far more slowly.
 
 ## [1.64.0] — 2026-12-20
 

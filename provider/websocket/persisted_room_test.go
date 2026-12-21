@@ -145,19 +145,8 @@ func relayedUpdates(t *testing.T, conn *gws.Conn, room string) [][]byte {
 	}
 }
 
-// A persisting room (persistingServer) relays and stores exactly what an
-// update that fails partway committed (crdt.ApplyUpdateV1Landed). The room
-// holds 100 deletions and 40 parked entries. The editor's update inserts
-// "abc", which integrates, and sets five entries on a map the room never
-// received, which park well inside the cap; its delete set is cut short, so
-// the apply fails after them. The update is small enough that no check reads
-// it before the apply. The sender gets SyncStatus(0); the other peer gets one
-// document update carrying the three characters and the five parked entries
-// (not the room's earlier parked entries, not its deletions), and ends with
-// the room's text and parked entries; the room stores the three characters,
-// once, as the update its observers are handed, with no parked entry and no
-// deletion it did not already hold (a stored update carries the room's whole
-// delete set, as every OnUpdate update does).
+// A partly applied update must reach other peers as integrated plus parked, and
+// storage as only what the room's observers are handed.
 func TestInteg_PersistedRoom_PartlyAppliedUpdateRelaysAndStoresWhatLanded(t *testing.T) {
 	srv, ts, adapter := persistingServer(t, 200)
 	editorDoc := crdt.New(crdt.WithClientID(7))
@@ -182,9 +171,6 @@ func TestInteg_PersistedRoom_PartlyAppliedUpdateRelaysAndStoresWhatLanded(t *tes
 		require.NoError(t, crdt.ApplyUpdateV1(watcherDoc, u, nil))
 	}
 	require.Equal(t, 40, room.PendingStats().Items)
-	// The update that only parked stores nothing.
-	require.Eventually(t, func() bool { return len(adapter.stored()) >= 2 }, 5*time.Second, 5*time.Millisecond)
-	storedBefore := len(adapter.stored())
 
 	author := crdt.New(crdt.WithClientID(1))
 	root := author.GetMap("m")
@@ -219,9 +205,12 @@ func TestInteg_PersistedRoom_PartlyAppliedUpdateRelaysAndStoresWhatLanded(t *tes
 	assert.Equal(t, room.GetText("t").ToString(), watcherDoc.GetText("t").ToString(), "the other peer ends with the room's text")
 	assert.Equal(t, room.PendingStats(), watcherDoc.PendingStats(), "the other peer parks what the room parks")
 
-	require.Eventually(t, func() bool { return len(adapter.stored()) >= storedBefore+1 }, 5*time.Second, 5*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, srv.Shutdown(ctx), "Shutdown joins the persistence writes")
 	stored := adapter.stored()
-	require.Len(t, stored, storedBefore+1, "the room stores the part once")
+	// The insertion, the deletions and the landed part; the update that only parked stores nothing.
+	require.Len(t, stored, 3, "the room stores the part once")
 	storedIDs, err := crdt.ContentIDsFromUpdateV1(stored[len(stored)-1])
 	require.NoError(t, err)
 	assert.Equal(t, ids.Inserts.Clients(), storedIDs.Inserts.Clients(), "the room stores the editor's structs")

@@ -11,17 +11,12 @@ import (
 	ygsync "github.com/reearth/ygo/sync"
 )
 
-// A client whose tail parks in the room, waiting for another client's edit
-// the room has not received, reconnects ten times and sends the tail again
-// each time, as a client re-sends what the room did not acknowledge. The room
-// parks the tail once: its pending count stays at the tail's structs, and with
-// the room's pending cap at exactly that many, no resend is refused.
+// Reconnecting clients re-send a parked tail, which must park once so a cap of exactly its size refuses no resend.
 func TestInteg_ResentParkedTailParksOnce(t *testing.T) {
 	const tail = 5
 	srv, ts := hocuspocusServer(t, func(srv *ygws.Server) { srv.MaxPendingItems = tail })
 
-	// Client 9 writes "ab"; the room never gets it. Client 7 has it and types
-	// after it, one keystroke per update.
+	// The room never gets client 9's "ab", which client 7 types after.
 	other := crdt.New(crdt.WithClientID(9))
 	other.Transact(func(txn *crdt.Transaction) { txn.GetText("t").Insert(txn, 0, "ab", nil) })
 	writer := crdt.New(crdt.WithClientID(7))

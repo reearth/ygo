@@ -7,10 +7,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A failed apply's landed bytes are encoded at commit, after the GC and the
-// end-of-transaction merges, as OnUpdate's are: they are OnUpdate's bytes plus
-// the structs the apply left parked. With GC on, the map entry the apply both
-// integrated and overwrote goes out as a tombstone in both.
+// A failed apply's landed bytes are OnUpdate's, encoded at commit after the GC
+// and merges, plus the structs the apply left parked.
 func TestUnit_ApplyUpdateV1Landed_EncodedAfterGC(t *testing.T) {
 	for _, gc := range []bool{true, false} {
 		t.Run(map[bool]string{true: "GC on", false: "GC off"}[gc], func(t *testing.T) { landedEqualsOnUpdate(t, gc) })
@@ -48,12 +46,11 @@ func landedEqualsOnUpdate(t *testing.T, gc bool) {
 	v, _ = room.GetMap("k").Get("a")
 	require.Equal(t, "second", v, "the overwrite integrated")
 	require.Len(t, published, 1)
-	// Both sides go through the merge, which writes each struct's info as Yjs's
-	// mergeUpdates does.
+	// The merge writes each struct's info as Yjs's mergeUpdates does.
 	parked := EncodeStateAsUpdateV1(editor, beforeParked)
 	want, err := MergeUpdatesV1(published[0], parked)
 	require.NoError(t, err)
-	got, err := MergeUpdatesV1(landed, parked)
+	got, err := MergeUpdatesV1(landed)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 	require.Equal(t, 4, room.PendingStats().Items)

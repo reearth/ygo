@@ -9,10 +9,7 @@ import (
 	ygsync "github.com/reearth/ygo/sync"
 )
 
-// An update that integrates "ok", parks "xy" (it follows a "Z" the room lacks)
-// and then fails on a delete set cut short must reach the other peers with
-// "xy" parked. When a third peer later sends the "Z", the room drains "xy";
-// a watcher that only followed the relay must show the same text.
+// A watcher that only follows the relay must hold a failed update's parked part until its dependency arrives.
 func TestInteg_PartlyAppliedUpdate_RelaysWhatItParked(t *testing.T) {
 	srv, ts := hocuspocusServer(t, nil)
 	z := crdt.New(crdt.WithClientID(9))
