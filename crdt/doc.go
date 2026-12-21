@@ -1197,40 +1197,20 @@ func (d *Doc) StateVector() StateVector {
 	return d.store.StateVector()
 }
 
-// StructCount returns how many structs the document holds: the items of every
-// client, deleted items and the placeholders of garbage-collected ones
-// included. A struct holds a run of content, not one element, and an insert or
-// a delete inside a run splits it, so the count follows how the content was
-// edited and how it arrived, not only what it is. It is this replica's count:
-// text typed one character per transaction is a struct per character on the
-// writer and on a replica that applied each transaction's update, and one
-// struct on a replica that loads the writer's state in one update.
-//
-// Structs parked until a missing dependency arrives are not counted until they
-// integrate (PendingStats reports them), and a subdocument's structs are
-// counted by its own Doc.
-//
-// StructCount walks the document's clients, not its structs, and allocates
-// nothing. It takes the document's read lock, and so must not be called
-// inside a Transact callback (see Transact and GetText).
+// StructCount returns how many structs the document holds, deleted and
+// garbage-collected ones included; a split run counts each piece. Parked
+// structs (PendingStats) and a subdocument's are not counted. It allocates
+// nothing and takes the read lock, so do not call it inside Transact.
 func (d *Doc) StructCount() int {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.store.Count()
 }
 
-// ClientCount returns how many clients the document holds structs from: every
-// client with an item in the document, whether deleted or garbage-collected
-// since, so a client counts from the first of its writes that integrates here
-// and stays counted. It is the number of clients StateVector returns.
-//
-// A client that has only deleted is not counted, nor is a client whose every
-// struct is parked until a missing dependency arrives (PendingStats reports
-// them), and a subdocument's clients are counted by its own Doc.
-//
-// ClientCount allocates nothing and takes the same time however many clients
-// the document holds. It takes the document's read lock, and so must not be
-// called inside a Transact callback (see Transact and GetText).
+// ClientCount returns how many clients the document holds structs from, as
+// StateVector would; a client that only deleted, or whose structs are all
+// parked, is not counted. It allocates nothing and takes the read lock, so do
+// not call it inside Transact.
 func (d *Doc) ClientCount() int {
 	d.mu.RLock()
 	defer d.mu.RUnlock()

@@ -27,14 +27,6 @@ func rewriteBlocks(doc *Doc, frag *YXmlFragment, round int) {
 	})
 }
 
-func structCount(doc *Doc) int {
-	n := 0
-	for _, items := range doc.store.clients {
-		n += len(items)
-	}
-	return n
-}
-
 // A server that only applies its client's updates holds a rewritten document
 // in as many structs and bytes as Yjs 13.6.30, without RunGC: the transaction
 // GC collects the deleted blocks' children and the transaction-end merge
@@ -54,7 +46,7 @@ func TestUnit_GC_ServerHoldsARewrittenDocumentAsYjsDoes(t *testing.T) {
 		}
 		updates = updates[:0]
 	}
-	if n := structCount(server); n != 2025 {
+	if n := server.StructCount(); n != 2025 {
 		t.Fatalf("server holds %d structs, Yjs holds 2025", n)
 	}
 	state := EncodeStateAsUpdateV1(server, nil)
@@ -65,7 +57,7 @@ func TestUnit_GC_ServerHoldsARewrittenDocumentAsYjsDoes(t *testing.T) {
 	if err := ApplyUpdateV1(loaded, state, nil); err != nil {
 		t.Fatal(err)
 	}
-	if n := structCount(loaded); n != 2025 {
+	if n := loaded.StructCount(); n != 2025 {
 		t.Fatalf("a replica loaded from the server holds %d structs, want 2025", n)
 	}
 	if got, want := loaded.GetXmlFragment("body").ToXML(), frag.ToXML(); got != want {
@@ -84,12 +76,12 @@ func TestUnit_RunGC_CollectsChildrenOfDeletedTypes(t *testing.T) {
 	for r := 0; r < 200; r++ {
 		rewriteBlocks(doc, frag, r)
 	}
-	if n := structCount(doc); n <= 2025 {
+	if n := doc.StructCount(); n <= 2025 {
 		t.Fatalf("%d structs before RunGC: the transaction GC ran", n)
 	}
 	um.Destroy()
 	RunGC(doc)
-	n := structCount(doc)
+	n := doc.StructCount()
 	// Yjs 13.6.30 holds this document in 2,025 structs after the same writes:
 	// per rewrite, 5 block tombstones and 5 GC runs, plus the 5 live blocks.
 	if n != 2025 {
