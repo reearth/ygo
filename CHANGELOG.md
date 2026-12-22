@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.65.1] — 2026-12-22
+
+### Fixed
+
+- **`crdt`: work on one map key no longer walks past the items of other keys
+  (#473).** Applying an update that overwrites many keys of a large `YMap` was
+  quadratic when the map had an `Observe` callback, or when another client had
+  overwritten the same keys concurrently. The items of one key now stay next to
+  each other in the list, so `YMapEvent.Keys`, the conflict scan and undo only
+  visit that key.
+- **`crdt`: concurrent map writes no longer spend `ApplyOptions.MaxIntegrateScan`
+  on unrelated keys (#473).** A valid update that overwrote many contested keys
+  of a large map could be refused with `ErrIntegrateScanBudget`.
+
 ## [1.65.0] — 2026-12-21
 
 ### Added
