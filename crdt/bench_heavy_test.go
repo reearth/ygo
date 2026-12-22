@@ -4,38 +4,36 @@ package crdt
 
 import (
 	"math/rand"
+	"strings"
 	"testing"
 )
 
 // nHeavy is the document size used by the heavy-tier 100k random-access
-// benchmarks below. These are gated behind the benchheavy build tag because
-// building a 100k-element document is too slow for the default PR test gate.
+// benchmarks below.
 const nHeavy = 100_000
 
-// buildHeavyTextDoc builds a doc whose YText "t" contains n single-character
-// inserts, appended one at a time (mirrors buildTextDoc in bench_test.go but
-// lives here so this file has no dependency on non-benchheavy helpers).
+// buildHeavyTextDoc builds a doc whose YText "t" holds n characters. One bulk
+// insert leaves the same single struct as n appends in one transaction, which
+// merge at commit but cost O(n^2) to make.
 func buildHeavyTextDoc(n int) (*Doc, *YText) {
 	doc := New(WithClientID(ClientID(1)))
 	txt := doc.GetText("t")
 	doc.Transact(func(txn *Transaction) {
-		for i := 0; i < n; i++ {
-			txt.Insert(txn, txt.Len(), "a", nil)
-		}
+		txt.Insert(txn, 0, strings.Repeat("a", n), nil)
 	})
 	return doc, txt
 }
 
-// buildHeavyArrayDoc builds a doc whose YArray "a" contains n scalar
-// elements, appended one at a time.
+// buildHeavyArrayDoc builds a doc whose YArray "a" holds n scalar elements, in
+// one bulk insert for the reason buildHeavyTextDoc gives.
 func buildHeavyArrayDoc(n int) (*Doc, *YArray) {
 	doc := New(WithClientID(ClientID(1)))
 	arr := doc.GetArray("a")
-	doc.Transact(func(txn *Transaction) {
-		for i := 0; i < n; i++ {
-			arr.Insert(txn, arr.Len(), []any{i})
-		}
-	})
+	vals := make([]any, n)
+	for i := range vals {
+		vals[i] = i
+	}
+	doc.Transact(func(txn *Transaction) { arr.Insert(txn, 0, vals) })
 	return doc, arr
 }
 

@@ -35,7 +35,8 @@ go version go1.26.5 darwin/arm64
   (`-count=1`), as a drift artifact. The nightly heavy tier uses `-count=3`: `crdt`
   alone costs ~6.5min per sample, so six samples did not fit in the run, and a
   drift artifact produced every night is worth more than six samples in a run
-  that never finishes.
+  that never finishes. A nightly is skipped when `main`'s head commit already
+  passed one.
 - This document's numbers use `-count=3` (light tier) and `-count=1`
   (`-benchtime=10x`, heavy tier) — enough to sanity-check the shape of the
   numbers, not a substitute for `benchstat old.txt new.txt` when evaluating a
