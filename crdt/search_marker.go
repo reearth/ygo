@@ -159,9 +159,7 @@ func (t *abstractType) findMarkerRO(index int) (*Item, int) {
 // read-only.
 //
 // Ports Yjs AbstractType.findMarker (src/types/AbstractType.js): locate the
-// nearest existing marker, walk right/left to the item containing index, then
-// walk left until that item can't merge with its left neighbour (same client &&
-// contiguous clock) so a marker never points at the middle of a mergeable run.
+// nearest existing marker, then walk right/left to the item containing index.
 func (t *abstractType) findMarkerMut(index int) (*Item, int) {
 	if index > 0 && !t.disableMarkers && t.start != nil {
 		t.markPositionAt(index)
@@ -175,8 +173,8 @@ func (t *abstractType) findMarkerMut(index int) (*Item, int) {
 }
 
 // markPositionAt performs the Yjs findMarker walk purely for its side effect:
-// installing/refreshing a search marker at the canonical (non-mid-run) item
-// that contains rendered position index. It never returns the lookup result
+// installing/refreshing a search marker at the item that contains rendered
+// position index. It never returns the lookup result
 // (findMarkerMut derives that from findMarkerRO) and must run under the write
 // lock. Precondition: index > 0, !t.disableMarkers, t.start != nil.
 func (t *abstractType) markPositionAt(index int) {
@@ -227,17 +225,16 @@ func (t *abstractType) markPositionAt(index int) {
 			pindex -= n
 		}
 	}
-	// Iterate left until p can't merge with its left neighbour, so the marker
-	// never points at the middle of a run that a later merge would collapse.
-	// The clock-contiguity condition is broader than true mergeability (which
-	// additionally requires matching MovedBy/Deleted/etc.), so it only ever
-	// backs the marker up further than strictly necessary — always safe. The
-	// pindex adjustment uses renderedStep so it stays the rendered start of p.
-	for p.Left != nil &&
-		p.Left.ID.Client == p.ID.Client &&
-		p.Left.ID.Clock+uint64(p.Left.Content.Len()) == p.ID.Clock {
+	// Step left to an item that renders: findMarkerRO walks from the head when
+	// its marker's item does not. Unlike Yjs, do not back up to the start of a
+	// run that may merge at commit, which makes appends within one transaction
+	// quadratic; absorb keeps a marker inside such a run accurate.
+	for p.Left != nil {
+		if renders, _, _ := t.renderedStep(p); renders {
+			break
+		}
 		p = p.Left
-		if countable, n, _ := t.renderedStep(p); countable {
+		if renders, n, _ := t.renderedStep(p); renders {
 			pindex -= n
 		}
 	}

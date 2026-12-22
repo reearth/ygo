@@ -1,3 +1,25 @@
+## v1.65.1
+
+**Who is affected: anyone who adds many items to a `YText` or `YArray` with
+separate calls inside one `Transact`,** such as an importer that inserts one
+line or one element at a time. No API, wire format or behaviour change.
+
+**Large imports in one transaction now take linear time.** Each insert at the
+end walked back over everything the transaction had already added, so doubling
+the import made it four times slower. Yjs has the same cost. Mixed inserts and
+deletes in one transaction are faster too. Time for one transaction on an Apple
+M4 Max:
+
+| one-character inserts | before | after |
+|---|---|---|
+| 5,000 | 115 ms | 1.1 ms |
+| 10,000 | 459 ms | 2.2 ms |
+| 20,000 | 1.83 s | 4.6 ms |
+| 100,000 | 46.6 s | 24 ms |
+
+A single insert of the whole content, or one transaction per insert, was not
+affected and costs what it did.
+
 ## v1.65.0
 
 **Who is affected: `provider/websocket` and cluster servers, and `crdt` users
