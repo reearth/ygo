@@ -1,7 +1,7 @@
 ## v1.65.1
 
-**Who is affected: `crdt` users and servers with large `YMap`s.** No wire
-format or API change.
+**Who is affected: `crdt` users and servers with large `YMap`s, XML undo, or
+attributes on a `Y.Text`.** No wire format or API change.
 
 **Overwriting many keys of a large map no longer takes seconds.** Applying such
 an update was quadratic when the map had an `Observe` callback, or when another
@@ -12,6 +12,13 @@ items of all others. It now only visits the items of its own key (#473).
 `ApplyOptions.MaxIntegrateScan` or `Server.MaxIntegrateScan` set, concurrent
 overwrites of many keys counted the items of unrelated keys, and could be
 refused with `ErrIntegrateScanBudget`.
+
+**XML children and text no longer get lost next to attributes.** Undo could
+restore an XML child right after an attribute of its element, and text could be
+inserted right after an attribute that Yjs set on a `Y.Text`. Other peers read
+such a child or text as a value of that attribute and did not show it. Text
+attributes also counted in `YText.Len`. The values of each key or attribute are
+now in a list of their own, as in Yjs.
 
 ## v1.65.0
 
