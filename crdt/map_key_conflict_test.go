@@ -3,6 +3,7 @@ package crdt
 import (
 	"encoding/base64"
 	"fmt"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -145,5 +146,131 @@ func TestUnit_Item_XmlChildrenIgnoreConcurrentAttribute(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// requireKeysAdjacent fails unless the items of each key are next to each other
+// in every type, with itemMap naming the last of them.
+func requireKeysAdjacent(t *testing.T, d *Doc) {
+	t.Helper()
+	seen := map[*abstractType]bool{}
+	for _, items := range d.store.clients {
+		for _, stored := range items {
+			parent := stored.Parent
+			if parent == nil || seen[parent] {
+				continue
+			}
+			seen[parent] = true
+			ended := map[string]bool{}
+			for item := parent.start; item != nil; item = item.Right {
+				if item.ParentSub == nil {
+					continue
+				}
+				key := *item.ParentSub
+				require.False(t, ended[key], "the items of key %q are apart", key)
+				if item.Right == nil || !parentSubEqual(item.Right.ParentSub, item.ParentSub) {
+					ended[key] = true
+					require.Same(t, item, parent.itemMap[key], "itemMap does not name the last item of key %q", key)
+				}
+			}
+		}
+	}
+}
+
+func overwriteKeys(t testing.TB, client ClientID, state []byte, keys int, value string) (update []byte) {
+	t.Helper()
+	d := New(WithClientID(client))
+	defer d.Destroy()
+	if state != nil {
+		require.NoError(t, ApplyUpdateV1(d, state, nil))
+	}
+	m := d.GetMap("map")
+	d.OnUpdate(func(u []byte, _ any) { update = u })
+	d.Transact(func(txn *Transaction) {
+		for i := 0; i < keys; i++ {
+			m.Set(txn, fmt.Sprint(i), value)
+		}
+	})
+	return update
+}
+
+// Each overwrite competes with one concurrent value of its key, so a bound of
+// one scanned item per key is enough whatever else the map holds.
+func TestUnit_Item_ConcurrentOverwritesScanOnlyTheirKey(t *testing.T) {
+	const keys = 300
+	base := overwriteKeys(t, 1, nil, keys, "base")
+	a, b := overwriteKeys(t, 2, base, keys, "a"), overwriteKeys(t, 3, base, keys, "b")
+	for _, order := range [][2][]byte{{a, b}, {b, a}} {
+		d := New(WithClientID(4))
+		require.NoError(t, ApplyUpdateV1(d, base, nil))
+		require.NoError(t, ApplyUpdateV1(d, order[0], nil))
+		_, _, err := ApplyUpdateV1With(d, order[1], nil, ApplyOptions{MaxIntegrateScan: keys})
+		require.NoError(t, err)
+		for key, value := range d.GetMap("map").Entries() {
+			require.Equal(t, "b", value, "key %s", key)
+		}
+		requireKeysAdjacent(t, d)
+		d.Destroy()
+	}
+}
+
+// integrate keeps the items of each key adjacent, whatever order updates arrive
+// in. An element's attributes and children share one list, so both are edited.
+func TestUnit_Item_KeysStayAdjacentUnderConcurrentEdits(t *testing.T) {
+	for seed := uint64(0); seed < 200; seed++ {
+		r := rand.New(rand.NewPCG(seed, 0))
+		docs := make([]*Doc, 3)
+		inbox := make([][][]byte, len(docs))
+		for i := range docs {
+			docs[i] = New(WithClientID(ClientID(r.IntN(1<<30))), WithGC(seed%2 == 0))
+			docs[i].GetMap("map")
+			docs[i].GetXmlFragment("xml")
+			docs[i].OnUpdate(func(u []byte, origin any) {
+				for j := range docs {
+					if origin == nil && j != i {
+						inbox[j] = append(inbox[j], u)
+					}
+				}
+			})
+		}
+		deliver := func(i int) {
+			for len(inbox[i]) > 0 {
+				k := r.IntN(len(inbox[i]))
+				u := inbox[i][k]
+				inbox[i] = append(inbox[i][:k:k], inbox[i][k+1:]...)
+				require.NoError(t, ApplyUpdateV1(docs[i], u, "remote"))
+			}
+		}
+		element := NewYXmlElement("e")
+		xml := docs[0].GetXmlFragment("xml")
+		docs[0].Transact(func(txn *Transaction) { xml.InsertElement(txn, 0, element) })
+		deliver(1)
+		deliver(2)
+		for step := 0; step < 60; step++ {
+			i := r.IntN(len(docs))
+			m := docs[i].GetMap("map")
+			e := docs[i].GetXmlFragment("xml").Children()[0].(*YXmlElement)
+			key := fmt.Sprint(r.IntN(5))
+			at := r.IntN(e.Len() + 1)
+			switch r.IntN(7) {
+			case 0:
+				deliver(i)
+			case 1:
+				docs[i].Transact(func(txn *Transaction) { m.Delete(txn, key) })
+			case 2:
+				docs[i].Transact(func(txn *Transaction) { e.SetAttribute(txn, key, fmt.Sprint(step)) })
+			case 3:
+				docs[i].Transact(func(txn *Transaction) { e.InsertElement(txn, at, NewYXmlElement("c")) })
+			default:
+				docs[i].Transact(func(txn *Transaction) { m.Set(txn, key, step) })
+			}
+			requireKeysAdjacent(t, docs[i])
+		}
+		for i := range docs {
+			deliver(i)
+			requireKeysAdjacent(t, docs[i])
+			require.Equal(t, docs[0].GetMap("map").Entries(), docs[i].GetMap("map").Entries(), "seed %d", seed)
+			require.Equal(t, docs[0].GetXmlFragment("xml").ToXML(), docs[i].GetXmlFragment("xml").ToXML(), "seed %d", seed)
+		}
 	}
 }

@@ -68,6 +68,17 @@ func parentSubEqual(a, b *string) bool {
 	return *a == *b
 }
 
+// firstOfKey returns the leftmost item of a map key, or nil if the key has none.
+// The items of all keys share one list, in which integrate keeps the items of
+// each key adjacent (Yjs links the items of each key separately).
+func (t *abstractType) firstOfKey(key string) *Item {
+	item := t.itemMap[key]
+	for item != nil && item.Left != nil && item.Left.ParentSub != nil && *item.Left.ParentSub == key {
+		item = item.Left
+	}
+	return item
+}
+
 // strPtr returns a pointer to a copy of s — used when setting a map key so the
 // stored pointer is stable and independent of the caller's variable.
 func strPtr(s string) *string { return &s }
@@ -123,11 +134,15 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 
 	// Determine the starting scan position: immediately right of the left origin.
 	left := item.Left
-	var o *Item
-	if left == nil {
-		o = item.Parent.start
-	} else {
+	var o, first *Item
+	switch {
+	case left != nil:
 		o = left.Right
+	case item.ParentSub != nil:
+		first = item.Parent.firstOfKey(*item.ParentSub)
+		o = first
+	default:
+		o = item.Parent.start
 	}
 
 	// Fast path: no conflict scanning needed when there are no items between
@@ -154,6 +169,10 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 		// Scan right until we hit our right origin (item.Right) or the end.
 		scanFrom := txn.scanLeft
 		for o != nil && o != item.Right {
+			// Items of a key are adjacent: at another key, no competitor is left.
+			if item.ParentSub != nil && !parentSubEqual(item.ParentSub, o.ParentSub) {
+				break
+			}
 			// A bounded apply aborts before its scans pass one item more than
 			// the bound, and before this item is linked.
 			if txn.scanBounded {
@@ -205,6 +224,12 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 
 			o = o.Right
 		}
+	}
+
+	// An item that sorts before its key's first item goes right before it, not
+	// to the list head, which keeps the key's items adjacent.
+	if left == nil && first != nil {
+		left = first.Left
 	}
 
 	// Insert item between left and left.Right.
@@ -380,28 +405,11 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 	// key is the RIGHTMOST same-key item in YATA order (Yjs's parent._map value).
 	// YATA placement above already orders concurrent same-key writes
 	// deterministically by (origin, clientID), so this resolution is independent
-	// of arrival order. We must scan past items of OTHER keys (and tombstones) to
-	// the right rather than inspecting only the immediate right neighbour: a
-	// different-key item landing between two same-key items would otherwise make
-	// us falsely believe we are the rightmost, permanently diverging the winner
-	// and losing the key on cross-sync (review finding C-1).
+	// of arrival order. A key's items are adjacent, tombstones included, so the
+	// right neighbour tells whether a more recent value exists.
 	if item.ParentSub != nil {
 		key := *item.ParentSub
-		rightmost := true
-		// A new key has no successor with the same key. Likewise, when the
-		// previous rightmost same-key item is immediately to our left, no
-		// same-key item can be to our right. Avoid scanning unrelated keys for
-		// these common insertion and replacement cases.
-		if previous, exists := item.Parent.itemMap[key]; exists && previous != item.Left {
-			for r := item.Right; r != nil; r = r.Right {
-				if parentSubEqual(r.ParentSub, item.ParentSub) {
-					// A same-key item (live or tombstone) sits to our right and is
-					// therefore the more-recent value — we are superseded.
-					rightmost = false
-					break
-				}
-			}
-		}
+		rightmost := item.Right == nil || !parentSubEqual(item.Right.ParentSub, item.ParentSub)
 		if !rightmost {
 			item.delete(txn)
 		} else {

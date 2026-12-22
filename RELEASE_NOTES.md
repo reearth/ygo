@@ -1,3 +1,18 @@
+## v1.65.1
+
+**Who is affected: `crdt` users and servers with large `YMap`s.** No wire
+format or API change.
+
+**Overwriting many keys of a large map no longer takes seconds.** Applying such
+an update was quadratic when the map had an `Observe` callback, or when another
+client had overwritten the same keys concurrently: each key walked past the
+items of all others. It now only visits the items of its own key (#473).
+
+**A scan bound no longer refuses valid map updates.** With
+`ApplyOptions.MaxIntegrateScan` or `Server.MaxIntegrateScan` set, concurrent
+overwrites of many keys counted the items of unrelated keys, and could be
+refused with `ErrIntegrateScanBudget`.
+
 ## v1.65.0
 
 **Who is affected: `provider/websocket` and cluster servers, and `crdt` users
