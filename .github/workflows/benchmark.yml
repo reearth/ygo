@@ -10,7 +10,7 @@ name: Benchmark
 #
 # Suite (nightly, or workflow_dispatch without `base`): the whole light tier
 # once, the benchheavy tier and the websocket scaling probe, uploaded as a
-# drift artifact.
+# drift artifact. A nightly is skipped when main's head already passed one.
 #
 # The PR run used to be the whole light tier at -count=5 on both sides. That
 # never finished: crdt hit the 11m default test timeout on every run, before
@@ -46,7 +46,39 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  already-tested:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@v2.24.0
+        with:
+          egress-policy: audit
+      - name: Look for a nightly that passed on this commit
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Only scheduled runs count: a dispatch may have been a comparison,
+          # and the API does not show its inputs. If the query fails, the suite
+          # runs.
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/benchmark.yml/runs?event=schedule&status=success&head_sha=$GITHUB_SHA" --jq .total_count) || passed=0
+          echo "$passed scheduled run(s) passed on $GITHUB_SHA"
+          if [ "$passed" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Skipped: a nightly already passed on $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   benchmark:
+    needs: already-tested
+    # already-tested is itself skipped outside the schedule, which would skip
+    # this job too without the status function.
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ (github.event_name == 'pull_request' || inputs.base != '') && 30 || 180 }}
     steps:
