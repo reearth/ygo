@@ -116,10 +116,6 @@ func (a *YArray) computeDelta(txn *Transaction) []Delta {
 
 	t := &a.abstractType
 	for item := t.start; item != nil; item = item.Right {
-		if item.ParentSub != nil {
-			// Map-keyed entries don't belong to the array's sequence; skip.
-			continue
-		}
 		values := item
 		var before, after bool
 		if cm, ok := item.Content.(*ContentMove); ok {

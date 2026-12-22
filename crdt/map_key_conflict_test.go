@@ -3,8 +3,10 @@ package crdt
 import (
 	"encoding/base64"
 	"fmt"
+	"math/rand/v2"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -97,8 +99,8 @@ func TestCompat_MapReplacementInsideDeletedRun(t *testing.T) {
 	}
 }
 
-// XML children and attributes have separate conflict orders even though they
-// share a linked list. Concurrent children retain client order in every delivery.
+// XML children and attributes have separate conflict orders. Concurrent children
+// retain client order in every delivery.
 func TestUnit_Item_XmlChildrenIgnoreConcurrentAttribute(t *testing.T) {
 	for _, version := range []int{1, 2} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
@@ -145,5 +147,250 @@ func TestUnit_Item_XmlChildrenIgnoreConcurrentAttribute(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// requireSeparateLists fails unless every item is in one list only: its key's
+// list when it has a map key, or else its type's sequence.
+func requireSeparateLists(t *testing.T, d *Doc) {
+	t.Helper()
+	parents := map[*abstractType]int{}
+	for _, items := range d.store.clients {
+		for _, item := range items {
+			if item.Parent != nil && !typeCollected(item.Parent) {
+				parents[item.Parent]++
+			}
+		}
+	}
+	for parent, stored := range parents {
+		listed := 0
+		requireList := func(first *Item, key *string) (last *Item) {
+			for item := first; item != nil; last, item = item, item.Right {
+				require.Same(t, last, item.Left)
+				require.True(t, parentSubEqual(key, item.ParentSub), "an item is in the list of another key")
+				listed++
+			}
+			return last
+		}
+		requireList(parent.start, nil)
+		for key := range parent.itemMap {
+			last := requireList(parent.firstOfKey(key), &key)
+			require.Same(t, parent.itemMap[key], last, "itemMap does not name the last item of key %q", key)
+		}
+		require.Equal(t, stored, listed, "items are missing from the lists")
+	}
+}
+
+func overwriteKeys(t testing.TB, client ClientID, state []byte, keys int, value string) (update []byte) {
+	t.Helper()
+	d := New(WithClientID(client))
+	defer d.Destroy()
+	if state != nil {
+		require.NoError(t, ApplyUpdateV1(d, state, nil))
+	}
+	m := d.GetMap("map")
+	d.OnUpdate(func(u []byte, _ any) { update = u })
+	d.Transact(func(txn *Transaction) {
+		for i := 0; i < keys; i++ {
+			m.Set(txn, fmt.Sprint(i), value)
+		}
+	})
+	return update
+}
+
+// Each overwrite competes with one concurrent value of its key, so a bound of
+// one scanned item per key is enough whatever else the map holds.
+func TestUnit_Item_ConcurrentOverwritesScanOnlyTheirKey(t *testing.T) {
+	const keys = 300
+	base := overwriteKeys(t, 1, nil, keys, "base")
+	a, b := overwriteKeys(t, 2, base, keys, "a"), overwriteKeys(t, 3, base, keys, "b")
+	for _, order := range [][2][]byte{{a, b}, {b, a}} {
+		d := New(WithClientID(4))
+		require.NoError(t, ApplyUpdateV1(d, base, nil))
+		require.NoError(t, ApplyUpdateV1(d, order[0], nil))
+		_, _, err := ApplyUpdateV1With(d, order[1], nil, ApplyOptions{MaxIntegrateScan: keys})
+		require.NoError(t, err)
+		for key, value := range d.GetMap("map").Entries() {
+			require.Equal(t, "b", value, "key %s", key)
+		}
+		requireSeparateLists(t, d)
+		d.Destroy()
+	}
+}
+
+// Many clients that each set the same new key send items without an origin,
+// which go before all others when clients arrive in descending order. Finding
+// the key's first item must not walk all of them every time.
+func TestUnit_Item_FirstOfKeyDoesNotWalkTheKeyAgain(t *testing.T) {
+	const clients = 50
+	d := New(WithClientID(1000))
+	defer d.Destroy()
+	m := d.GetMap("map")
+	d.Transact(func(txn *Transaction) {
+		for i := 0; i < clients; i++ {
+			m.Set(txn, "0", i)
+		}
+	})
+	for client := ClientID(clients); client > 0; client-- {
+		require.NoError(t, ApplyUpdateV1(d, overwriteKeys(t, client, nil, 1, "first"), nil))
+		require.Equal(t, client, m.firstOfKey("0").ID.Client)
+	}
+	value, _ := m.Get("0")
+	require.EqualValues(t, clients-1, value)
+
+	// With the list cut near its end, a walk from the last item stops there.
+	cut := m.itemMap["0"].Left
+	left := cut.Left
+	cut.Left = nil
+	first := m.firstOfKey("0")
+	cut.Left = left
+	require.Equal(t, ClientID(1), first.ID.Client, "firstOfKey walked the key's items again")
+	requireSeparateLists(t, d)
+}
+
+// Undo puts a deleted child back next to its old neighbours. Those must never be
+// attributes, or peers read the child as a value of that attribute.
+func TestUnit_Item_UndoKeepsRestoredChildApartFromAttributes(t *testing.T) {
+	for _, dFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dFirst=%v", dFirst), func(t *testing.T) {
+			doc := New(WithClientID(1), WithGC(false))
+			defer doc.Destroy()
+			fragment := doc.GetXmlFragment("x")
+			um := NewUndoManager(doc, []SharedType{fragment}, WithCaptureTimeout(0), WithTrackedOrigins("undo"))
+			defer um.Destroy()
+			element := func(d *Doc) *YXmlElement { return d.GetXmlFragment("x").Children()[0].(*YXmlElement) }
+
+			doc.Transact(func(txn *Transaction) { fragment.InsertElement(txn, 0, NewYXmlElement("e")) })
+			e := element(doc)
+			doc.Transact(func(txn *Transaction) { e.InsertElement(txn, 0, NewYXmlElement("c")) })
+			doc.Transact(func(txn *Transaction) { e.SetAttribute(txn, "k", "a") })
+			doc.Transact(func(txn *Transaction) { e.Delete(txn, 0, 1) }, "undo")
+			doc.Transact(func(txn *Transaction) { fragment.Delete(txn, 0, 1) }, "undo")
+			require.True(t, um.Undo()) // restores e and its attribute
+
+			restored := EncodeStateAsUpdateV1(doc, nil)
+			setK := func(client ClientID, value string) []byte {
+				peer := New(WithClientID(client))
+				defer peer.Destroy()
+				require.NoError(t, ApplyUpdateV1(peer, restored, nil))
+				sv := peer.StateVector()
+				e := element(peer)
+				peer.Transact(func(txn *Transaction) { e.SetAttribute(txn, "k", value) })
+				return EncodeStateAsUpdateV1(peer, sv)
+			}
+			b, d := setK(9, "b"), setK(5, "d")
+
+			require.NoError(t, ApplyUpdateV1(doc, b, nil))
+			if dFirst {
+				require.NoError(t, ApplyUpdateV1(doc, d, nil))
+			}
+			require.True(t, um.Undo()) // restores c
+			if !dFirst {
+				require.NoError(t, ApplyUpdateV1(doc, d, nil))
+			}
+
+			const want = `<e k="b"><c></c></e>`
+			assert.Equal(t, want, fragment.ToXML())
+			reopened := New()
+			defer reopened.Destroy()
+			require.NoError(t, ApplyUpdateV1(reopened, EncodeStateAsUpdateV1(doc, nil), nil))
+			require.Equal(t, want, reopened.GetXmlFragment("x").ToXML())
+			requireSeparateLists(t, doc)
+		})
+	}
+}
+
+// A Yjs text can have attributes, which are not part of its content.
+func TestCompat_TextInsertIgnoresTextAttributes(t *testing.T) {
+	// Generated with yjs@13.6.33. Client 1: insert(0, "ab"), then
+	// setAttribute("k", "v1") and setAttribute("k", "v2").
+	base, err := base64.StdEncoding.DecodeString("AQMBAAQBAXQCYWIhAQF0AWsBqAECAXcCdjIBAQECAQ==")
+	require.NoError(t, err)
+	// The same text after client 2: insert(0, "X"), then insert(3, "Y").
+	const want = "AgICAEQBAAFYhAEBAVkDAQAEAQF0AmFiIQEBdAFrAagBAgF3AnYyAQEBAgE="
+
+	doc := New(WithClientID(2))
+	defer doc.Destroy()
+	require.NoError(t, ApplyUpdateV1(doc, base, nil))
+	text := doc.GetText("t")
+	assert.Equal(t, 2, text.Len())
+	doc.Transact(func(txn *Transaction) { text.Insert(txn, 0, "X", nil) })
+	doc.Transact(func(txn *Transaction) { text.Insert(txn, 3, "Y", nil) })
+	assert.Equal(t, "XabY", text.ToString())
+	require.Equal(t, want, base64.StdEncoding.EncodeToString(EncodeStateAsUpdateV1(doc, nil)))
+}
+
+// Items stay in their own lists and clients agree, whatever order updates
+// arrive in, also when undo and redo restore XML children and attributes.
+func TestUnit_Item_KeysStaySeparateUnderConcurrentEdits(t *testing.T) {
+	for seed := uint64(0); seed < 400; seed++ {
+		r := rand.New(rand.NewPCG(seed, 0))
+		docs := make([]*Doc, 3)
+		undo := make([]*UndoManager, len(docs))
+		inbox := make([][][]byte, len(docs))
+		for i := range docs {
+			docs[i] = New(WithClientID(ClientID(r.IntN(1<<30))), WithGC(seed%2 == 0))
+			docs[i].GetMap("map")
+			xml := docs[i].GetXmlFragment("xml")
+			undo[i] = NewUndoManager(docs[i], []SharedType{xml}, WithCaptureTimeout(0))
+			docs[i].OnUpdate(func(u []byte, origin any) {
+				for j := range docs {
+					if origin != "remote" && j != i {
+						inbox[j] = append(inbox[j], u)
+					}
+				}
+			})
+		}
+		deliver := func(i int) {
+			for len(inbox[i]) > 0 {
+				k := r.IntN(len(inbox[i]))
+				u := inbox[i][k]
+				inbox[i] = append(inbox[i][:k:k], inbox[i][k+1:]...)
+				require.NoError(t, ApplyUpdateV1(docs[i], u, "remote"))
+			}
+		}
+		for step := 0; step < 80; step++ {
+			i := r.IntN(len(docs))
+			m, xml := docs[i].GetMap("map"), docs[i].GetXmlFragment("xml")
+			key := fmt.Sprint(r.IntN(3))
+			// Edit the root, or one of its elements when it has any.
+			parent, element := xml, (*YXmlElement)(nil)
+			if children := xml.Children(); len(children) > 0 && r.IntN(5) > 0 {
+				element = children[r.IntN(len(children))].(*YXmlElement)
+				parent = &element.YXmlFragment
+			}
+			at := r.IntN(parent.Len() + 1)
+			switch op := r.IntN(12); {
+			case op == 0:
+				deliver(i)
+			case op == 1:
+				docs[i].Transact(func(txn *Transaction) { m.Delete(txn, key) })
+			case op == 2:
+				docs[i].Transact(func(txn *Transaction) { m.Set(txn, key, step) })
+			case op <= 4:
+				undo[i].Undo()
+			case op == 5:
+				undo[i].Redo()
+			case op <= 7 && at < parent.Len():
+				docs[i].Transact(func(txn *Transaction) { parent.Delete(txn, at, 1) })
+			case op <= 9 && element != nil:
+				docs[i].Transact(func(txn *Transaction) { element.SetAttribute(txn, key, fmt.Sprint(step)) })
+			default:
+				docs[i].Transact(func(txn *Transaction) {
+					parent.InsertElement(txn, at, NewYXmlElement(fmt.Sprintf("c%d", step)))
+				})
+			}
+			requireSeparateLists(t, docs[i])
+		}
+		for i := range docs {
+			deliver(i)
+			requireSeparateLists(t, docs[i])
+			require.Equal(t, docs[0].GetMap("map").Entries(), docs[i].GetMap("map").Entries(), "seed %d", seed)
+			require.Equal(t, docs[0].GetXmlFragment("xml").ToXML(), docs[i].GetXmlFragment("xml").ToXML(), "seed %d", seed)
+		}
+		for i := range docs {
+			undo[i].Destroy()
+			docs[i].Destroy()
+		}
 	}
 }

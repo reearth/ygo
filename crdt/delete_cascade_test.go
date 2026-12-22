@@ -1,6 +1,7 @@
 package crdt
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -134,6 +135,32 @@ func TestUnit_Item_Delete_CascadeKeepsDepthFirstDeleteSetOrder(t *testing.T) {
 		"nested deletion must visit the root, first child, its descendants, and then the next sibling")
 }
 
+// Map values have no list order between keys, so the cascade visits them in ID
+// order, which also joins their ranges.
+func TestUnit_Item_Delete_CascadeVisitsMapValuesInIDOrder(t *testing.T) {
+	doc := newTestDoc(1)
+	arr := doc.GetArray("outer")
+	outer := NewMapPrelim()
+	doc.Transact(func(txn *Transaction) {
+		arr.PushType(txn, outer)
+		for i := 0; i < 10; i++ {
+			inner := NewMapPrelim()
+			outer.Set(txn, fmt.Sprint(i), inner)
+			inner.Set(txn, "a", i)
+			inner.Set(txn, "b", i)
+		}
+	})
+
+	var deleted []DeleteRange
+	unsubscribe := doc.OnAfterTransaction(func(txn *Transaction) {
+		deleted = append([]DeleteRange(nil), txn.deleteSet.clients[1]...)
+	})
+	defer unsubscribe()
+	doc.Transact(func(txn *Transaction) { arr.Delete(txn, 0, 1) })
+
+	require.Equal(t, []DeleteRange{{Clock: 0, Len: 31}}, deleted)
+}
+
 // B2 (HIGH) — DeleteSet.applyToPartial must split items at range boundaries
 // before tombstoning. Pre-fix, a partial-range delete on a locally-squashed
 // run wiped the entire item, including content outside the declared range.
@@ -237,5 +264,5 @@ func TestUnit_NextDeleteItem_StopsAtTopLevel(t *testing.T) {
 	doc := newTestDoc(1)
 	arr := doc.GetArray("a")
 	doc.Transact(func(txn *Transaction) { arr.Push(txn, []any{1}) })
-	assert.Nil(t, nextDeleteItem(arr.start, &Item{}))
+	assert.Nil(t, nextDeleteItem(arr.start, &Item{}, new([]*Item)))
 }

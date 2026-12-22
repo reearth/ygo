@@ -99,24 +99,17 @@ func (m *YMap) computeKeys(txn *Transaction, keysChanged map[string]struct{}) ma
 	for key := range keysChanged {
 		var preWinner *Item // most recent item live before the txn
 		var postWinner *Item
-		// Walk items in linked-list (YATA) order, not clock order. For
-		// map-keyed entries the rightmost item with a given ParentSub is the
-		// last-write-wins winner regardless of client, so the LAST matching
-		// item we encounter is the winning candidate — exactly what the
-		// `if preLive` / `if !item.Deleted` reassignments below rely on.
-		for item := t.start; item != nil; item = item.Right {
-			if item.ParentSub == nil || *item.ParentSub != key {
-				continue
-			}
-			beforeClock := txn.beforeState.Clock(item.ID.Client)
-			isNew := item.ID.Clock >= beforeClock
+		// Walk items in linked-list (YATA) order, not clock order: the rightmost
+		// item with a given ParentSub is the last-write-wins winner regardless of
+		// client. itemMap holds the rightmost, so the first match on the way left
+		// is the winner.
+		for item := t.itemMap[key]; item != nil && (preWinner == nil || postWinner == nil); item = item.Left {
+			isNew := item.ID.Clock >= txn.beforeState.Clock(item.ID.Client)
 			// Was live before this txn?
-			deletedInTxn := txn.deleteSet.IsDeleted(item.ID)
-			preLive := !isNew && (!item.Deleted || deletedInTxn)
-			if preLive {
+			if preWinner == nil && !isNew && (!item.Deleted || txn.deleteSet.IsDeleted(item.ID)) {
 				preWinner = item
 			}
-			if !item.Deleted {
+			if postWinner == nil && !item.Deleted {
 				postWinner = item
 			}
 		}
