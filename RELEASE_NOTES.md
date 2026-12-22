@@ -19,6 +19,25 @@ inserted right after an attribute that Yjs set on a `Y.Text`. Other peers read
 such a child or text as a value of that attribute and did not show it. Text
 attributes also counted in `YText.Len`. The values of each key or attribute are
 now in a list of their own, as in Yjs.
+**Who is affected: anyone who adds many items to a `YText` or `YArray` with
+separate calls inside one `Transact`,** such as an importer that inserts one
+line or one element at a time. No API, wire format or behaviour change.
+
+**Large imports in one transaction now take linear time.** Each insert at the
+end walked back over everything the transaction had already added, so doubling
+the import made it four times slower. Yjs has the same cost. Mixed inserts and
+deletes in one transaction are faster too. Time for one transaction on an Apple
+M4 Max:
+
+| one-character inserts | before | after |
+|---|---|---|
+| 5,000 | 115 ms | 1.1 ms |
+| 10,000 | 459 ms | 2.2 ms |
+| 20,000 | 1.83 s | 4.6 ms |
+| 100,000 | 46.6 s | 24 ms |
+
+A single insert of the whole content, or one transaction per insert, was not
+affected and costs what it did.
 
 ## v1.65.0
 

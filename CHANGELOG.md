@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`crdt`: attributes that Yjs sets on a `Y.Text` no longer count as text.**
   They added to `YText.Len` and shifted positions, and text inserted next to one
   was lost on other peers.
+- **`crdt`: appending items one at a time inside one `Transact` is no longer
+  quadratic.** A `YText.Insert`, `YArray.Insert` or `YArray.Push` at the end
+  walked back over every item the transaction had already added, because none of
+  them merge until it commits. 20,000 one-character inserts took 1.8 s and now
+  take about 5 ms. The document and its encoded updates are unchanged.
 
 ## [1.65.0] — 2026-12-21
 

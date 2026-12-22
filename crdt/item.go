@@ -703,13 +703,23 @@ func (left *Item) mergeable(right *Item) bool {
 // removes right from the store.
 func (left *Item) absorb(right *Item) {
 	// A marker on right now names left, whose start is left's length earlier.
+	// left keeps one marker, so a merged run does not fill the cache.
 	if t := left.Parent; t != nil {
 		_, n, _ := t.renderedStep(left)
-		for i := range t.markers {
-			if t.markers[i].item == right {
-				t.markers[i].item = left
-				t.markers[i].index -= n
+		marked := false
+		for i := 0; i < len(t.markers); i++ {
+			m := &t.markers[i]
+			if m.item == right {
+				m.item = left
+				m.index -= n
+			} else if m.item != left {
+				continue
 			}
+			if marked {
+				t.markers = slices.Delete(t.markers, i, i+1)
+				i--
+			}
+			marked = true
 		}
 	}
 	switch lc := left.Content.(type) {
