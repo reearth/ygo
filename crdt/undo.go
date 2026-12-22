@@ -558,15 +558,15 @@ func (u *UndoManager) redoItem(txn *Transaction, item *Item, rest []*Item, p *re
 			}
 			right = right.Right
 		}
-	} else if nextSameKey(item) != nil {
+	} else if item.Right != nil {
 		// Map entry since overwritten: walk past values this undo deletes or
 		// that are undo/redo history; any other later value is a remote edit,
 		// which undo must not overwrite (Yjs redoItem).
 		left = item
-		for r := nextSameKey(left); r != nil && (r.redone != nil || p.insertions.IsDeleted(r.ID) || u.deletedByStacks(p.snap, r.ID) || collectedWithParent(r)); r = nextSameKey(left) {
+		for r := left.Right; r != nil && (r.redone != nil || p.insertions.IsDeleted(r.ID) || u.deletedByStacks(p.snap, r.ID) || collectedWithParent(r)); r = left.Right {
 			left = u.followRedone(txn, r)
 		}
-		if left == nil || nextSameKey(left) != nil {
+		if left == nil || left.Right != nil {
 			return nil
 		}
 		// The walk ran in the deleted container; chain after the key's entry in
@@ -817,15 +817,6 @@ func appendContents(dst Content, rest []*Item) Content {
 	return dst
 }
 
-// nextSameKey returns the next item to the right holding the same map key
-// (Yjs's item.right; integrate keeps the items of one key adjacent).
-func nextSameKey(item *Item) *Item {
-	if r := item.Right; r != nil && parentSubEqual(r.ParentSub, item.ParentSub) {
-		return r
-	}
-	return nil
-}
-
 // collectedWithParent reports whether r ends its key's chain in content-less
 // tombstones inside a deleted container: what a sender that collected the
 // container sends, where Yjs sends GC structs that join no list and so never
@@ -834,7 +825,7 @@ func collectedWithParent(r *Item) bool {
 	if pi := r.Parent.item; pi == nil || !pi.Deleted {
 		return false
 	}
-	for ; r != nil; r = nextSameKey(r) {
+	for ; r != nil; r = r.Right {
 		if _, gced := r.Content.(*ContentDeleted); !gced {
 			return false
 		}

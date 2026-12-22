@@ -437,17 +437,15 @@ func (d *Doc) getOrCreateType(name string) *abstractType {
 }
 
 // upgradeRawType moves raw's state into dst, stores dst in d.share[name], and
-// repoints every struct parented to raw: integrated ones all sit on its list,
+// repoints every struct parented to raw: integrated ones all sit on its lists,
 // and parked ones would otherwise integrate into the discarded placeholder.
 // Must be called with d.mu held.
 func (d *Doc) upgradeRawType(raw *rawType, dst sharedType, name string) {
 	at := dst.baseType()
-	*at = raw.abstractType // copy all fields (doc, start, itemMap, length, item, name)
+	*at = raw.abstractType // copy all fields (doc, start, itemMap, keyStart, length, item, name)
 	at.owner = dst
 	at.cleanFormatting = false
-	for item := at.start; item != nil; item = item.Right {
-		item.Parent = at
-	}
+	at.eachItem(func(item *Item) { item.Parent = at })
 	if d.store.pending != nil {
 		for _, item := range d.store.pending.items {
 			if item.Parent == &raw.abstractType {

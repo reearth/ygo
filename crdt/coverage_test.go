@@ -1620,9 +1620,9 @@ func TestUnit_YXmlFragment_InsertAtStart_WithExisting(t *testing.T) {
 	assert.Equal(t, "b", children[1].(*YXmlElement).NodeName)
 }
 
-// ── deleteChildRange: skip deleted item and ParentSub != "" item ─────────────
+// ── deleteChildRange: skip deleted item ───────────────────────────────────
 
-func TestUnit_YXmlFragment_DeleteChildRange_SkipsDeletedAndAttributes(t *testing.T) {
+func TestUnit_YXmlFragment_DeleteChildRange_SkipsDeleted(t *testing.T) {
 	// Insert three children, delete the middle one, then call Delete(1,1) which
 	// now wants to delete the second non-deleted child (index=1 of live items).
 	// The loop must skip the tombstoned item (item.Deleted path).

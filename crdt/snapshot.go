@@ -437,26 +437,21 @@ func (g *gcContents) get(length int) *ContentDeleted {
 
 // gcTypeItems turns every item under root into a GC struct without recursion, so nesting depth does not grow the stack.
 func gcTypeItems(root *abstractType, contents *gcContents) {
-	t, child := root, root.start
-	for {
-		if child == nil {
-			// Dropping the key map is cheaper than clearing it; integrate
-			// makes a new one if an item still arrives for a key.
-			t.start, t.itemMap = nil, nil
-			if t == root {
-				return
+	for types := []*abstractType{root}; len(types) > 0; {
+		t := types[len(types)-1]
+		types = types[:len(types)-1]
+		t.eachItem(func(item *Item) {
+			if ct, ok := item.Content.(*ContentType); ok && ct.Type != nil {
+				types = append(types, ct.Type)
 			}
-			child, t = t.item, t.item.Parent
-		} else if ct, ok := child.Content.(*ContentType); ok && ct.Type != nil {
-			t, child = ct.Type, ct.Type.start
-			continue
-		}
-		next := child.Right
-		if _, ok := child.Content.(*ContentDeleted); !ok {
-			child.Content = contents.get(child.Content.Len())
-		}
-		child.markGCOrphan()
-		child = next
+			if _, ok := item.Content.(*ContentDeleted); !ok {
+				item.Content = contents.get(item.Content.Len())
+			}
+			item.markGCOrphan()
+		})
+		// Dropping the key maps is cheaper than clearing them; integrate
+		// makes new ones if an item still arrives for a key.
+		t.start, t.itemMap, t.keyStart = nil, nil, nil
 	}
 }
 
@@ -479,9 +474,9 @@ func collectDeletedLocked(doc *Doc, contents *gcContents) {
 			case *ContentDeleted:
 			case *ContentType:
 				if c.Type != nil {
-					// Dropping the key map is cheaper than clearing it; integrate
-					// makes a new one if an item still arrives for a key.
-					c.Type.start, c.Type.itemMap = nil, nil
+					// Dropping the key maps is cheaper than clearing them; integrate
+					// makes new ones if an item still arrives for a key.
+					c.Type.start, c.Type.itemMap, c.Type.keyStart = nil, nil, nil
 				} else {
 					item.Content = contents.get(c.Len())
 				}

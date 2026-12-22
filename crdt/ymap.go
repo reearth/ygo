@@ -101,12 +101,9 @@ func (m *YMap) computeKeys(txn *Transaction, keysChanged map[string]struct{}) ma
 		var postWinner *Item
 		// Walk items in linked-list (YATA) order, not clock order: the rightmost
 		// item with a given ParentSub is the last-write-wins winner regardless of
-		// client. A key's items are adjacent and itemMap holds the rightmost, so
-		// the first match on the way left is the winner.
+		// client. itemMap holds the rightmost, so the first match on the way left
+		// is the winner.
 		for item := t.itemMap[key]; item != nil && (preWinner == nil || postWinner == nil); item = item.Left {
-			if item.ParentSub == nil || *item.ParentSub != key {
-				break
-			}
 			isNew := item.ID.Clock >= txn.beforeState.Clock(item.ID.Client)
 			// Was live before this txn?
 			if preWinner == nil && !isNew && (!item.Deleted || txn.deleteSet.IsDeleted(item.ID)) {
