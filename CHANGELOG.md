@@ -41,7 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   evicted with one.
 - **`provider/websocket`: `ErrStorePermanent`.** A `StoreUpdate` or `Compact`
   error wrapping it drops the room's batch and closes that room instance and
-  its peers, with the `*PeerClose` the error wraps.
+  its peers, with the `*PeerClose` the error wraps. Nothing more of the instance
+  is stored, commits made after its worker retired included.
 - **`crdt`: `ApplyUpdateV1Seq`, `DocContainsUpdateV1Seq` and
   `Doc.CommitSeq`.** They report, under the apply's or the read's lock, the
   commit number (see `OnCommit`) that covers an update, and whether anything of

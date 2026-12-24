@@ -98,8 +98,8 @@ func (a *residentStore) holdNext(t *testing.T, op string) (entered <-chan struct
 	return started, release
 }
 
-func (a *residentStore) LoadResident(_ string, doc *crdt.Doc) ([]byte, error) {
-	if err := a.record(context.Background(), "load", doc); err != nil {
+func (a *residentStore) LoadResident(ctx context.Context, _ string, doc *crdt.Doc) ([]byte, error) {
+	if err := a.record(ctx, "load", doc); err != nil {
 		return nil, err
 	}
 	a.mu.Lock()
@@ -545,6 +545,60 @@ func TestUnit_ResidentAdapter_PermanentErrorClosesTheRoom(t *testing.T) {
 			awaitClosed(t, r.persistDone, "the room's worker to exit")
 			assert.Nil(t, residentRoom(s, "r"))
 			assert.Equal(t, want, a.sequence())
+		})
+	}
+}
+
+// LoadResident gets the context OnLoadDocument gets, the loading caller's.
+func TestUnit_ResidentAdapter_LoadGetsTheCallersContext(t *testing.T) {
+	s, a, _ := newResidentServer(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	a.setOn(func(ctx context.Context, _ string, _ *crdt.Doc) error { return ctx.Err() })
+	_, _, err := s.getOrCreateRoom(ctx, "r")
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// A panic in LoadResident fails the load with an error that names it.
+func TestUnit_ResidentAdapter_LoadPanicNamesTheMethod(t *testing.T) {
+	s, a, _ := newResidentServer(t, nil)
+	a.setOn(func(context.Context, string, *crdt.Doc) error { panic("boom") })
+	_, _, err := s.getOrCreateRoom(context.Background(), "r")
+	require.ErrorContains(t, err, "LoadResident panic")
+	a.setOn(nil)
+}
+
+// A permanent error storing a late commit ends the retired instance's stores: a
+// later commit to its document makes no call. A transient one does not, and the
+// next instance of the name is left alone.
+func TestUnit_ResidentAdapter_LateCommitPermanentError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{"permanent", fmt.Errorf("document deleted: %w", ErrStorePermanent), []string{"store A"}},
+		{"transient", errResidentStore, []string{"store A", "store A"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, a, _ := newResidentServer(t, nil)
+			old := openRoom(t, s)
+			evictRoom(t, s, old)
+			next := openRoom(t, s)
+			a.setOn(func(_ context.Context, op string, doc *crdt.Doc) error {
+				if op == "store" && doc == old.doc {
+					return tc.err
+				}
+				return nil
+			})
+			applyEdit(old, "x", 0)
+			applyEdit(old, "y", 0)
+			applyEdit(next, "z", 0)
+			flushRoom(t, next)
+
+			want := append([]string{"load A", "compact A", "load B"}, tc.want...)
+			assert.Equal(t, append(want, "store B"), a.sequence())
+			assert.Same(t, next, residentRoom(s, "r"))
 		})
 	}
 }

@@ -95,6 +95,9 @@ func (s *Server) shutdownContext() context.Context {
 // see the room's updates out of commit order. Harmless for a CRDT log — updates
 // merge order-independently — but do not read it as a stronger promise than it
 // is. Errors are logged, not returned: the observer has no caller to report to.
+// An error wrapping ErrStorePermanent also fails the instance as the worker's
+// does (failPermanently), so later commits to its document are dropped without
+// a call to the adapter.
 // Auto-versioning and compaction are deliberately NOT re-run here — the worker
 // already performed its final maybeVersion/maybeCompact, and a stranded update
 // is by definition a late straggler, not a new steady state.
@@ -129,6 +132,9 @@ func (s *Server) persistStranded(r *room, name string, extra *persistItem) {
 		// function exists to save.
 		if err := s.storeUpdate(context.Background(), name, r.doc, update); err != nil {
 			log.Printf("ygo/websocket: StoreUpdate for retired room %q: %v", name, err)
+			if errors.Is(err, ErrStorePermanent) {
+				s.failPermanently(r, name, err)
+			}
 		}
 	}
 
@@ -815,8 +821,9 @@ const (
 // further store and acknowledgement of this room instance, records the close
 // its peers get (the error's *PeerClose, else 4205 "Reset Connection"), and
 // closes the room on another goroutine, since the close waits for the
-// persistence worker that calls this. Only the first call acts; it runs on
-// that worker, the only writer of permanentClose, which is published by the
+// persistence worker that calls this. Only the first call acts. Calls are
+// serialised: they run on that worker or, once it has exited, in
+// persistStranded under persistFallbackMu. permanentClose is published by the
 // store to permanent that follows it.
 func (s *Server) failPermanently(r *room, name string, err error) {
 	if r.permanent.Load() {

@@ -441,13 +441,13 @@ A room name can have two in-memory instances at once: the older one may still be
 
 ```go
 type ResidentAdapter interface {
-    LoadResident(room string, doc *crdt.Doc) ([]byte, error)
+    LoadResident(ctx context.Context, room string, doc *crdt.Doc) ([]byte, error)
     StoreResident(ctx context.Context, room string, doc *crdt.Doc, update []byte) error
     CompactResident(ctx context.Context, room string, doc *crdt.Doc) error
 }
 ```
 
-The server then calls these instead of `LoadDoc`, `StoreUpdate`/`StoreUpdateContext` and `Compact` on every path, the final flush and late commits included. `doc` is the instance's document, the same pointer `OnLoadDocument` and `OnRetainedBatch` receive; use it as an identity and do not change it. An adapter without the interface is called as before.
+The server then calls these instead of `LoadDoc`, `StoreUpdate`/`StoreUpdateContext` and `Compact` on every path, the final flush and late commits included. `doc` is the instance's document, the same pointer `OnLoadDocument` and `OnRetainedBatch` receive. Use it as an identity and do not change it: a change made in `LoadResident` fails the load under `StoredAck`, and without it is accepted but never stored. No hook marks the end of an instance, so key state weakly by `doc`; see [docs/PERSISTENCE.md](docs/PERSISTENCE.md#adapters-that-name-the-room-instance-residentadapter). An adapter without the interface is called as before.
 
 `Server.RoomIdleTimeout` (v1.39.0) goes a step further: instead of unloading a room the instant its last peer disconnects, it keeps the room resident — the durable flush above still runs immediately, but the worker and in-memory doc stay warm — so a peer that reconnects within the timeout reuses the live doc with no `LoadDoc` at all. `Server.MaxResidentRooms` puts an LRU bound on how many idle rooms stay warm at once. Both default to zero, which is the original eager-evict-on-last-peer behaviour; see [Resource limits](#resource-limits) below for the field details.
 

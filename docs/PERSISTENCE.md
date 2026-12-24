@@ -48,7 +48,12 @@ under sustained editing the flush is driven by `PersistCoalesceMaxWait`
 `StoreUpdate` per update.
 
 For durability the implementation should write to stable storage before
-returning; the server does not retry failed writes.
+returning. A coalesced batch whose write fails is kept and written again with
+the room's next flush; with a negative `PersistCoalesceWindow`, a failed write
+is logged and not repeated unless its context was cancelled. Set
+`Server.RetainedRetryFirst` (or `Server.StoredAck`) to retry on a backoff timer
+in both modes. An error wrapping `ErrStorePermanent` is never retried: it drops
+the unstored updates and closes the room.
 
 ### Registering an adapter
 
@@ -669,7 +674,7 @@ implements this optional extension:
 
 ```go
 type ResidentAdapter interface {
-    LoadResident(room string, doc *crdt.Doc) ([]byte, error)
+    LoadResident(ctx context.Context, room string, doc *crdt.Doc) ([]byte, error)
     StoreResident(ctx context.Context, room string, doc *crdt.Doc, update []byte) error
     CompactResident(ctx context.Context, room string, doc *crdt.Doc) error
 }
@@ -682,15 +687,45 @@ The server then calls these on every path in place of `LoadDoc`,
 
 - `doc` is the instance's document: the pointer `OnLoadDocument` and
   `OnRetainedBatch` receive. A room loaded again under the same name has
-  another. Use it as an identity and do not change it.
+  another.
+- Use `doc` as an identity and do not change it. A change made in
+  `LoadResident` fails the load under `StoredAck`; without `StoredAck` it is
+  accepted but never stored.
 - `LoadResident` receives the document still empty, and the server applies the
-  update it returns. If the load then fails, no further call names that
-  document.
+  update it returns. Its context is the one `OnLoadDocument` gets, that of the
+  caller that created the room.
+- **No hook marks the end of an instance.** `OnUnloadDocument` carries only the
+  room name and can run after the next instance's `LoadResident`; a load can
+  fail after `LoadResident` returned, with no further call; and a retained
+  document can still be committed to later. Key per-instance state weakly by
+  document and free it when the document is collected, as below.
 - `StoreResident` gets the context `StoreUpdateContext` would, and its errors
   are handled the same way, `ErrStorePermanent` included.
 - Calls that name one document are serialised; calls for two instances of one
   room name are not.
 - Everything below about late writes and `Compact` applies to these methods too.
+
+The server finds the extension by a type assertion, so a method with the wrong
+signature silently leaves the adapter on `LoadDoc` and `StoreUpdate`. Have the
+compiler check it, and keep per-instance state like this (`weak` and
+`runtime.AddCleanup` need Go 1.24):
+
+```go
+var _ websocket.ResidentAdapter = (*Adapter)(nil)
+
+type Adapter struct {
+    residents sync.Map // weak.Pointer[crdt.Doc] -> *resident
+    // ...
+}
+
+// track is called from LoadResident. st must hold no strong reference to doc,
+// or doc is never collected.
+func (a *Adapter) track(doc *crdt.Doc, st *resident) {
+    key := weak.Make(doc)
+    a.residents.Store(key, st)
+    runtime.AddCleanup(doc, func(k weak.Pointer[crdt.Doc]) { a.residents.Delete(k) }, key)
+}
+```
 
 ---
 

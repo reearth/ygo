@@ -2252,7 +2252,7 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 	if r.after != nil {
 		<-r.after // the old worker's exit; no peer's apply is in flight by then
 	}
-	loadErr := s.loadRoomDoc(r, name)
+	loadErr := s.loadRoomDoc(ctx, r, name)
 	// #60 — fire OnLoadDocument AFTER persistence bootstrap but BEFORE the
 	// persistence worker starts, so a hook returning an error fails room creation
 	// cleanly. Runs off-lock now (#182), so a slow hook no longer stalls other
@@ -2387,16 +2387,20 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 // (the goroutine that published the placeholder into s.rooms) has to reach
 // failRoomLoad/close(r.ready) so waiters wake with an error instead of
 // parking on r.ready forever (#182 follow-up).
-func (s *Server) loadRoomDoc(r *room, name string) (loadErr error) {
+func (s *Server) loadRoomDoc(ctx context.Context, r *room, name string) (loadErr error) {
 	if s.persistence == nil {
 		return nil
 	}
 	defer func() {
 		if rv := recover(); rv != nil {
-			loadErr = fmt.Errorf("LoadDoc panic for room %q: %v", name, rv)
+			method := "LoadDoc"
+			if _, ok := s.persistence.(ResidentAdapter); ok {
+				method = "LoadResident"
+			}
+			loadErr = fmt.Errorf("%s panic for room %q: %v", method, name, rv)
 		}
 	}()
-	data, err := s.loadStored(name, r.doc)
+	data, err := s.loadStored(ctx, name, r.doc)
 	switch {
 	case err != nil:
 		return fmt.Errorf("loading room %q: %w", name, err)
