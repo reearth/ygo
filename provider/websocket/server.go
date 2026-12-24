@@ -235,6 +235,9 @@ const defaultPeerWriteQueueSize = 512
 // By default the server coalesces bursts of updates and calls StoreUpdate once
 // per debounced batch (a single merged V1 update) rather than once per
 // transaction; see Server.PersistCoalesceWindow.
+//
+// Its methods name a room, not one of the instances a room can have over time;
+// an adapter that must tell those apart also implements ResidentAdapter.
 type PersistenceAdapter interface {
 	// LoadDoc returns the full binary V1 update representing stored state for
 	// the room, or (nil, nil) if no state exists yet.
@@ -1326,8 +1329,9 @@ type Server struct {
 	// CompactEvery, when > 0, asks a CompactableAdapter to Compact a room after
 	// every N successful (non-empty) persistence flushes, bounding version
 	// growth for long-lived, always-connected documents. 0 (default) compacts
-	// only on room unload. Ignored when the adapter does not implement
-	// CompactableAdapter, and on the disabled (PersistCoalesceWindow < 0) path
+	// only on room unload. Ignored when the adapter implements neither
+	// CompactableAdapter nor ResidentAdapter (whose CompactResident is called
+	// instead), and on the disabled (PersistCoalesceWindow < 0) path
 	// (which has no flush cycle — those deployments get on-unload compaction
 	// only). Like the other config fields, set it before serving; it is read
 	// without synchronisation.
@@ -2392,10 +2396,15 @@ func (s *Server) loadRoomDoc(r *room, name string) (loadErr error) {
 			loadErr = fmt.Errorf("LoadDoc panic for room %q: %v", name, rv)
 		}
 	}()
-	data, err := s.persistence.LoadDoc(name)
+	data, err := s.loadStored(name, r.doc)
 	switch {
 	case err != nil:
 		return fmt.Errorf("loading room %q: %w", name, err)
+	case s.storedAck() && r.doc.CommitSeq() != 0:
+		// Only a ResidentAdapter holds the document here. As with
+		// OnLoadDocument, nothing stores what it writes, yet persistBase would
+		// count it as stored.
+		return fmt.Errorf("LoadResident for room %q changed the document, which StoredAck does not allow", name)
 	case len(data) > 0:
 		if err := crdt.ApplyUpdateV1(r.doc, data, nil); err != nil {
 			return fmt.Errorf("bootstrapping room %q: %w", name, err)

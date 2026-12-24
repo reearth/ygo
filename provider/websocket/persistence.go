@@ -21,8 +21,9 @@ type persistItem struct {
 }
 
 // ErrStorePermanent, wrapped by an error a PersistenceAdapter's StoreUpdate,
-// StoreUpdateContext or Compact returns, says that storing the room will never
-// succeed, for instance because the document it belongs to no longer exists.
+// StoreUpdateContext or Compact (or a ResidentAdapter's StoreResident or
+// CompactResident) returns, says that storing the room will never succeed, for
+// instance because the document it belongs to no longer exists.
 // The server then drops the room's unstored batch, sends no SyncStatus 1 for
 // anything in it (StoredAck), stores nothing more of that room instance, and
 // closes it: every peer with the *PeerClose the error also wraps, if any and
@@ -126,13 +127,7 @@ func (s *Server) persistStranded(r *room, name string, extra *persistItem) {
 		// the very signal (shutdown / stop) that retired the worker, so using it
 		// would make every ctx-aware adapter discard exactly the writes this
 		// function exists to save.
-		var err error
-		if pac, ok := s.persistence.(PersistenceAdapterContext); ok {
-			err = pac.StoreUpdateContext(context.Background(), name, update)
-		} else {
-			err = s.persistence.StoreUpdate(name, update)
-		}
-		if err != nil {
+		if err := s.storeUpdate(context.Background(), name, r.doc, update); err != nil {
 			log.Printf("ygo/websocket: StoreUpdate for retired room %q: %v", name, err)
 		}
 	}
@@ -183,6 +178,9 @@ func (s *Server) persistStranded(r *room, name string, extra *persistItem) {
 // triggers it (#229 — the strict path used to pass the cancellable ctx here,
 // which made ctx-aware adapters discard the whole tail). Otherwise falls back
 // to StoreUpdate (existing behaviour).
+//
+// If s.persistence implements ResidentAdapter, every store and compaction goes
+// to it instead, naming r.doc, under the same ctx rules.
 //
 // When s.persistence also implements CompactableAdapter, Compact is invoked
 // on room unload (including server shutdown) and, when s.CompactEvery > 0,
@@ -268,7 +266,7 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			cancel()
 		}()
 
-		compactor, _ := s.persistence.(CompactableAdapter)
+		compact := s.compactor()
 		compactEvery := s.CompactEvery
 		flushCount := 0
 
@@ -350,7 +348,7 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 		// ctx, contained by recover; errors/panics are logged, never fatal. An
 		// error wrapping ErrStorePermanent closes the room as a store's does.
 		maybeCompact := func() {
-			if compactor == nil || r.permanent.Load() {
+			if compact == nil || r.permanent.Load() {
 				return
 			}
 			defer func() {
@@ -358,7 +356,7 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 					log.Printf("ygo/websocket: Compact panic for room %q: %v", name, rv)
 				}
 			}()
-			if err := compactor.Compact(context.Background(), name); err != nil {
+			if err := compact(context.Background(), name, r.doc); err != nil {
 				log.Printf("ygo/websocket: Compact for room %q: %v", name, err)
 				if errors.Is(err, ErrStorePermanent) {
 					s.failPermanently(r, name, err)
@@ -368,7 +366,7 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 
 		// onFlushed records a non-empty flush and triggers count-based compaction.
 		onFlushed := func(wrote bool) {
-			if !wrote || compactEvery <= 0 || compactor == nil {
+			if !wrote || compactEvery <= 0 || compact == nil {
 				return
 			}
 			flushCount++
@@ -388,12 +386,7 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 					err = fmt.Errorf("StoreUpdate panic for room %q: %v", name, rv)
 				}
 			}()
-			if pac, ok := s.persistence.(PersistenceAdapterContext); ok {
-				err = pac.StoreUpdateContext(ctx, name, update)
-			} else {
-				err = s.persistence.StoreUpdate(name, update)
-			}
-			if err != nil {
+			if err = s.storeUpdate(ctx, name, r.doc, update); err != nil {
 				log.Printf("ygo/websocket: StoreUpdate for room %q: %v", name, err)
 				return err
 			}
