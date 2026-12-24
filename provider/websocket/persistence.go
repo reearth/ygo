@@ -10,8 +10,49 @@ import (
 	"github.com/reearth/ygo/crdt"
 )
 
+// persistItem is one commit handed to a room's persistence worker: its
+// sequence number (crdt.CommittedUpdate.Seq) and its update. update is nil for
+// a commit this server does not store (PersistLocalOnly); it counts as stored
+// once the worker receives it.
+type persistItem struct {
+	seq    uint64
+	update []byte
+}
+
+// flushOutcome is what one flush did with its batch.
+type flushOutcome int
+
+const (
+	flushStored flushOutcome = iota // every update of the batch is stored
+	flushFailed                     // keep the batch and store it again
+)
+
+// Defaults of Server.RetainedRetryFirst and Server.RetainedRetryMax.
+const (
+	defaultRetainedRetryFirst = 500 * time.Millisecond
+	defaultRetainedRetryMax   = 30 * time.Second
+)
+
+// retainedRetry reports whether a retained batch is stored again on its own
+// timer, and with which backoff. Without StoredAck or RetainedRetryFirst, a
+// retained batch is re-flushed by the room's next update, a last-peer flush or
+// the worker's exit, as before the timer existed.
+func (s *Server) retainedRetry() (enabled bool, first, maxWait time.Duration) {
+	first, maxWait = s.RetainedRetryFirst, s.RetainedRetryMax
+	if first <= 0 {
+		if !s.storedAck() {
+			return false, 0, 0
+		}
+		first = defaultRetainedRetryFirst
+	}
+	if maxWait <= 0 {
+		maxWait = defaultRetainedRetryMax
+	}
+	return true, first, max(first, maxWait)
+}
+
 // persistStranded is the durable destination for updates a room's persistence
-// worker can no longer take (#229). It is called from the doc.OnUpdate observer
+// worker can no longer take (#229). It is called from the doc.OnCommit observer
 // registered in loadRoom, on the two paths where the worker has begun retiring:
 // an update that could not be enqueued at all (passed as extra), and updates
 // that were enqueued but may have missed the worker's final drain.
@@ -22,6 +63,9 @@ import (
 // persistDone the worker is issuing none. The wait cannot deadlock — the worker
 // never waits on a producer, and Shutdown/eviction wait on persistDone too, not
 // on this function.
+//
+// A stranded write never releases a SyncStatus under StoredAck: the room is
+// retiring, and its peers resend what was not answered.
 //
 // Anything still stranded in persistCh is stored FIRST, then extra, so a single
 // stranded call writes in commit order. That is best-effort ordering WITHIN one
@@ -36,26 +80,23 @@ import (
 //
 // Callers pay for this synchronously, on the committing goroutine. That is the
 // intended trade: it happens only during and after room retirement, and the
-// alternative — the pre-#229 behaviour — was silent data loss. Two consequences
-// worth stating rather than discovering:
-//
-//   - crdt.buildPhase2 fires OnUpdate observers in registration order and
-//     loadRoom registers persistence BEFORE the relay observers, so a stranded
-//     write delays that update's cluster fan-out for as long as the adapter
-//     takes. Bounded to room retirement, and a publish onto an already-retired
-//     lane is counted in RelayStats().Dropped rather than lost silently — but
-//     it does stretch the "no blocking I/O on the commit path" convention
-//     further than the rest of the package does.
-//   - It writes for a room name the server may already consider gone, and can
-//     do so indefinitely if a caller retains the *crdt.Doc. See
-//     CompactableAdapter's godoc for what that means for adapters.
-func (s *Server) persistStranded(r *room, name string, extra []byte) {
+// alternative — the pre-#229 behaviour — was silent data loss. OnCommit
+// observers run after the commit's OnUpdate observers, so a stranded write no
+// longer delays the update's cluster fan-out; it does stretch the "no blocking
+// I/O on the commit path" convention further than the rest of the package
+// does. It writes for a room name the server may already consider gone, and
+// can do so indefinitely if a caller retains the *crdt.Doc. See
+// CompactableAdapter's godoc for what that means for adapters.
+func (s *Server) persistStranded(r *room, name string, extra *persistItem) {
 	<-r.persistDone
 
 	r.persistFallbackMu.Lock()
 	defer r.persistFallbackMu.Unlock()
 
 	store := func(update []byte) {
+		if update == nil {
+			return
+		}
 		defer func() {
 			if rv := recover(); rv != nil {
 				log.Printf("ygo/websocket: StoreUpdate panic for retired room %q: %v", name, rv)
@@ -78,11 +119,11 @@ func (s *Server) persistStranded(r *room, name string, extra []byte) {
 
 	for {
 		select {
-		case update := <-r.persistCh:
-			store(update)
+		case item := <-r.persistCh:
+			store(item.update)
 		default:
 			if extra != nil {
-				store(extra)
+				store(extra.update)
 			}
 			return
 		}
@@ -103,7 +144,7 @@ func (s *Server) persistStranded(r *room, name string, extra []byte) {
 // committing throughout Shutdown, and Shutdown closes shutdownCh long before it
 // closes the peer connections. So the FIRST act of every exit path is to close
 // r.persistRetire, publishing "I am leaving" before the final drain rather than
-// after it. loadRoom's doc.OnUpdate observer reads that latch and either relies
+// after it. loadRoom's doc.OnCommit observer reads that latch and either relies
 // on the final drain (its send completed while the latch was open, so the drain
 // necessarily follows it) or performs the write itself via persistStranded.
 // Without the latch, everything committed after the drain landed in an unread
@@ -132,6 +173,20 @@ func (s *Server) persistStranded(r *room, name string, extra []byte) {
 // only when the room changed since its last version, plus once on room unload if
 // it changed after that. The hook lives in store() rather than in either select
 // loop, so both the coalescing and the strict per-update paths get it.
+//
+// A coalesced batch whose store fails is retained and re-flushed. With
+// StoredAck or RetainedRetryFirst set (Server.retainedRetry), it is stored again
+// on its own backoff timer, new updates join it without arming the coalescing
+// timers meanwhile, and the strict path likewise keeps a failed update and
+// those behind it in order. Without them, as before, a retained batch is
+// re-flushed by the next update, an on-demand flush or the exit, and the strict
+// path keeps only a store that ctx cancellation aborted. OnRetainedBatch follows
+// the retained state.
+//
+// Under StoredAck the worker also keeps the room's stored prefix: the highest
+// commit number at or below which every commit is stored (room.storedSeq), and
+// after each stored flush sends the SyncStatus answers it now covers
+// (releaseAcks) before any compaction that flush triggers.
 func (s *Server) startPersistenceWorker(r *room, name string) {
 	clock := s.clock
 	if clock == nil {
@@ -156,10 +211,13 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 	// goroutine happened to be scheduled.
 	lastVersion := clock.now()
 
+	retryOn, retryFirst, retryMax := s.retainedRetry()
+	storedAck := s.storedAck()
+
 	go func() {
 		defer close(r.persistDone)
 
-		// retire publishes "this worker is leaving" to the doc.OnUpdate producer
+		// retire publishes "this worker is leaving" to the doc.OnCommit producer
 		// (#229). Ordering is load-bearing in two directions:
 		//
 		//   - it must run BEFORE the final drain, so a send that completed while
@@ -195,6 +253,44 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 		// dirtySinceVersion, like lastVersion above, is mutated only from
 		// store()/maybeVersion on THIS goroutine, so it needs no synchronisation.
 		dirtySinceVersion := false
+
+		// The stored prefix, kept under StoredAck: every commit numbered at or
+		// below prefix is stored, and stored holds the stored numbers above it.
+		// Observers can hand commits over out of order, so a number not yet
+		// received holds the prefix back, as its update is not stored either.
+		prefix := r.persistBase
+		stored := map[uint64]struct{}{}
+		markStored := func(items []persistItem) {
+			if !storedAck {
+				return
+			}
+			for _, it := range items {
+				if it.seq > prefix {
+					stored[it.seq] = struct{}{}
+				}
+			}
+			for {
+				if _, ok := stored[prefix+1]; !ok {
+					break
+				}
+				delete(stored, prefix+1)
+				prefix++
+			}
+			r.storedSeq.Store(prefix)
+			s.releaseAcks(r)
+		}
+
+		// retained mirrors what OnRetainedBatch was last told for this residency.
+		retained := false
+		setRetained := func(on bool) {
+			if retained == on {
+				return
+			}
+			retained = on
+			if hook := s.OnRetainedBatch; hook != nil {
+				s.safeHook("OnRetainedBatch", func() { hook(name, r.doc, on) })
+			}
+		}
 
 		// maybeVersion asks the adapter for a labelled version, but only when the
 		// room actually changed since the last one (dirtySinceVersion) and either
@@ -257,8 +353,8 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 		}
 
 		// store issues one backing-store write for a single update using the
-		// given ctx and returns whether it failed. Panics are contained and
-		// reported as a non-nil error; errors are logged (no retry).
+		// given ctx and returns its error. Panics are contained and reported as
+		// a non-nil error; errors are logged (no retry here).
 		store := func(ctx context.Context, update []byte) (err error) {
 			defer func() {
 				if rv := recover(); rv != nil {
@@ -284,71 +380,172 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 		}
 
 		// flush merges batch into one update and stores it. On merge failure it
-		// stores each update individually so a bad merge never drops data. It
-		// returns true only if the batch is fully persisted and therefore safe to
-		// discard; a false result (e.g. ctx cancelled at shutdown, or a transient
-		// store error) means the caller must RETAIN the batch so it can be
-		// re-flushed — otherwise a batch could be lost if a timer flush races with
-		// shutdown cancelling the worker ctx.
-		flush := func(ctx context.Context, batch [][]byte) bool {
-			if len(batch) == 0 {
-				return true
-			}
-			if len(batch) == 1 {
-				return store(ctx, batch[0]) == nil
-			}
-			merged, err := mergeFn(batch...)
-			if err != nil {
-				log.Printf("ygo/websocket: merge of %d updates for room %q failed (%v); storing individually", len(batch), name, err)
-				ok := true
-				for _, u := range batch {
-					if store(ctx, u) != nil {
-						ok = false
-					}
+		// stores each update individually so a bad merge never drops data. Only
+		// flushStored makes the batch safe to discard; flushFailed (e.g. ctx
+		// cancelled at shutdown, or a transient store error) means the caller
+		// must RETAIN the batch so it can be re-flushed — otherwise a batch could
+		// be lost if a timer flush races with shutdown cancelling the worker ctx.
+		flush := func(ctx context.Context, batch []persistItem) flushOutcome {
+			updates := make([][]byte, 0, len(batch))
+			for _, it := range batch {
+				if it.update != nil {
+					updates = append(updates, it.update)
 				}
-				return ok
 			}
-			return store(ctx, merged) == nil
+			var err error
+			switch len(updates) {
+			case 0:
+				return flushStored
+			case 1:
+				err = store(ctx, updates[0])
+			default:
+				merged, mergeErr := mergeFn(updates...)
+				if mergeErr != nil {
+					log.Printf("ygo/websocket: merge of %d updates for room %q failed (%v); storing individually", len(updates), name, mergeErr)
+					for _, u := range updates {
+						if e := store(ctx, u); e != nil {
+							err = e
+						}
+					}
+				} else {
+					err = store(ctx, merged)
+				}
+			}
+			if err != nil {
+				return flushFailed
+			}
+			return flushStored
 		}
 
-		// Strict per-update path (coalescing disabled): one store per update.
-		if !enabled {
-			// pending holds updates whose store was ABORTED by ctx cancellation
-			// rather than rejected by the adapter. Cancellation is a shutdown/stop
-			// signal, not a verdict on the data, so the update is retained and
-			// re-stored on the exit path under a background ctx — the same
-			// retain-and-re-flush discipline the coalescing path already applies to
-			// an unflushed batch. Without it a ctx-aware adapter loses every update
-			// the worker happens to pick up in the window between shutdown
-			// cancelling the ctx and the worker reaching its exit case (#229).
-			// Mutated only from this goroutine.
-			var pending [][]byte
+		// finalFlush flushes batch as the worker exits, under a background ctx so
+		// the last write survives the signal that triggered the exit.
+		finalFlush := func(batch []persistItem) flushOutcome {
+			return flush(context.Background(), batch)
+		}
 
-			// storeRetaining is store() plus that retention rule.
-			storeRetaining := func(c context.Context, update []byte) bool {
-				if err := store(c, update); err != nil {
-					if c.Err() != nil {
-						pending = append(pending, update)
+		// A retained batch's retry timer and its current wait, shared by both
+		// paths. armRetry backs off from the previous wait; stopRetry resets it.
+		var retryT wsTimer
+		var retryWait time.Duration
+		armRetry := func() {
+			if retryT != nil {
+				retryT.stop()
+				retryT = nil
+			}
+			if !retryOn {
+				return
+			}
+			if retryWait == 0 {
+				retryWait = retryFirst
+			} else {
+				retryWait = min(2*retryWait, retryMax)
+			}
+			retryT = clock.newTimer(retryWait)
+		}
+		stopRetry := func() {
+			if retryT != nil {
+				retryT.stop()
+				retryT = nil
+			}
+			retryWait = 0
+		}
+		retryCh := func() <-chan time.Time {
+			if retryT == nil {
+				return nil
+			}
+			return retryT.ch()
+		}
+		// recovered runs once a retained batch has been stored: a room whose
+		// last-peer flush failed stayed resident and not idle, so it is made
+		// idle (or handed to the eager reap) now.
+		recovered := func(wasRetained bool) {
+			if wasRetained {
+				s.idleAfterRecovery(r, name)
+			}
+		}
+
+		// Strict per-update path (coalescing disabled): one store per update,
+		// in commit order. retainedQ holds, in order, updates that were not
+		// stored: one whose store was ABORTED by ctx cancellation (a shutdown or
+		// stop signal, not a verdict on the data) or failed transiently, and
+		// every update received behind it while a retry is pending. Mutated only
+		// from this goroutine.
+		if !enabled {
+			var retainedQ []persistItem
+
+			// storeQueued stores retainedQ from its head until a store fails,
+			// marking each stored update, and reports whether the queue emptied.
+			storeQueued := func(c context.Context) bool {
+				for len(retainedQ) > 0 {
+					it := retainedQ[0]
+					if flush(c, retainedQ[:1]) == flushFailed {
+						return false
 					}
-					return false
+					retainedQ = retainedQ[1:]
+					markStored([]persistItem{it})
 				}
 				return true
 			}
-
-			// drain stores everything currently buffered and reports whether every
-			// store succeeded, so an on-demand flush can act as a durability barrier.
+			// settleQueue acts on storeQueued's result.
+			settleQueue := func(emptied bool) {
+				if emptied {
+					wasRetained := retained
+					stopRetry()
+					setRetained(false)
+					recovered(wasRetained)
+					return
+				}
+				armRetry()
+				setRetained(true)
+			}
+			// storeOne is the path without the retry timer: an update whose store
+			// was aborted by ctx cancellation is retained for the exit, and any
+			// other failure is logged and not stored again.
+			storeOne := func(c context.Context, it persistItem) bool {
+				if flush(c, []persistItem{it}) == flushStored {
+					markStored([]persistItem{it})
+					return true
+				}
+				if c.Err() != nil {
+					retainedQ = append(retainedQ, it)
+				}
+				return false
+			}
+			take := func(c context.Context, it persistItem) {
+				if !retryOn {
+					storeOne(c, it)
+					return
+				}
+				retainedQ = append(retainedQ, it)
+				if retryT != nil {
+					return // the retry timer drives the queue
+				}
+				settleQueue(storeQueued(c))
+			}
+			// drain stores everything currently buffered and reports whether
+			// every store succeeded, so an on-demand flush can act as a
+			// durability barrier.
 			drain := func(c context.Context) bool {
 				ok := true
+			buffered:
 				for {
 					select {
-					case update := <-r.persistCh:
-						if !storeRetaining(c, update) {
-							ok = false
+					case it := <-r.persistCh:
+						if !retryOn {
+							ok = storeOne(c, it) && ok
+							continue
 						}
+						retainedQ = append(retainedQ, it)
 					default:
-						return ok
+						break buffered
 					}
 				}
+				if !retryOn {
+					return ok
+				}
+				emptied := storeQueued(c)
+				settleQueue(emptied)
+				return emptied
 			}
 			// exit runs the shared retire-then-drain sequence for both exit
 			// triggers. retire() FIRST (see the retire comment above), then the
@@ -357,22 +554,37 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			// just cancelled (#229 — this path used to pass the cancellable one).
 			exit := func() {
 				retire()
-				retained := pending
-				pending = nil
-				for _, u := range retained {
-					_ = store(context.Background(), u)
+			buffered:
+				for {
+					select {
+					case it := <-r.persistCh:
+						retainedQ = append(retainedQ, it)
+					default:
+						break buffered
+					}
 				}
-				drain(context.Background())
+				stopRetry()
+				for len(retainedQ) > 0 {
+					it := retainedQ[0]
+					out := finalFlush(retainedQ[:1])
+					retainedQ = retainedQ[1:]
+					if out == flushStored {
+						markStored([]persistItem{it})
+					}
+				}
+				setRetained(false)
 				maybeVersion(true)
 				maybeCompact()
 			}
 			for {
 				select {
-				case update := <-r.persistCh:
-					_ = storeRetaining(ctx, update)
+				case it := <-r.persistCh:
+					take(ctx, it)
+				case <-retryCh():
+					retryT = nil
+					settleQueue(storeQueued(ctx))
 				case ack := <-r.flushReq:
-					ok := drain(ctx) // store everything currently buffered
-					ack <- ok
+					ack <- drain(ctx)
 				case <-r.persistStop:
 					exit()
 					return
@@ -384,7 +596,7 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 		}
 
 		// Coalescing path.
-		var batch [][]byte
+		var batch []persistItem
 		var windowT, maxT wsTimer
 
 		clearTimers := func() {
@@ -397,28 +609,63 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 				maxT = nil
 			}
 		}
+		// take puts one received commit in the batch; a commit with nothing to
+		// store counts as stored at once.
+		take := func(it persistItem) {
+			if it.update == nil {
+				markStored([]persistItem{it})
+				return
+			}
+			batch = append(batch, it)
+		}
 		// drainBuffered pulls everything currently queued into batch without
 		// blocking. Used on stop/shutdown before the final flush.
 		drainBuffered := func() {
 			for {
 				select {
-				case update := <-r.persistCh:
-					batch = append(batch, update)
+				case it := <-r.persistCh:
+					take(it)
 				default:
 					return
 				}
 			}
 		}
+		// settle acts on a flush's outcome. Timers are cleared regardless. A
+		// stored batch releases its answers, resets the retry and may trigger a
+		// compaction; a failed one is retained and, with the retry on, stored
+		// again on its own timer, else re-flushed by the next update or at exit.
+		settle := func(out flushOutcome) {
+			clearTimers()
+			switch out {
+			case flushStored:
+				wrote := len(batch) > 0
+				markStored(batch)
+				batch = nil
+				wasRetained := retained
+				stopRetry()
+				setRetained(false)
+				recovered(wasRetained)
+				onFlushed(wrote)
+			case flushFailed:
+				armRetry()
+				setRetained(true)
+			}
+		}
 		// exit runs the shared retire-then-drain-then-flush sequence for both
-		// exit triggers. retire() must come FIRST so the doc.OnUpdate producer
+		// exit triggers. retire() must come FIRST so the doc.OnCommit producer
 		// can never hand an update to a channel this worker has already swept
-		// for the last time (#229); the flush uses a background ctx so the last
-		// batched write survives the very signal that triggered the exit.
+		// for the last time (#229). Whatever the final flush does, the batch
+		// leaves with the room, so the room no longer counts as retained.
 		exit := func() {
 			retire()
 			drainBuffered()
-			flush(context.Background(), batch)
-			clearTimers() // release any pending timers before exit
+			clearTimers()
+			stopRetry()
+			if finalFlush(batch) == flushStored {
+				markStored(batch) // peers still connected get their answers
+			}
+			batch = nil
+			setRetained(false)
 			maybeVersion(true)
 			maybeCompact()
 		}
@@ -432,8 +679,11 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 				maxC = maxT.ch()
 			}
 			select {
-			case update := <-r.persistCh:
-				batch = append(batch, update)
+			case it := <-r.persistCh:
+				take(it)
+				if it.update == nil || retryT != nil {
+					break // nothing to store, or the retry timer drives the flush
+				}
 				if windowT == nil {
 					// First update of a new batch: arm both timers.
 					windowT = clock.newTimer(window)
@@ -446,43 +696,23 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 					windowT = clock.newTimer(window)
 				}
 			case <-windowC:
-				// Retain the batch if the flush did not fully persist: a timer
-				// flush can race with shutdown cancelling ctx, and niling an
-				// unpersisted batch would lose it. Timers are cleared regardless;
-				// a retained batch re-flushes on the next update or at exit.
-				// A batch retained here has no self-driven retry timer in steady
-				// state; it is re-flushed at the stop/shutdown exit case below
-				// with a background context.
-				wrote := len(batch) > 0
-				ok := flush(ctx, batch)
-				if ok {
-					batch = nil
-				}
-				clearTimers()
-				onFlushed(wrote && ok)
+				settle(flush(ctx, batch))
 			case <-maxC:
-				wrote := len(batch) > 0
-				ok := flush(ctx, batch)
-				if ok {
-					batch = nil
-				}
-				clearTimers()
-				onFlushed(wrote && ok)
+				settle(flush(ctx, batch))
+			case <-retryCh():
+				retryT = nil
+				settle(flush(ctx, batch))
 			case ack := <-r.flushReq:
 				// The just-arrived edit may still be in persistCh, not yet in
 				// batch — drain first so an on-demand flush never misses it.
 				drainBuffered()
-				wrote := len(batch) > 0
-				ok := flush(context.Background(), batch)
-				if ok {
-					batch = nil
-				}
-				clearTimers()
-				onFlushed(wrote && ok)
+				out := flush(context.Background(), batch)
+				settle(out)
 				// Report success so teardown can gate eviction on real durability.
-				// On failure the batch is retained (not niled) for a later retry.
+				// On failure the batch is retained (not niled) for a later retry;
+				// a dropped batch reports success, as nothing is left to keep.
 				// ack is buffered (cap 1) by every caller, so this never blocks.
-				ack <- ok
+				ack <- out != flushFailed
 			case <-r.persistStop:
 				exit()
 				return
@@ -492,4 +722,23 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			}
 		}
 	}()
+}
+
+// idleAfterRecovery makes a room without peers idle once its retained batch is
+// stored. A room whose last-peer flush failed stays resident and is not
+// stamped idle, so without this it would stay until a peer joined and left
+// again or the server shut down. With RoomIdleTimeout > 0 the room is stamped
+// idle, unless it already is; in eager-evict mode it is handed to the eager
+// reap. Runs on the room's persistence goroutine, which the reap's flush needs
+// free, so the reap runs on its own goroutine (reapAsync).
+func (s *Server) idleAfterRecovery(r *room, name string) {
+	if s.RoomIdleTimeout > 0 {
+		r.mu.Lock()
+		if len(r.peers) == 0 && r.idleSince.IsZero() {
+			r.idleSince = time.Now()
+		}
+		r.mu.Unlock()
+		return
+	}
+	s.deferEagerReap(name, r)
 }

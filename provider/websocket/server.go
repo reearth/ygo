@@ -689,15 +689,15 @@ type room struct {
 	peerSem *semaphore.Weighted
 
 	// Persistence write queue. nil when no PersistenceAdapter is configured.
-	persistCh   chan []byte   // buffered channel for serialised writes
-	persistStop chan struct{} // closed to signal goroutine to drain and exit
-	persistDone chan struct{} // closed when persistence goroutine exits
+	persistCh   chan persistItem // buffered channel for serialised writes
+	persistStop chan struct{}    // closed to signal goroutine to drain and exit
+	persistDone chan struct{}    // closed when persistence goroutine exits
 
 	// persistRetire is closed by the persistence worker ITSELF as the first act
 	// of every exit path — before its final drain of persistCh, whatever
 	// triggered the exit (persistStop, or the server-wide shutdownCh). That
 	// ordering is the whole point, and it is what makes the handoff in
-	// loadRoom's doc.OnUpdate observer race-free (#229):
+	// loadRoom's doc.OnCommit observer race-free (#229):
 	//
 	//	if a producer's send into persistCh completed while persistRetire was
 	//	still open, the worker's final drain — which strictly follows
@@ -712,7 +712,7 @@ type room struct {
 	persistRetire chan struct{}
 
 	// persistFallbackMu serialises the post-retirement direct writes performed
-	// by persistStranded. doc.OnUpdate observers fire OUTSIDE the doc lock
+	// by persistStranded. doc.OnCommit observers fire OUTSIDE the doc lock
 	// (crdt.buildPhase2), so two committing goroutines can be inside the
 	// observer at once; the adapter contract only promises serialised calls per
 	// room, so the fallback must provide that serialisation itself.
@@ -727,6 +727,17 @@ type room struct {
 	// (cap 1) so the worker's send never blocks. nil when no PersistenceAdapter
 	// is configured.
 	flushReq chan chan bool
+
+	// persistBase is the document's commit number (crdt.Doc.CommitSeq) when
+	// persistence attached: everything up to it was loaded from the store.
+	// storedSeq is the stored prefix under StoredAck: every commit numbered at
+	// or below it is stored. Set before ready closes; storedSeq is then written
+	// by the persistence worker only.
+	persistBase uint64
+	storedSeq   atomic.Uint64
+	// parkedBytes counts the bytes of parked Update frames the answer queues of
+	// the room's peers keep (Server.MaxParkedAckBytes).
+	parkedBytes atomic.Int64
 
 	// relayUnsub holds the doc.OnUpdate / awareness.OnChange unsubscribe
 	// functions registered when a Relay is attached. nil when no relay. Called
@@ -918,9 +929,14 @@ type Server struct {
 
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{} // closed by Shutdown
+	// pendingAcks counts the answers waiting under StoredAck in every peer's
+	// queue (PendingAcks); parkedRechecks counts the re-checks of parked
+	// answers, which decode their update (tests).
+	pendingAcks    atomic.Int64
+	parkedRechecks atomic.Uint64
 
 	// stranded counts committing goroutines that are anywhere inside
-	// loadRoom's doc.OnUpdate observer — EVERY commit, not only the ones that
+	// loadRoom's doc.OnCommit observer — EVERY commit, not only the ones that
 	// end up on the retirement branch and perform the adapter write themselves
 	// (#229). Shutdown waits for it to reach zero so it does not return while
 	// such a write is still on its way to the adapter; without that wait the fix
@@ -1307,6 +1323,80 @@ type Server struct {
 	// without synchronisation.
 	CompactEvery int
 
+	// StoredAck makes SyncStatus mean "stored" instead of "applied". With it,
+	// the SyncStatus 1 answering a peer's SyncStep2 or Update is sent only once
+	// the persistence adapter has stored everything of that update the sender
+	// could lose; a client that keeps an edit until it is answered 1 then holds
+	// every edit no store holds yet. Answers to one peer keep the order of its
+	// frames, so an answer 0 waits behind the answers 1 queued before it.
+	//
+	// The number an answer waits for is taken under the document's lock (see
+	// crdt.ApplyUpdateV1Seq), and the persistence worker tracks the longest
+	// prefix of the room's commits that is stored. An Update that leaves
+	// anything parked on a missing predecessor is answered once the room holds
+	// all of it and that is stored. A SyncStep2's parked remainder does not hold
+	// its answer: a client's SyncStep2 carries its own pending structs, which
+	// nobody may ever complete, while every edit it made integrates (see
+	// AckStep2ParkedRemainder). A read-only peer's SyncStep2 that the room holds
+	// is answered 1 once the room's state holding it is stored.
+	//
+	// StoredAck needs a PersistenceAdapter and applies to connections using
+	// HocuspocusFraming; it is ignored otherwise. MaxPendingAcks, MaxAckDelay
+	// and MaxParkedAckBytes bound what a peer may have waiting. Set before
+	// serving.
+	StoredAck bool
+
+	// MaxPendingAcks, when > 0, closes a peer with AckLimitClose once it has more
+	// than this many answers waiting under StoredAck. A release sends up to this
+	// many answers at once into the peer's write queue, so keep it well below
+	// PeerWriteQueueSize.
+	MaxPendingAcks int
+
+	// MaxAckDelay, when > 0, closes a peer with AckLimitClose once its oldest
+	// answer waiting under StoredAck has waited this long. An answer's wait
+	// starts when it is queued, after the update applied. The client resends
+	// whatever was not answered 1 when it reconnects.
+	MaxAckDelay time.Duration
+
+	// MaxParkedAckBytes, when > 0, bounds per room the bytes of parked Update
+	// frames kept so that their answers can be released once the room holds
+	// them; an Update that would pass it closes its peer with AckLimitClose.
+	// Each release re-checks the kept frames at the head of their peers' queues,
+	// so this also bounds what one release decodes.
+	MaxParkedAckBytes int
+
+	// AckLimitClose is the close MaxPendingAcks, MaxAckDelay and
+	// MaxParkedAckBytes send. Its code must be 1000 or 3000-4999; otherwise, and
+	// when it is unset, the peer is closed with 4205 "Reset Connection".
+	AckLimitClose PeerClose
+
+	// RetainedRetryFirst and RetainedRetryMax set the backoff of a retained
+	// batch: a batch whose store failed is kept and stored again
+	// RetainedRetryFirst later, then after doubling waits up to
+	// RetainedRetryMax, until a store succeeds. While a retry is pending, new
+	// updates join the batch without arming the coalescing timers, so an outage
+	// costs one store per room per wait. The timer is on when
+	// StoredAck is set or RetainedRetryFirst > 0; a zero RetainedRetryFirst then
+	// means 500 ms and a zero RetainedRetryMax 30 s. When it is off, a retained
+	// batch is re-flushed by the room's next update, a last-peer flush or the
+	// worker's exit, and a strict-path update whose store failed is not stored
+	// again unless its store was cancelled.
+	RetainedRetryFirst time.Duration
+	RetainedRetryMax   time.Duration
+
+	// OnRetainedBatch, when set, is told on the room's persistence goroutine
+	// when a room starts (true) or stops (false) holding a batch whose store
+	// failed. doc identifies the room's residency: a room reloaded under the
+	// same name has another. Every residency that was told true is told false
+	// when its worker exits, whether its batch was stored or dropped.
+	OnRetainedBatch func(room string, doc *crdt.Doc, retained bool)
+
+	// OnAckEvent, when set, is told about answers under StoredAck (see
+	// AckKind). It runs synchronously on the goroutine that caused the event,
+	// with locks of the peer held, so it must be fast and must not call back
+	// into the Server.
+	OnAckEvent func(AckEvent)
+
 	// AutoVersionEvery, when > 0, asks a VersionableAdapter to capture a labelled
 	// version of a room at most this often, and only when the room changed since
 	// the last version, giving a user-facing history that does not grow one entry
@@ -1327,6 +1417,8 @@ type Server struct {
 	// clock creates timers for the persistence worker. nil in production
 	// (resolves to realClock). Tests inject a fake for deterministic debounce.
 	clock wsClock
+	// ackClock is the answer queues' time source (ack.go); nil means real time.
+	ackClock ackClock
 
 	// mergeFn merges a batch of V1 updates. nil in production (resolves to
 	// crdt.MergeUpdatesV1). Tests inject a failing merge to exercise fallback.
@@ -2167,16 +2259,29 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 		// slow storage backend does not block the Transact caller (N-H7) and
 		// writes arrive in order. Registered AFTER the bootstrap decode so the
 		// loaded state is not re-persisted.
-		r.persistCh = make(chan []byte, 256)
+		r.persistCh = make(chan persistItem, 256)
 		r.persistStop = make(chan struct{})
 		r.persistDone = make(chan struct{})
 		r.persistRetire = make(chan struct{})
 		r.flushReq = make(chan chan bool)
+		// No consumer touches r.doc until ready closes, so no commit lands
+		// between this read and the observer's registration below.
+		r.persistBase = r.doc.CommitSeq()
+		r.storedSeq.Store(r.persistBase)
 		s.startPersistenceWorker(r, name)
 		r.persistLocalOnly = s.PersistLocalOnly
-		r.doc.OnUpdate(func(update []byte, origin any) {
-			if r.persistLocalOnly && r.onlyRelayed(update, origin) {
-				return // the server the content arrived on stores it
+		storedAck := s.storedAck()
+		// An OnCommit observer, so each update reaches the worker with its
+		// commit number, which StoredAck's stored prefix is kept in.
+		r.doc.OnCommit(func(c crdt.CommittedUpdate) {
+			update := persistItem{seq: c.Seq, update: c.Update}
+			if r.persistLocalOnly && r.onlyRelayed(c.Update, c.Origin) {
+				if !storedAck {
+					return // the server the content arrived on stores it
+				}
+				// Nothing to store, but its number still counts toward the
+				// stored prefix.
+				update.update = nil
 			}
 			// #229 — handing the update to persistCh is only safe while the
 			// worker is still reading it. The worker publishes its retirement
@@ -2217,7 +2322,7 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 				default:
 				}
 			case <-r.persistRetire:
-				s.persistStranded(r, name, update)
+				s.persistStranded(r, name, &update)
 			}
 		})
 	}

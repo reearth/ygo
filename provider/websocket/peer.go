@@ -64,6 +64,14 @@ type peer struct {
 	// disconnectOnce runs handleDisconnect's teardown once when callers race,
 	// such as closeConn() waking the read loop during a ctx-cancel teardown.
 	disconnectOnce sync.Once
+
+	// The SyncStatus answers waiting under StoredAck (ack.go), guarded by
+	// ackMu: the queue, the stop function of the MaxAckDelay timer for its
+	// head, and ackDone, set once the queue is dropped for good.
+	ackMu        sync.Mutex
+	acks         []ackEntry
+	ackTimerStop func() bool
+	ackDone      bool
 }
 
 // readOnlyAwarenessResponse is an awareness update with no entries, sent so a
@@ -276,45 +284,66 @@ func (p *peer) handleMessage(data []byte) {
 // decode is answered 0, where @hocuspocus/server closes with 4403, which would
 // stop @hocuspocus/provider from reconnecting. A sync message whose own framing
 // does not decode never reaches here: see discardMalformedSync.
+//
+// Under StoredAck an answer 1 waits until what it answers is stored (see
+// Server.StoredAck and peer.answer); answers keep their order either way.
 func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 	if p.readOnly {
 		if p.hocuspocusFraming {
-			p.sendSyncStatus(subType == ygsync.MsgSyncStep2 && p.roomHolds(update))
+			if subType != ygsync.MsgSyncStep2 {
+				p.answer(false, 0, nil)
+				return
+			}
+			held, seq := p.roomHoldsSeq(update)
+			p.answer(held, seq, nil)
 		}
 		return
 	}
 	if subType == ygsync.MsgSyncStep2 {
 		p.askedForRest.Store(false)
 	}
-	applied, held, closeWith := p.applyPeerUpdate(update)
+	applied, res, closeWith := p.applyPeerUpdate(update)
 	if !applied {
-		p.sendSyncStatus(false)
+		p.answer(false, 0, nil)
 		if closeWith != nil {
 			p.enqueueClose(closeWith.Code, closeWith.Reason)
 		}
 		return
 	}
-	if !held {
+	if !res.Held {
 		p.broadcastSync(payload)
 	}
-	p.sendSyncStatus(true)
+	if res.Parked && subType == ygsync.MsgUpdate {
+		// An Update is one local transaction of its sender, which waits on
+		// content the room lacks: answered once the room holds all of it.
+		p.answer(true, 0, update)
+		return
+	}
+	if res.Parked && p.server.storedAck() {
+		// A SyncStep2 carries the sender's own pending structs, which may never
+		// complete; its own edits integrated, so it is answered for them.
+		p.server.ackEvent(p.roomName, AckStep2ParkedRemainder, 0)
+	}
+	p.answer(true, res.Seq, nil)
 }
 
 // errRoomClosed refuses an update to a room CloseRoom has removed.
 var errRoomClosed = errors.New("ygo/websocket: room closed")
 
 // applyToRoom applies update to the room's document and reports whether the
-// room already held all of it. An update that fails partway can leave part of
-// itself in the room, integrated or parked; applyToRoom then broadcasts that
-// part, and only that part, to the room's other peers. When the bound stopped it and that part is not empty,
-// it also sends the peer a SyncStep1 so its client answers with the rest; it
-// asks again only once the peer has sent a SyncStep2.
-func (p *peer) applyToRoom(update []byte) (bool, error) {
+// room already held all of it and, under StoredAck, whether any of it is left
+// parked and which commit number covers it (crdt.ApplyUpdateV1Seq). An update
+// that fails partway can leave part of itself in the room, integrated or
+// parked; applyToRoom then broadcasts that part, and only that part, to the
+// room's other peers. When the bound stopped it and that part is not empty, it
+// also sends the peer a SyncStep1 so its client answers with the rest; it asks
+// again only once the peer has sent a SyncStep2.
+func (p *peer) applyToRoom(update []byte) (crdt.AppliedUpdate, error) {
 	rm := p.room
 	rm.mu.Lock()
 	if rm.closed {
 		rm.mu.Unlock()
-		return false, errRoomClosed
+		return crdt.AppliedUpdate{}, errRoomClosed
 	}
 	rm.applying++
 	rm.mu.Unlock()
@@ -324,26 +353,33 @@ func (p *peer) applyToRoom(update []byte) (bool, error) {
 		rm.mu.Unlock()
 	}()
 	opts := crdt.ApplyOptions{MaxIntegrateScan: p.server.MaxIntegrateScan}
-	landed, held, err := crdt.ApplyUpdateV1With(p.room.doc, update, p, opts)
-	if err != nil && landed != nil {
-		p.broadcastSync(ygsync.EncodeUpdate(landed))
+	var res crdt.AppliedUpdate
+	var err error
+	if p.server.storedAck() {
+		res, err = crdt.ApplyUpdateV1Seq(p.room.doc, update, p, opts)
+	} else {
+		res.Landed, res.Held, err = crdt.ApplyUpdateV1With(p.room.doc, update, p, opts)
+	}
+	if err != nil && res.Landed != nil {
+		p.broadcastSync(ygsync.EncodeUpdate(res.Landed))
 		if errors.Is(err, crdt.ErrIntegrateScanBudget) && p.askedForRest.CompareAndSwap(false, true) {
 			p.sendSync(ygsync.EncodeSyncStep1(rm.doc))
 		}
 	}
-	return held, err
+	return res, err
 }
 
-// roomHolds reports whether the room's document already holds everything the
-// V1 update carries. An update that does not decode is not held.
-func (p *peer) roomHolds(update []byte) bool {
-	held, err := crdt.DocContainsUpdateV1(p.room.doc, update)
+// roomHoldsSeq reports whether the room's document already holds everything
+// the V1 update carries, with the commit number read under the same lock (see
+// crdt.DocContainsUpdateV1Seq). An update that does not decode is not held.
+func (p *peer) roomHoldsSeq(update []byte) (bool, uint64) {
+	held, seq, err := crdt.DocContainsUpdateV1Seq(p.room.doc, update)
 	if err != nil {
 		p.server.log().Debug("read-only sync message does not decode",
 			"room", p.roomName, "err", err)
-		return false
+		return false, 0
 	}
-	return held
+	return held, seq
 }
 
 // sendSyncStatus writes a SyncStatus (tag 8) frame carrying 1 when applied is
@@ -611,6 +647,10 @@ func (p *peer) handleDisconnect() {
 		// Close writeCh after marking closed so runWriter can drain and exit.
 		// Both operations are done under wmu so broadcast() sees a consistent
 		// state (closed=true is visible before writeCh is closed).
+		p.ackMu.Lock()
+		p.dropAcksLocked()
+		p.ackMu.Unlock()
+
 		p.wmu.Lock()
 		p.closed = true
 		close(p.writeCh)

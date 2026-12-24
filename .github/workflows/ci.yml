@@ -268,5 +268,5 @@ jobs:
       # Regenerated conformance fixtures must match what's committed. `git add -A`
       # first so NEW/untracked or deleted files are caught, not just edits.
       - run: |
-          git add -A -- crdt/testdata/'*_yjs_fixtures.json'
-          git diff --cached --exit-code -- crdt/testdata/'*_yjs_fixtures.json'
+          git add -A -- crdt/testdata/'*_yjs_fixtures.json' provider/websocket/testdata/'*_yjs_fixtures.json'
+          git diff --cached --exit-code -- crdt/testdata/'*_yjs_fixtures.json' provider/websocket/testdata/'*_yjs_fixtures.json'

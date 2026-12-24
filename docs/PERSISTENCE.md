@@ -787,7 +787,8 @@ before `ctx` expires, no peer commits after it.
   `Compact` and `AppendUpdate` are both writers serialised under its own
   mutex — the property this section actually relies on.
 
-Straggler writes also bypass coalescing, auto-versioning and compaction, and
-delay that update's relay fan-out (the persistence observer runs before the
-relay observers). All of this is scoped to room retirement — except the
-retained-`*crdt.Doc` case, which is not.
+Straggler writes also bypass coalescing, auto-versioning and compaction. They
+no longer delay that update's relay fan-out: the persistence observer is an
+`OnCommit` observer, which runs after the relay's `OnUpdate` observers. All of
+this is scoped to room retirement — except the retained-`*crdt.Doc` case,
+which is not.
