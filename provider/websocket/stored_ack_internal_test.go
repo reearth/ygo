@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -312,6 +313,42 @@ func TestUnit_StoredAck_TimeBoundOnTheQueueClock(t *testing.T) {
 	require.Len(t, events, 1)
 	assert.Equal(t, AckClosedByBound, events[0].Kind)
 	assert.Equal(t, 30*time.Second, events[0].Waited)
+}
+
+// A permanent failure of one room instance closes that instance only: a later
+// instance of the same name keeps its peers.
+func TestUnit_StoredAck_PermanentCloseLeavesALaterInstance(t *testing.T) {
+	adapter := &recordAdapter{}
+	s, url := internalAckServer(t, adapter, nil)
+	first := internalDial(t, url)
+	internalSendUpdate(t, first, soleUpdate(1))
+	require.Eventually(t, func() bool { return adapter.count() == 1 }, 2*time.Second, 5*time.Millisecond)
+	s.rmu.RLock()
+	old := s.rooms["r"]
+	s.rmu.RUnlock()
+	require.NotNil(t, old)
+	_ = first.Close()
+	require.Eventually(t, func() bool {
+		err := s.CloseRoom("r", false)
+		return (err == nil || errors.Is(err, ErrRoomNotFound)) && s.GetDoc("r") == nil
+	}, 5*time.Second, 10*time.Millisecond)
+
+	second := internalDial(t, url)
+	internalSendUpdate(t, second, soleUpdate(2))
+	require.Eventually(t, func() bool { return adapter.count() == 2 }, 2*time.Second, 5*time.Millisecond)
+	s.rmu.RLock()
+	current := s.rooms["r"]
+	s.rmu.RUnlock()
+	require.NotSame(t, old, current)
+
+	s.failPermanently(old, "r", fmt.Errorf("gone: %w", ErrStorePermanent))
+	assert.Equal(t, 0, readClose(second, 300*time.Millisecond), "the later instance's peer was closed")
+	assert.NotNil(t, s.GetDoc("r"))
+
+	// Negative control: the same call on the current instance closes it.
+	s.failPermanently(current, "r", fmt.Errorf("gone: %w: %w", ErrStorePermanent, &PeerClose{Code: 4410, Reason: "gone"}))
+	assert.Equal(t, 4410, readClose(second, 2*time.Second))
+	require.Eventually(t, func() bool { return s.GetDoc("r") == nil }, 2*time.Second, 10*time.Millisecond)
 }
 
 // Server.retainedRetry: the timer is on with StoredAck or RetainedRetryFirst.

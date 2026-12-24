@@ -738,6 +738,12 @@ type room struct {
 	// parkedBytes counts the bytes of parked Update frames the answer queues of
 	// the room's peers keep (Server.MaxParkedAckBytes).
 	parkedBytes atomic.Int64
+	// permanent is set once a store of this room instance failed permanently
+	// (ErrStorePermanent): nothing more of it is stored or acknowledged.
+	// permanentClose, set before permanent, is the close its peers get,
+	// including peers that join it afterwards.
+	permanent      atomic.Bool
+	permanentClose PeerClose
 
 	// relayUnsub holds the doc.OnUpdate / awareness.OnChange unsubscribe
 	// functions registered when a Relay is attached. nil when no relay. Called
@@ -1371,11 +1377,11 @@ type Server struct {
 	AckLimitClose PeerClose
 
 	// RetainedRetryFirst and RetainedRetryMax set the backoff of a retained
-	// batch: a batch whose store failed is kept and stored again
-	// RetainedRetryFirst later, then after doubling waits up to
-	// RetainedRetryMax, until a store succeeds. While a retry is pending, new
-	// updates join the batch without arming the coalescing timers, so an outage
-	// costs one store per room per wait. The timer is on when
+	// batch: a batch whose store failed (other than with ErrStorePermanent) is
+	// kept and stored again RetainedRetryFirst later, then after doubling waits
+	// up to RetainedRetryMax, until a store succeeds. While a retry is pending,
+	// new updates join the batch without arming the coalescing timers, so an
+	// outage costs one store per room per wait. The timer is on when
 	// StoredAck is set or RetainedRetryFirst > 0; a zero RetainedRetryFirst then
 	// means 500 ms and a zero RetainedRetryMax 30 s. When it is off, a retained
 	// batch is re-flushed by the room's next update, a last-peer flush or the
@@ -2570,6 +2576,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.handleDisconnect()
 		_ = ws.Close() // close errors during teardown are expected; not logged
 	}()
+
+	// A room whose store failed permanently stays registered until its close
+	// gets through (dropRoomPermanent); a peer joining it meanwhile gets the
+	// same close as the peers it had.
+	if p.closeIfPermanent() {
+		return
+	}
 
 	// Close the WebSocket when the embedder cancels the request context, or on
 	// Shutdown (shutdownCh). This unblocks the read loop below. net/http does

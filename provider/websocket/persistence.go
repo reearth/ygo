@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -19,12 +20,23 @@ type persistItem struct {
 	update []byte
 }
 
+// ErrStorePermanent, wrapped by an error a PersistenceAdapter's StoreUpdate,
+// StoreUpdateContext or Compact returns, says that storing the room will never
+// succeed, for instance because the document it belongs to no longer exists.
+// The server then drops the room's unstored batch, sends no SyncStatus 1 for
+// anything in it (StoredAck), stores nothing more of that room instance, and
+// closes it: every peer with the *PeerClose the error also wraps, if any and
+// sendable, else with 4205 "Reset Connection". Any other store error is taken
+// as transient: the batch is kept and stored again (RetainedRetryFirst).
+var ErrStorePermanent = errors.New("ygo/websocket: store failed permanently")
+
 // flushOutcome is what one flush did with its batch.
 type flushOutcome int
 
 const (
-	flushStored flushOutcome = iota // every update of the batch is stored
-	flushFailed                     // keep the batch and store it again
+	flushStored  flushOutcome = iota // every update of the batch is stored
+	flushFailed                      // keep the batch and store it again
+	flushDropped                     // permanent failure: the batch is gone, unacknowledged
 )
 
 // Defaults of Server.RetainedRetryFirst and Server.RetainedRetryMax.
@@ -94,7 +106,7 @@ func (s *Server) persistStranded(r *room, name string, extra *persistItem) {
 	defer r.persistFallbackMu.Unlock()
 
 	store := func(update []byte) {
-		if update == nil {
+		if update == nil || r.permanent.Load() {
 			return
 		}
 		defer func() {
@@ -181,7 +193,8 @@ func (s *Server) persistStranded(r *room, name string, extra *persistItem) {
 // those behind it in order. Without them, as before, a retained batch is
 // re-flushed by the next update, an on-demand flush or the exit, and the strict
 // path keeps only a store that ctx cancellation aborted. OnRetainedBatch follows
-// the retained state.
+// the retained state. An error wrapping ErrStorePermanent drops the batch and
+// closes the room (failPermanently).
 //
 // Under StoredAck the worker also keeps the room's stored prefix: the highest
 // commit number at or below which every commit is stored (room.storedSeq), and
@@ -325,9 +338,10 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 		}
 
 		// maybeCompact calls the adapter's Compact (if any) with a background
-		// ctx, contained by recover; errors/panics are logged, never fatal.
+		// ctx, contained by recover; errors/panics are logged, never fatal. An
+		// error wrapping ErrStorePermanent closes the room as a store's does.
 		maybeCompact := func() {
-			if compactor == nil {
+			if compactor == nil || r.permanent.Load() {
 				return
 			}
 			defer func() {
@@ -337,6 +351,9 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			}()
 			if err := compactor.Compact(context.Background(), name); err != nil {
 				log.Printf("ygo/websocket: Compact for room %q: %v", name, err)
+				if errors.Is(err, ErrStorePermanent) {
+					s.failPermanently(r, name, err)
+				}
 			}
 		}
 
@@ -385,7 +402,12 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 		// cancelled at shutdown, or a transient store error) means the caller
 		// must RETAIN the batch so it can be re-flushed — otherwise a batch could
 		// be lost if a timer flush races with shutdown cancelling the worker ctx.
+		// flushDropped means a store failed permanently: the room is being
+		// closed, and nothing of it is stored any more.
 		flush := func(ctx context.Context, batch []persistItem) flushOutcome {
+			if r.permanent.Load() {
+				return flushDropped
+			}
 			updates := make([][]byte, 0, len(batch))
 			for _, it := range batch {
 				if it.update != nil {
@@ -405,16 +427,24 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 					for _, u := range updates {
 						if e := store(ctx, u); e != nil {
 							err = e
+							if errors.Is(e, ErrStorePermanent) {
+								break
+							}
 						}
 					}
 				} else {
 					err = store(ctx, merged)
 				}
 			}
-			if err != nil {
+			switch {
+			case err == nil:
+				return flushStored
+			case errors.Is(err, ErrStorePermanent):
+				s.failPermanently(r, name, err)
+				return flushDropped
+			default:
 				return flushFailed
 			}
-			return flushStored
 		}
 
 		// finalFlush flushes batch as the worker exits, under a background ctx so
@@ -478,8 +508,12 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			storeQueued := func(c context.Context) bool {
 				for len(retainedQ) > 0 {
 					it := retainedQ[0]
-					if flush(c, retainedQ[:1]) == flushFailed {
+					switch flush(c, retainedQ[:1]) {
+					case flushFailed:
 						return false
+					case flushDropped:
+						retainedQ = nil
+						return true
 					}
 					retainedQ = retainedQ[1:]
 					markStored([]persistItem{it})
@@ -502,8 +536,11 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			// was aborted by ctx cancellation is retained for the exit, and any
 			// other failure is logged and not stored again.
 			storeOne := func(c context.Context, it persistItem) bool {
-				if flush(c, []persistItem{it}) == flushStored {
+				switch flush(c, []persistItem{it}) {
+				case flushStored:
 					markStored([]persistItem{it})
+					return true
+				case flushDropped:
 					return true
 				}
 				if c.Err() != nil {
@@ -646,6 +683,10 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 				setRetained(false)
 				recovered(wasRetained)
 				onFlushed(wrote)
+			case flushDropped:
+				batch = nil
+				stopRetry()
+				setRetained(false)
 			case flushFailed:
 				armRetry()
 				setRetained(true)
@@ -741,4 +782,82 @@ func (s *Server) idleAfterRecovery(r *room, name string) {
 		return
 	}
 	s.deferEagerReap(name, r)
+}
+
+// Waits between attempts to close a permanently failed room that a caller is
+// still inside (dropRoomPermanent).
+const (
+	permanentCloseRetryFirst = 50 * time.Millisecond
+	permanentCloseRetryMax   = time.Second
+)
+
+// failPermanently drops a room whose store failed permanently: it stops every
+// further store and acknowledgement of this room instance, records the close
+// its peers get (the error's *PeerClose, else 4205 "Reset Connection"), and
+// closes the room on another goroutine, since the close waits for the
+// persistence worker that calls this. Only the first call acts; it runs on
+// that worker, the only writer of permanentClose, which is published by the
+// store to permanent that follows it.
+func (s *Server) failPermanently(r *room, name string, err error) {
+	if r.permanent.Load() {
+		return
+	}
+	r.permanentClose = PeerClose{Code: wsCodeResetConnection, Reason: wsReasonResetConnection}
+	var pc *PeerClose
+	if errors.As(err, &pc) && pc != nil {
+		if code, reason, ok := sendableClose(pc.Code, pc.Reason); ok {
+			r.permanentClose = PeerClose{Code: code, Reason: reason}
+		}
+	}
+	r.permanent.Store(true)
+	go s.dropRoomPermanent(r, name)
+}
+
+// dropRoomPermanent closes room r after a permanent store failure: every peer
+// with r.permanentClose, dropping their waiting answers, then the room itself,
+// by identity, so a later instance of the same name is never closed by
+// mistake. A peer that joins meanwhile is closed the same way as it joins
+// (closeIfPermanent). While a caller such as Server.Apply is inside the room,
+// the close is refused, so it is tried again with backoff until the instance
+// is gone or the server shuts down.
+func (s *Server) dropRoomPermanent(r *room, name string) {
+	r.mu.Lock()
+	peers := make([]*peer, 0, len(r.peers))
+	for p := range r.peers {
+		peers = append(peers, p)
+	}
+	r.mu.Unlock()
+	for _, p := range peers {
+		p.closeWith(r.permanentClose.Code, r.permanentClose.Reason)
+	}
+	wait := permanentCloseRetryFirst
+	for {
+		err := s.closeRoom(context.Background(), name, true, nil, r)
+		switch {
+		case err == nil, errors.Is(err, ErrRoomNotFound), errors.Is(err, ErrServerShutdown):
+			return
+		case !errors.Is(err, ErrRoomInUse) && !errors.Is(err, ErrRoomHasPeers):
+			log.Printf("ygo/websocket: closing room %q after a permanent store failure: %v", name, err)
+			return
+		}
+		select {
+		case <-time.After(wait):
+		case <-s.shutdownCh:
+			return
+		}
+		wait = min(2*wait, permanentCloseRetryMax)
+	}
+}
+
+// closeIfPermanent closes p with its room's stored close when the room failed
+// permanently, for a peer that joined after the failure; it reports whether it
+// did. A peer registered before the flag was set is in dropRoomPermanent's
+// snapshot, which is taken after it.
+func (p *peer) closeIfPermanent() bool {
+	r := p.room
+	if !r.permanent.Load() {
+		return false
+	}
+	p.closeWith(r.permanentClose.Code, r.permanentClose.Reason)
+	return true
 }

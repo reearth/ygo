@@ -548,6 +548,43 @@ func TestCompat_StoredAck_SyncStep2OwnEditsAreStoredWhenAnswered(t *testing.T) {
 	}
 }
 
+// An error wrapping ErrStorePermanent closes every peer with its PeerClose,
+// answers nothing and unloads the room; a transient error is retried instead.
+func TestInteg_StoredAck_PermanentStoreFailureClosesTheRoom(t *testing.T) {
+	for _, permanent := range []bool{true, false} {
+		t.Run(fmt.Sprintf("permanent=%v", permanent), func(t *testing.T) {
+			u1, _ := saTwo(7)
+			st := newSAStore()
+			if permanent {
+				st.permanent = fmt.Errorf("document gone: %w: %w", ygws.ErrStorePermanent,
+					&ygws.PeerClose{Code: 4410, Reason: "gone"})
+			} else {
+				st.permanent = errSATransient
+			}
+			srv, url := saServe(t, st, nil)
+			w := saDial(t, url, false)
+			v := saDial(t, url, true)
+			w.sendUpdate(t, u1)
+			ew, okW := w.next(time.Second)
+			ev, okV := v.next(time.Second)
+			if !permanent {
+				assert.False(t, okW || okV, "a transient failure closes nobody")
+				saWait(t, "retries", 2*time.Second, func() bool { c, _ := st.stats(); return c >= 3 })
+				assert.NotNil(t, srv.GetDoc("r"))
+				return
+			}
+			require.True(t, okW && okV)
+			assert.Equal(t, -1, ew.status, "nothing is answered")
+			assert.Equal(t, 4410, ew.code)
+			assert.Equal(t, 4410, ev.code)
+			saWait(t, "room unloaded", 2*time.Second, func() bool { return srv.GetDoc("r") == nil })
+			calls, _ := st.stats()
+			assert.Equal(t, 1, calls)
+			assert.Equal(t, 0, srv.PendingAcks())
+		})
+	}
+}
+
 func TestInteg_StoredAck_CountBoundCloses(t *testing.T) {
 	st := newSAStore()
 	blk := make(chan struct{})
@@ -1086,6 +1123,50 @@ func TestInteg_StoredAck_ParkedBytesGivenBack(t *testing.T) {
 	b.sendUpdate(t, w2) // parks: the departed peer's bytes must be free
 	_, closed = b.next(300 * time.Millisecond)
 	require.False(t, closed, "the bytes of a departed peer's parked answer still count")
+}
+
+// While a caller such as Apply is inside a room whose store failed
+// permanently, the room cannot close yet: its peers and any joiner get the
+// stored close, nothing more of it is stored, and the instance is gone once
+// the caller leaves.
+func TestInteg_StoredAck_PermanentFailureWithACallerInside(t *testing.T) {
+	st := newSAStore()
+	st.permanent = fmt.Errorf("gone: %w: %w", ygws.ErrStorePermanent, &ygws.PeerClose{Code: 4410, Reason: "gone"})
+	srv, url := saServe(t, st, nil)
+	w := saDial(t, url, false)
+	inside, write, wrote, leave := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	applyDone := make(chan error, 1)
+	go func() {
+		applyDone <- srv.Apply(context.Background(), "r", func(doc *crdt.Doc, transact func(func(*crdt.Transaction))) {
+			close(inside)
+			<-write
+			m := doc.GetMap("srv")
+			transact(func(txn *crdt.Transaction) { m.Set(txn, "late", 1) })
+			close(wrote)
+			<-leave
+		})
+	}()
+	<-inside
+	w.sendUpdate(t, saSole(1, "a"))
+	e, ok := w.next(2 * time.Second)
+	require.True(t, ok)
+	assert.Equal(t, -1, e.status)
+	assert.Equal(t, 4410, e.code)
+
+	j := saDial(t, url, false) // joins the same instance while it cannot close
+	e, ok = j.next(2 * time.Second)
+	require.True(t, ok)
+	assert.Equal(t, 4410, e.code, "a joiner of the failed instance gets its close")
+
+	close(write)
+	<-wrote
+	time.Sleep(200 * time.Millisecond) // past the coalescing window
+	calls, _ := st.stats()
+	assert.Equal(t, 1, calls, "a room that failed permanently was stored again")
+
+	close(leave)
+	require.NoError(t, <-applyDone)
+	saWait(t, "the instance gone", 3*time.Second, func() bool { return srv.GetDoc("r") == nil })
 }
 
 // While a retry is pending, new updates join the retained batch without
