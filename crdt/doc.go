@@ -763,6 +763,9 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, seq uint64
 		d.commitSeq++
 		seq = d.commitSeq
 	}
+	if txn.seqOut != nil {
+		*txn.seqOut = d.commitSeq
+	}
 	return update, seq
 }
 
@@ -1072,6 +1075,16 @@ func (d *Doc) OnCommit(fn func(CommittedUpdate)) func() {
 			}
 		}
 	}
+}
+
+// CommitSeq returns the sequence number of the document's last commit that
+// added or deleted something (see OnCommit), or 0 before the first. A reader
+// that registers an OnCommit observer before any commit it must see can read
+// CommitSeq to learn which numbers the document already holds.
+func (d *Doc) CommitSeq() uint64 {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.commitSeq
 }
 
 // EncodeStateAsUpdateWithSeq encodes the whole document as a V1 update, as
