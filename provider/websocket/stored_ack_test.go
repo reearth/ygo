@@ -646,6 +646,54 @@ func TestInteg_StoredAck_ResendAfterShutdownAnsweredFromTheStore(t *testing.T) {
 	assert.Equal(t, 1, committed, "a held resend stores nothing")
 }
 
+func TestInteg_StoredAck_ShutdownRetriesTheFinalStore(t *testing.T) {
+	u1, _ := saTwo(7)
+	st := newSAStore()
+	srv, url := saServe(t, st, func(s *ygws.Server) {
+		s.PersistCoalesceWindow, s.PersistCoalesceMaxWait = 10*time.Second, 10*time.Second
+	})
+	a := saDial(t, url, false)
+	a.sendUpdate(t, u1)
+	time.Sleep(100 * time.Millisecond)
+	st.mu.Lock()
+	st.failNext = 2
+	st.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, srv.Shutdown(ctx))
+	calls, committed := st.stats()
+	assert.Equal(t, 3, calls)
+	assert.Equal(t, 1, committed)
+}
+
+// Under StoredAck a load whose OnLoadDocument changed the document fails:
+// nothing would store what the hook wrote.
+func TestInteg_StoredAck_LoadHookThatWritesFailsTheLoad(t *testing.T) {
+	for _, storedAck := range []bool{true, false} {
+		t.Run(fmt.Sprintf("storedAck=%v", storedAck), func(t *testing.T) {
+			_, url := saServe(t, newSAStore(), func(s *ygws.Server) {
+				s.StoredAck = storedAck
+				s.OnLoadDocument = func(_ context.Context, _ string, doc *crdt.Doc) error {
+					m := doc.GetMap("m")
+					doc.Transact(func(txn *crdt.Transaction) { m.Set(txn, "seed", "v") })
+					return nil
+				}
+			})
+			conn, resp, err := gws.DefaultDialer.Dial(url, nil)
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if storedAck {
+				require.Error(t, err)
+				assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+				return
+			}
+			require.NoError(t, err)
+			_ = conn.Close()
+		})
+	}
+}
+
 // Concurrent writers, a read-only peer, server-side writes, compaction and
 // random store failures: every frame is answered 1, never before a store
 // holding it committed.

@@ -63,6 +63,14 @@ func (s *Server) retainedRetry() (enabled bool, first, maxWait time.Duration) {
 	return true, first, max(first, maxWait)
 }
 
+// shutdownContext is Shutdown's ctx once Shutdown has begun, else Background.
+func (s *Server) shutdownContext() context.Context {
+	if p := s.shutdownCtx.Load(); p != nil {
+		return *p
+	}
+	return context.Background()
+}
+
 // persistStranded is the durable destination for updates a room's persistence
 // worker can no longer take (#229). It is called from the doc.OnCommit observer
 // registered in loadRoom, on the two paths where the worker has begun retiring:
@@ -189,12 +197,13 @@ func (s *Server) persistStranded(r *room, name string, extra *persistItem) {
 // A coalesced batch whose store fails is retained and re-flushed. With
 // StoredAck or RetainedRetryFirst set (Server.retainedRetry), it is stored again
 // on its own backoff timer, new updates join it without arming the coalescing
-// timers meanwhile, and the strict path likewise keeps a failed update and
-// those behind it in order. Without them, as before, a retained batch is
-// re-flushed by the next update, an on-demand flush or the exit, and the strict
-// path keeps only a store that ctx cancellation aborted. OnRetainedBatch follows
-// the retained state. An error wrapping ErrStorePermanent drops the batch and
-// closes the room (failPermanently).
+// timers meanwhile, the strict path likewise keeps a failed update and those
+// behind it in order, and Shutdown's final flush retries until Shutdown's ctx
+// ends. Without them, as before, a retained batch is re-flushed by the next
+// update, an on-demand flush or the exit, and the strict path keeps only a
+// store that ctx cancellation aborted. OnRetainedBatch follows the retained
+// state. An error wrapping ErrStorePermanent drops the batch and closes the room
+// (failPermanently).
 //
 // Under StoredAck the worker also keeps the room's stored prefix: the highest
 // commit number at or below which every commit is stored (room.storedSeq), and
@@ -448,9 +457,27 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 		}
 
 		// finalFlush flushes batch as the worker exits, under a background ctx so
-		// the last write survives the signal that triggered the exit.
-		finalFlush := func(batch []persistItem) flushOutcome {
-			return flush(context.Background(), batch)
+		// the last write survives the signal that triggered the exit. On
+		// Shutdown with the retained-batch retry on, a transient failure is
+		// retried with the same backoff until Shutdown's ctx ends.
+		finalFlush := func(batch []persistItem, shutdown bool) flushOutcome {
+			wait := retryFirst
+			for {
+				out := flush(context.Background(), batch)
+				if out != flushFailed || !shutdown || !retryOn {
+					return out
+				}
+				sctx := s.shutdownContext()
+				t := clock.newTimer(wait)
+				select {
+				case <-t.ch():
+				case <-sctx.Done():
+					t.stop()
+					log.Printf("ygo/websocket: final store for room %q failed until Shutdown's context ended", name)
+					return out
+				}
+				wait = min(2*wait, retryMax)
+			}
 		}
 
 		// A retained batch's retry timer and its current wait, shared by both
@@ -589,7 +616,7 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			// retained updates and the final drain under a BACKGROUND ctx so a
 			// ctx-aware adapter is not handed the context that shutdown itself
 			// just cancelled (#229 — this path used to pass the cancellable one).
-			exit := func() {
+			exit := func(shutdown bool) {
 				retire()
 			buffered:
 				for {
@@ -603,7 +630,7 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 				stopRetry()
 				for len(retainedQ) > 0 {
 					it := retainedQ[0]
-					out := finalFlush(retainedQ[:1])
+					out := finalFlush(retainedQ[:1], shutdown)
 					retainedQ = retainedQ[1:]
 					if out == flushStored {
 						markStored([]persistItem{it})
@@ -623,10 +650,10 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 				case ack := <-r.flushReq:
 					ack <- drain(ctx)
 				case <-r.persistStop:
-					exit()
+					exit(false)
 					return
 				case <-s.shutdownCh:
-					exit()
+					exit(true)
 					return
 				}
 			}
@@ -697,12 +724,12 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 		// can never hand an update to a channel this worker has already swept
 		// for the last time (#229). Whatever the final flush does, the batch
 		// leaves with the room, so the room no longer counts as retained.
-		exit := func() {
+		exit := func(shutdown bool) {
 			retire()
 			drainBuffered()
 			clearTimers()
 			stopRetry()
-			if finalFlush(batch) == flushStored {
+			if finalFlush(batch, shutdown) == flushStored {
 				markStored(batch) // peers still connected get their answers
 			}
 			batch = nil
@@ -755,10 +782,10 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 				// ack is buffered (cap 1) by every caller, so this never blocks.
 				ack <- out != flushFailed
 			case <-r.persistStop:
-				exit()
+				exit(false)
 				return
 			case <-s.shutdownCh:
-				exit()
+				exit(true)
 				return
 			}
 		}

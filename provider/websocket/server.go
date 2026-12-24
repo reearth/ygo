@@ -935,6 +935,10 @@ type Server struct {
 
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{} // closed by Shutdown
+	// shutdownCtx is Shutdown's ctx, stored before shutdownCh closes: a
+	// persistence worker's final flush retries a failed store until it ends.
+	shutdownCtx atomic.Pointer[context.Context]
+
 	// pendingAcks counts the answers waiting under StoredAck in every peer's
 	// queue (PendingAcks); parkedRechecks counts the re-checks of parked
 	// answers, which decode their update (tests).
@@ -1347,9 +1351,10 @@ type Server struct {
 	// is answered 1 once the room's state holding it is stored.
 	//
 	// StoredAck needs a PersistenceAdapter and applies to connections using
-	// HocuspocusFraming; it is ignored otherwise. MaxPendingAcks, MaxAckDelay
-	// and MaxParkedAckBytes bound what a peer may have waiting. Set before
-	// serving.
+	// HocuspocusFraming; it is ignored otherwise. Under it OnLoadDocument must not
+	// change the document: nothing stores what that hook writes, so a load whose
+	// hook changed it fails. MaxPendingAcks, MaxAckDelay and MaxParkedAckBytes
+	// bound what a peer may have waiting. Set before serving.
 	StoredAck bool
 
 	// MaxPendingAcks, when > 0, closes a peer with AckLimitClose once it has more
@@ -1381,7 +1386,8 @@ type Server struct {
 	// kept and stored again RetainedRetryFirst later, then after doubling waits
 	// up to RetainedRetryMax, until a store succeeds. While a retry is pending,
 	// new updates join the batch without arming the coalescing timers, so an
-	// outage costs one store per room per wait. The timer is on when
+	// outage costs one store per room per wait, and Shutdown's final flush is
+	// retried the same way until Shutdown's ctx ends. The timer is on when
 	// StoredAck is set or RetainedRetryFirst > 0; a zero RetainedRetryFirst then
 	// means 500 ms and a zero RetainedRetryMax 30 s. When it is off, a retained
 	// batch is re-flushed by the room's next update, a last-peer flush or the
@@ -1708,8 +1714,16 @@ func NewServer() *Server {
 // connection started before Shutdown began and that waits on the relay
 // context, which Shutdown cancels only after this wait. A hook that calls
 // Shutdown waits for its own connection, so it must pass a ctx that expires.
+//
+// With StoredAck set or RetainedRetryFirst > 0, each room's final store is
+// retried, with the retained-batch backoff, until it succeeds or ctx ends, so
+// a store that keeps failing holds Shutdown until ctx expires: pass a ctx with
+// a deadline. Without them the final store is attempted once.
 func (s *Server) Shutdown(ctx context.Context) error {
-	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
+	s.shutdownOnce.Do(func() {
+		s.shutdownCtx.Store(&ctx)
+		close(s.shutdownCh)
+	})
 
 	// Join the idle-room sweeper (#183, G4) before doing anything else. Closing
 	// shutdownCh above only asks idleSweepLoop to exit on its next select; a
@@ -2243,11 +2257,16 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 	if loadErr == nil {
 		if hook := s.OnLoadDocument; hook != nil {
 			var hookErr error
+			before := r.doc.CommitSeq()
 			s.safeHook("OnLoadDocument", func() {
 				hookErr = hook(ctx, name, r.doc)
 			})
 			if hookErr != nil {
 				loadErr = fmt.Errorf("OnLoadDocument for room %q: %w", name, hookErr)
+			} else if s.storedAck() && r.doc.CommitSeq() != before {
+				// Nothing stores what the hook writes, yet persistBase would count
+				// it as stored and a SyncStatus 1 could rest on it.
+				loadErr = fmt.Errorf("OnLoadDocument for room %q changed the document, which StoredAck does not allow", name)
 			}
 		}
 	}
@@ -2270,16 +2289,22 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 		r.persistDone = make(chan struct{})
 		r.persistRetire = make(chan struct{})
 		r.flushReq = make(chan chan bool)
-		// No consumer touches r.doc until ready closes, so no commit lands
-		// between this read and the observer's registration below.
+		// persistBase counts every commit up to it as stored, so it must be
+		// exactly the commits the observer below never sees. No consumer
+		// touches r.doc until ready closes, but a goroutine an OnLoadDocument
+		// hook left behind could still commit. Reading the base only after
+		// registering would count such a commit, delivered to the worker but
+		// not yet stored, as stored; reading it only before would leave a
+		// commit landing in between unobserved and a gap the stored prefix never
+		// passes. So it is read on both sides of the registration, and under
+		// StoredAck a load whose document changed in between fails.
 		r.persistBase = r.doc.CommitSeq()
 		r.storedSeq.Store(r.persistBase)
-		s.startPersistenceWorker(r, name)
 		r.persistLocalOnly = s.PersistLocalOnly
 		storedAck := s.storedAck()
 		// An OnCommit observer, so each update reaches the worker with its
 		// commit number, which StoredAck's stored prefix is kept in.
-		r.doc.OnCommit(func(c crdt.CommittedUpdate) {
+		unsubscribe := r.doc.OnCommit(func(c crdt.CommittedUpdate) {
 			update := persistItem{seq: c.Seq, update: c.Update}
 			if r.persistLocalOnly && r.onlyRelayed(c.Update, c.Origin) {
 				if !storedAck {
@@ -2331,6 +2356,12 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 				s.persistStranded(r, name, &update)
 			}
 		})
+		if storedAck && r.doc.CommitSeq() != r.persistBase {
+			unsubscribe()
+			s.failRoomLoad(r, name, fmt.Errorf("room %q changed while its persistence attached, which StoredAck does not allow", name))
+			return
+		}
+		s.startPersistenceWorker(r, name)
 	}
 	// Wire relay observers (doc.OnUpdate + awareness.OnUpdate) so local changes
 	// are published to other nodes. Registered AFTER the bootstrap decode (so the
