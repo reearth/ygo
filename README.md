@@ -439,6 +439,20 @@ A room's pending coalesced batch is flushed durably before the room unloads (v1.
 
 `Server.RoomIdleTimeout` (v1.39.0) goes a step further: instead of unloading a room the instant its last peer disconnects, it keeps the room resident — the durable flush above still runs immediately, but the worker and in-memory doc stay warm — so a peer that reconnects within the timeout reuses the live doc with no `LoadDoc` at all. `Server.MaxResidentRooms` puts an LRU bound on how many idle rooms stay warm at once. Both default to zero, which is the original eager-evict-on-last-peer behaviour; see [Resource limits](#resource-limits) below for the field details.
 
+### Acknowledging only what is stored: `Server.StoredAck`
+
+On a connection using Hocuspocus framing every SyncStep2 or Update is answered with a SyncStatus, by default once the room *applied* it. A client such as `@hocuspocus/provider` keeps an edit until it is answered 1, so an edit answered but still in the coalescing window is lost if the process is killed and the tab is closed. With `Server.StoredAck = true`, an answer 1 is sent only once the adapter has stored what it answers:
+
+- The number an answer waits for is taken under the document's lock (`crdt.ApplyUpdateV1Seq`), and the room's persistence worker tracks the longest prefix of the room's commits that is stored; each stored flush sends the answers that prefix now covers. Answers to one peer keep the order of its frames.
+- An Update that parks on a missing predecessor is answered once the room holds all of it and that is stored. A SyncStep2 is answered for what the room integrated: its parked remainder is the client's own pending state, which may never complete.
+- A read-only peer's SyncStep2 that the room holds is answered once that state is stored.
+- An answer 0 (an update the room did not fully apply: refused at `MaxPendingItems`, stopped at `MaxIntegrateScan`, or not decoding; a read-only peer's Update, or its SyncStep2 the room does not hold) waits only for the answers queued ahead of it.
+- A failed store is retried on its own backoff (`RetainedRetryFirst`, `RetainedRetryMax`), not only on the next update, and `Shutdown` retries the final store until its context ends. `OnRetainedBatch` reports which room instances hold an unstored batch.
+- An adapter error wrapping `ErrStorePermanent` drops the batch, answers nothing and closes the room, with the `*PeerClose` the error wraps.
+- `MaxPendingAcks`, `MaxAckDelay` and `MaxParkedAckBytes` bound what a peer may have waiting; a peer past one is closed with `AckLimitClose`, and its client resends what was not answered. `OnAckEvent` and `PendingAcks` expose the queues for metrics.
+
+Under `StoredAck`, `OnLoadDocument` must not change the document: nothing stores what that hook writes, so such a load fails. Without `StoredAck` nothing above changes, except that `ErrStorePermanent` and `OnRetainedBatch` work the same, and the retry timer runs when `RetainedRetryFirst` is set.
+
 For a ready-made durable backend, [`persistence/sqlite`](persistence/sqlite/) provides a pure-Go (CGO-free, `modernc.org/sqlite`) `VersionedPersistence` store with WAL mode, full versioned history, and a crash-safe two-phase prune. Open it with `sqlite.Open("data.db")`.
 
 For backend examples (Postgres, Redis, file-system) and the v1.7.0 context-aware extension that lets adapters abort in-flight writes during `Server.Shutdown`, see [docs/PERSISTENCE.md](docs/PERSISTENCE.md).

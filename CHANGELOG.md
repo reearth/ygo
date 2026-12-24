@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`provider/websocket`: `Server.StoredAck`, a SyncStatus that means
+  "stored".** With it, the SyncStatus 1 answering a peer's SyncStep2 or Update
+  is sent only once the persistence adapter has stored what it answers, so a
+  client that keeps an edit until it is answered 1 holds every edit no store
+  holds yet. Answers keep the order of the peer's frames. An Update that parks
+  on a missing predecessor waits until the room holds all of it; a SyncStep2 is
+  answered for what the room integrated; a read-only peer's SyncStep2 waits for
+  the stored state that holds it. `MaxPendingAcks`, `MaxAckDelay` and
+  `MaxParkedAckBytes` bound what a peer may have waiting, closing it with
+  `AckLimitClose`; `OnAckEvent` and `Server.PendingAcks` report the queues.
+  Under `StoredAck` a load whose `OnLoadDocument` changes the document fails.
+- **`provider/websocket`: a failed store is retried on its own timer.** With
+  `StoredAck` or `RetainedRetryFirst` set, a retained batch (and on the strict
+  path, the failed update and those behind it) is stored again after
+  `RetainedRetryFirst`, doubling up to `RetainedRetryMax`, instead of only on
+  the room's next update; meanwhile new updates join the batch without arming
+  the coalescing timers. `Shutdown`'s final store retries until its context
+  ends. A room whose last-peer flush failed becomes idle, or is evicted in
+  eager mode, once the retry stores it. `OnRetainedBatch` reports when a room
+  instance starts and stops holding an unstored batch, including when it is
+  evicted with one.
+- **`provider/websocket`: `ErrStorePermanent`.** A `StoreUpdate` or `Compact`
+  error wrapping it drops the room's batch and closes that room instance and
+  its peers, with the `*PeerClose` the error wraps.
+- **`crdt`: `ApplyUpdateV1Seq`, `DocContainsUpdateV1Seq` and
+  `Doc.CommitSeq`.** They report, under the apply's or the read's lock, the
+  commit number (see `OnCommit`) that covers an update, and whether anything of
+  it is left parked. `ApplyUpdateV1Seq` takes `ApplyOptions`, as
+  `ApplyUpdateV1With` does, so `Server.MaxIntegrateScan` bounds a peer's
+  update under `StoredAck` too.
+
+### Changed
+
+- **`provider/websocket`: the persistence observer is an `OnCommit`
+  observer**, so each update reaches the worker with its commit number. It now
+  runs after the commit's `OnUpdate` observers, so a write by a retiring room
+  no longer delays the update's relay.
+
 ## [1.65.0] — 2026-12-21
 
 ### Added
