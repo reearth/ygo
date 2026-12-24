@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`provider/websocket`: `ResidentAdapter`, persistence calls that name the
+  room instance.** An optional `PersistenceAdapter` extension. The server calls
+  its `LoadResident`, `StoreResident` and `CompactResident` instead of
+  `LoadDoc`, `StoreUpdate`/`StoreUpdateContext` and `Compact` on every path,
+  each with the document of the instance the data belongs to: the pointer
+  `OnLoadDocument` and `OnRetainedBatch` receive. An adapter can then tell a
+  room's older instance, still storing or compacting, from the one loaded after
+  it under the same name. Under `StoredAck` a load whose `LoadResident` changes
+  the document fails. Adapters without the interface are called as before.
 - **`provider/websocket`: `Server.StoredAck`, a SyncStatus that means
   "stored".** With it, the SyncStatus 1 answering a peer's SyncStep2 or Update
   is sent only once the persistence adapter has stored what it answers, so a

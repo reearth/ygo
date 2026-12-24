@@ -659,6 +659,41 @@ This pattern mirrors `io.WriterTo`, `http.CloseNotifier`, and `database/sql/driv
 
 ---
 
+## Adapters that name the room instance: `ResidentAdapter`
+
+`LoadDoc`, `StoreUpdate` and `Compact` name a room. A room name can have two
+in-memory instances at once, though: one that was evicted may still be storing
+or compacting when a reconnect has loaded the next. An adapter that keeps state
+per instance, or must refuse a write of an instance it no longer accepts,
+implements this optional extension:
+
+```go
+type ResidentAdapter interface {
+    LoadResident(room string, doc *crdt.Doc) ([]byte, error)
+    StoreResident(ctx context.Context, room string, doc *crdt.Doc, update []byte) error
+    CompactResident(ctx context.Context, room string, doc *crdt.Doc) error
+}
+```
+
+The server then calls these on every path in place of `LoadDoc`,
+`StoreUpdate`/`StoreUpdateContext` and `Compact`, which it no longer calls.
+`PersistenceAdapter` must still be implemented, since
+`NewServerWithPersistence` takes one.
+
+- `doc` is the instance's document: the pointer `OnLoadDocument` and
+  `OnRetainedBatch` receive. A room loaded again under the same name has
+  another. Use it as an identity and do not change it.
+- `LoadResident` receives the document still empty, and the server applies the
+  update it returns. If the load then fails, no further call names that
+  document.
+- `StoreResident` gets the context `StoreUpdateContext` would, and its errors
+  are handled the same way, `ErrStorePermanent` included.
+- Calls that name one document are serialised; calls for two instances of one
+  room name are not.
+- Everything below about late writes and `Compact` applies to these methods too.
+
+---
+
 ## Shutdown durability, and what it does not promise (v1.49.0+)
 
 Cancellation exists to unwedge a slow adapter, not to decide which writes
