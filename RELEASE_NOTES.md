@@ -1,3 +1,18 @@
+## v1.66.0
+
+**Who is affected: `provider/websocket` servers.** No wire format change.
+
+Set `Server.CancelRoomCloseWaits` before serving to let `CloseRoomContext`
+and `CloseRoomWithinContext` stop waiting for peers, persistence, or cleanup
+when their context ends. A close that has not removed the room does not
+remove it later. Once removed, that instance finishes cleanup without
+retiring the replacement's relay. `Shutdown` waits for that cleanup,
+including its unload hook, until its own context ends. The option is off
+by default.
+
+`BroadcastUpdate` also honors its context while waiting for a room to load,
+without cancelling the load itself.
+
 ## v1.65.0
 
 **Who is affected: `provider/websocket` and cluster servers, and `crdt` users

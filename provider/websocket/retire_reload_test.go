@@ -257,39 +257,56 @@ func TestCloseRoom_Force_ReloadWaitsForLatePeerEdit(t *testing.T) {
 // A close whose flush failed deletes the room with the batch still to store,
 // which the old worker retries as it exits; a reload waits for that retry.
 func TestCloseRoom_ReloadWaitsForFailedFlushRetry(t *testing.T) {
-	s, store, _ := newLogServer(t, nil)
-	writeAndLeave(t, s, "r", "a")
-	rm := residentRoom(s, "r")
+	for _, cancelClose := range []bool{false, true} {
+		t.Run(map[bool]string{false: "legacy", true: "cancel after removal"}[cancelClose], func(t *testing.T) {
+			s, store, _ := newLogServer(t, func(s *Server) { s.CancelRoomCloseWaits = cancelClose })
+			writeAndLeave(t, s, "r", "a")
+			rm := residentRoom(s, "r")
 
-	started, held := make(chan struct{}), make(chan struct{})
-	var releaseOnce sync.Once
-	releaseExit := func() { releaseOnce.Do(func() { close(held) }) }
-	t.Cleanup(releaseExit)
-	var calls atomic.Int32
-	store.setOnStore(func() error {
-		switch calls.Add(1) {
-		case 1:
-			return errors.New("store unavailable")
-		case 2:
-			close(started)
-			<-held
-		}
-		return nil
-	})
-	closed := make(chan error, 1)
-	go func() { closed <- s.CloseRoom("r", false) }()
-	awaitStore(t, started)
-	exitDone, loadedEarly := store.loadedBefore()
-	reloaded := readRoomAsync(s, "r")
-	awaitReloadStarted(t, s, rm, loadedEarly)
+			started, held := make(chan struct{}), make(chan struct{})
+			releaseExit := sync.OnceFunc(func() { close(held) })
+			t.Cleanup(releaseExit)
+			var calls atomic.Int32
+			store.setOnStore(func() error {
+				switch calls.Add(1) {
+				case 1:
+					return errors.New("store unavailable")
+				case 2:
+					close(started)
+					<-held
+				}
+				return nil
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			closed := make(chan error, 1)
+			go func() {
+				if cancelClose {
+					closed <- s.CloseRoomContext(ctx, "r", false)
+				} else {
+					closed <- s.CloseRoom("r", false)
+				}
+			}()
+			awaitStore(t, started)
+			if cancelClose {
+				cancel()
+				require.ErrorIs(t, awaitResult(t, closed, "the close to stop waiting for the retry"), context.Canceled)
+			}
+			exitDone, loadedEarly := store.loadedBefore()
+			reloaded := readRoomAsync(s, "r")
+			awaitReloadStarted(t, s, rm, loadedEarly)
 
-	exitDone()
-	releaseExit()
-	require.NoError(t, awaitResult(t, closed, "the close"))
-	got := awaitResult(t, reloaded, "the reload")
-	require.NoError(t, got.err)
-	assert.False(t, loadedEarly(), "the reload read the store before the old room retried its failed flush")
-	assert.Equal(t, "a", got.text)
+			exitDone()
+			releaseExit()
+			if !cancelClose {
+				require.NoError(t, awaitResult(t, closed, "the close"))
+			}
+			got := awaitResult(t, reloaded, "the reload")
+			require.NoError(t, got.err)
+			assert.False(t, loadedEarly(), "the reload read the store before the old room retried its failed flush")
+			assert.Equal(t, "a", got.text)
+		})
+	}
 }
 
 // A hook running on a late peer's connection can Apply its own room after a

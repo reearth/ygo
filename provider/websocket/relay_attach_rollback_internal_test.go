@@ -331,6 +331,7 @@ type blockingActivationRelay struct {
 	release  chan struct{}
 	start    chan struct{} // closed by the test to let Start return
 	entering chan string   // the room whose activation is in flight
+	first    sync.Once
 
 	mu     sync.Mutex
 	events []string
@@ -345,10 +346,11 @@ func (r *blockingActivationRelay) Start(context.Context, cluster.Sink) error {
 func (r *blockingActivationRelay) Publish(context.Context, cluster.Outbound) error { return nil }
 
 func (r *blockingActivationRelay) RoomActivated(room string) {
-	select {
-	case r.entering <- room:
-		<-r.release // only the first call parks
-	default:
+	first := false
+	r.first.Do(func() { first = true })
+	if first {
+		r.entering <- room
+		<-r.release
 	}
 	r.record("activated:" + room)
 }
@@ -416,4 +418,48 @@ func TestUnit_AttachRelay_TeardownDuringActivationReleaseIsNotActivated(t *testi
 		"activated a room torn down while the held activations were being released")
 	require.NotContains(t, relay.seen(), "deactivated:"+other,
 		"deactivated a room the relay was never told about")
+}
+
+func TestUnit_CloseRoom_BalancesActivationStillInProgress(t *testing.T) {
+	relay := &blockingActivationRelay{
+		entered:  make(chan struct{}),
+		start:    make(chan struct{}),
+		entering: make(chan string, 1),
+		release:  make(chan struct{}),
+	}
+	close(relay.start)
+	release := sync.OnceFunc(func() { close(relay.release) })
+	srv := NewServer()
+	srv.CancelRoomCloseWaits = true
+	t.Cleanup(func() {
+		release()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		require.NoError(t, srv.Shutdown(ctx))
+	})
+	require.NoError(t, srv.AttachRelay(relay))
+
+	joined := make(chan error, 1)
+	go func() {
+		r, _, err := srv.getOrCreateRoomFor(context.Background(), "room", true)
+		if err == nil {
+			srv.releaseJoin(r)
+		}
+		joined <- err
+	}()
+	awaitResult(t, relay.entering, "the joining room's activation")
+	old := srv.GetDoc("room")
+	require.NotNil(t, old)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, srv.CloseRoomContext(ctx, "room", true))
+	require.ErrorIs(t, srv.Apply(ctx, "room", func(*crdt.Doc, func(func(*crdt.Transaction))) {}), ErrNoChanges)
+	require.NotSame(t, old, srv.GetDoc("room"))
+	require.Equal(t, []string{"activated:room"}, relay.seen(),
+		"closing the old room must not issue a deactivation before its activation")
+
+	release()
+	require.NoError(t, awaitResult(t, joined, "the joining room's activation to finish"))
+	require.Equal(t, []string{"activated:room", "activated:room", "deactivated:room"}, relay.seen())
 }
