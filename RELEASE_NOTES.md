@@ -4,11 +4,11 @@
 
 Set `Server.CancelRoomCloseWaits` before serving to let `CloseRoomContext`
 and `CloseRoomWithinContext` stop waiting for peers, persistence, or cleanup
-when their context ends. A close that has not removed the room does not
-remove it later. Once removed, that instance finishes cleanup without
-retiring the replacement's relay. `Shutdown` waits for that cleanup,
-including its unload hook, until its own context ends. The option is off
-by default.
+when their context ends. A close that detects cancellation before removal
+does not remove the room or reopen peers it has already disconnected.
+After removal, the old room finishes cleanup without retiring the replacement's
+relay. `Shutdown` waits for that cleanup until its own context ends. The
+option is off by default.
 
 `BroadcastUpdate` also honors its context while waiting for a room to load,
 without cancelling the load itself.
