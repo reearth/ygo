@@ -1611,8 +1611,9 @@ func NewServer() *Server {
 // Shutdown waits for its own connection, so it must pass a ctx that expires.
 //
 // With CancelRoomCloseWaits, Shutdown also joins finalization of rooms
-// removed by explicit closes, including their unload hooks. An unload hook
-// that calls Shutdown must therefore pass a ctx that expires.
+// removed by explicit closes, including an unload hook or a RoomDeactivated
+// call already in progress. An unload hook that calls Shutdown waits for
+// itself, so it must pass a context that expires.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
 
