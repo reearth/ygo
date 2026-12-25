@@ -2,9 +2,11 @@ package websocket_test
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -286,6 +288,163 @@ func TestRelayOutbound_SurvivesEvictionRace(t *testing.T) {
 		return len(relay.roomsPublished()) >= 2
 	}, 2*time.Second, 20*time.Millisecond,
 		"instance B's outbound lane must survive instance A's teardown completing (#187 identity-guard regression)")
+}
+
+type closeTrackingRelay struct {
+	*stallingRelay
+	start       func() error
+	activated   atomic.Int32
+	deactivated atomic.Int32
+}
+
+func (r *closeTrackingRelay) Start(context.Context, cluster.Sink) error {
+	if r.start != nil {
+		return r.start()
+	}
+	return nil
+}
+
+func (r *closeTrackingRelay) RoomActivated(string)   { r.activated.Add(1) }
+func (r *closeTrackingRelay) RoomDeactivated(string) { r.deactivated.Add(1) }
+
+func TestUnit_CloseRoomContext_ShutdownJoinsCancelledFinalization(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cancelHook bool
+		retryRelay bool
+	}{
+		{name: "during compaction"},
+		{name: "during unload hook", cancelHook: true},
+		{name: "after failed relay start", retryRelay: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := newBlockingCompactAdapter()
+			srv := ygws.NewServerWithPersistence(adapter)
+			srv.CancelRoomCloseWaits = true
+			relay := &closeTrackingRelay{stallingRelay: newStallingRelay("")}
+			unloading, allowUnload := make(chan struct{}), make(chan struct{})
+			releaseUnload := sync.OnceFunc(func() { close(allowUnload) })
+			var unloads atomic.Int32
+			srv.OnUnloadDocument = func(context.Context, string) {
+				if unloads.Add(1) == 1 {
+					close(unloading)
+					<-allowUnload
+				}
+			}
+			t.Cleanup(func() {
+				adapter.releaseCompact()
+				releaseUnload()
+				cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
+				defer stop()
+				require.NoError(t, srv.Shutdown(cleanup))
+			})
+			var releaseStart func()
+			var attached chan error
+			startErr := errors.New("relay start failed")
+			if tc.retryRelay {
+				entered, allowStart := make(chan struct{}), make(chan struct{})
+				releaseStart = sync.OnceFunc(func() { close(allowStart) })
+				t.Cleanup(releaseStart)
+				failed := &closeTrackingRelay{stallingRelay: newStallingRelay(""), start: func() error {
+					close(entered)
+					<-allowStart
+					return startErr
+				}}
+				attached = make(chan error, 1)
+				go func() { attached <- srv.AttachRelay(failed) }()
+				recv(t, entered, "the first relay to start")
+			} else {
+				require.NoError(t, srv.AttachRelay(relay))
+			}
+
+			open := func() *crdt.Doc {
+				done := make(chan error, 1)
+				go func() {
+					done <- srv.Apply(context.Background(), "room", func(*crdt.Doc, func(func(*crdt.Transaction))) {})
+				}()
+				require.ErrorIs(t, recv(t, done, "Apply to open the room"), ygws.ErrNoChanges)
+				doc := srv.GetDoc("room")
+				require.NotNil(t, doc)
+				return doc
+			}
+			original := open()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- srv.CloseRoomContext(ctx, "room", false) }()
+			recv(t, adapter.blocked, "the removed room's compaction")
+			require.Nil(t, srv.GetDoc("room"))
+			if !tc.cancelHook {
+				cancel()
+				require.ErrorIs(t, recv(t, done, "the close to leave compaction"), context.Canceled)
+			}
+			if tc.retryRelay {
+				releaseStart()
+				require.ErrorIs(t, recv(t, attached, "the first attach to roll back"), startErr)
+				require.NoError(t, srv.AttachRelay(relay))
+			}
+			replacement := open()
+			require.NotSame(t, original, replacement)
+
+			adapter.releaseCompact()
+			recv(t, unloading, "the removed room's unload hook")
+			if tc.cancelHook {
+				cancel()
+				require.ErrorIs(t, recv(t, done, "the close to leave the unload hook"), context.Canceled)
+			}
+			require.Same(t, replacement, srv.GetDoc("room"))
+			wantDeactivated := int32(1)
+			if tc.retryRelay {
+				wantDeactivated = 0
+			}
+			require.Equal(t, wantDeactivated, relay.deactivated.Load())
+			require.EqualValues(t, 1, relay.activated.Load()-relay.deactivated.Load(),
+				"only the replacement may hold a relay subscription")
+			require.NoError(t, crdt.ApplyUpdateV1(replacement, syncUpdate(t, "replacement"), nil))
+			require.Eventually(t, func() bool { return len(relay.roomsPublished()) == 1 }, 2*time.Second, 10*time.Millisecond,
+				"the old room's finalization must not retire the replacement's relay lane")
+
+			shutdown, stop := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer stop()
+			require.ErrorIs(t, srv.Shutdown(shutdown), context.DeadlineExceeded, "Shutdown must wait for the removed room's hook")
+			releaseUnload()
+			shutdown, finish := context.WithTimeout(context.Background(), 2*time.Second)
+			defer finish()
+			require.NoError(t, srv.Shutdown(shutdown))
+			require.Equal(t, wantDeactivated, relay.deactivated.Load())
+			require.EqualValues(t, 1, unloads.Load())
+		})
+	}
+}
+
+func TestUnit_CloseRoom_ShutdownJoinsFinalizationOnlyWhenEnabled(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "default", true: "enabled"}[enabled], func(t *testing.T) {
+			srv := ygws.NewServer()
+			srv.CancelRoomCloseWaits = enabled
+			unloading, allowUnload := make(chan struct{}), make(chan struct{})
+			releaseUnload := sync.OnceFunc(func() { close(allowUnload) })
+			t.Cleanup(releaseUnload)
+			srv.OnUnloadDocument = func(context.Context, string) {
+				close(unloading)
+				<-allowUnload
+			}
+			insertText(t, srv, "before closing")
+			closed := make(chan error, 1)
+			go func() { closed <- srv.CloseRoom("room", false) }()
+			recv(t, unloading, "the legacy close to enter its unload hook")
+
+			timeout, want := 2*time.Second, error(nil)
+			if enabled {
+				timeout, want = 100*time.Millisecond, context.DeadlineExceeded
+			}
+			shutdown, stop := context.WithTimeout(context.Background(), timeout)
+			defer stop()
+			require.ErrorIs(t, srv.Shutdown(shutdown), want)
+			releaseUnload()
+			require.NoError(t, recv(t, closed, "the legacy close to finish"))
+		})
+	}
 }
 
 // Outbound relay health must be observable. Before this, relayDropped was

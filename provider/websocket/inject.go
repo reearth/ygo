@@ -179,6 +179,8 @@ func (s *Server) effectiveMaxUpdateBytes() int {
 // are dispatched in goroutines with a per-write deadline (writeTimeout),
 // matching the existing peer-broadcast path. A slow peer cannot block
 // the broadcast to other peers.
+//
+// The context bounds the wait for a room that is still loading.
 func (s *Server) BroadcastUpdate(ctx context.Context, room string, update []byte) error {
 	return s.broadcastUpdate(ctx, room, update, true)
 }
@@ -235,7 +237,11 @@ func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte
 	// room was already obtained via getOrCreateRoom (ready closed), so this is a
 	// no-op. A room whose load failed was removed from s.rooms and is treated as
 	// not found. The wait holds no lock, so it cannot stall other rooms.
-	<-rm.ready
+	select {
+	case <-rm.ready:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	if rm.loadErr != nil {
 		return ErrRoomNotFound
 	}
@@ -525,8 +531,12 @@ func (s *Server) CloseRoom(name string, force bool) error {
 }
 
 // CloseRoomContext is CloseRoom with a cancellable room-load wait.
-// Cancellation before close starts returns ctx.Err() without changing the room.
-// Once close starts, peer disconnection and persistence draining run to completion.
+// By default a close that has started runs to completion despite cancellation.
+// With Server.CancelRoomCloseWaits, cancellation can also stop the wait for
+// peers, persistence, or finalization. Before removal it prevents this call
+// from removing the room, but does not reopen peers already disconnected.
+// After removal, only the removed room is finalized, even if the call returns
+// ctx.Err().
 func (s *Server) CloseRoomContext(ctx context.Context, name string, force bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -549,10 +559,8 @@ func (s *Server) CloseRoomWithin(name string, doc *crdt.Doc, force bool) error {
 	return s.CloseRoomWithinContext(context.Background(), name, doc, force)
 }
 
-// CloseRoomWithinContext is CloseRoomWithin with a cancellable room-load wait.
-// Cancellation before close starts returns ctx.Err() without changing the room.
-// Once close starts, peer disconnection, the wait for peers' updates being
-// applied, and persistence draining run to completion.
+// CloseRoomWithinContext is CloseRoomWithin with the cancellation behavior
+// described by CloseRoomContext.
 func (s *Server) CloseRoomWithinContext(ctx context.Context, name string, doc *crdt.Doc, force bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -666,7 +674,19 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	// Close each connection outside the locks. handleDisconnect reacquires
 	// s.rmu and rm.mu, so we MUST have released both before entering this
 	// block to avoid deadlock.
-	closePeerConns(peers, dones)
+	waitCtx := context.Background()
+	if s.CancelRoomCloseWaits {
+		waitCtx = ctx
+	}
+	if err := waitCtx.Err(); err != nil {
+		return err
+	}
+	for _, p := range peers {
+		p.closeConn()
+	}
+	if err := waitClosePeers(waitCtx, dones); err != nil {
+		return err
+	}
 	rm.mu.Lock()
 	epoch := rm.epoch // after the leaves of the peers closed above
 	rm.mu.Unlock()
@@ -697,11 +717,18 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 			ack := make(chan bool, 1)
 			select {
 			case rm.flushReq <- ack:
-				if !<-ack {
-					flushFailed = true
-					s.log().Warn("CloseRoom flush did not fully persist", "room", name)
+				select {
+				case ok := <-ack:
+					if !ok {
+						flushFailed = true
+						s.log().Warn("CloseRoom flush did not fully persist", "room", name)
+					}
+				case <-waitCtx.Done():
+					return waitCtx.Err()
 				}
 			case <-rm.persistDone:
+			case <-waitCtx.Done():
+				return waitCtx.Err()
 			}
 		}
 
@@ -711,21 +738,21 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 		//   - A subsequent Apply or peer upgrade may have inserted a new room.
 		// In either case our work is done — return nil.
 		s.rmu.Lock()
-		fresh, ok := s.rooms[name]
-		if !ok || fresh != rm {
+		if s.rooms[name] != rm {
 			s.rmu.Unlock()
-			if rm.persistDone != nil {
-				<-rm.persistDone
-			}
-			// #60 — handleDisconnect already evicted the room and fired
-			// OnUnloadDocument; nothing more for CloseRoom to do here.
-			return nil
+			// The close that removed this room owns its cleanup.
+			return waitCloseSignal(waitCtx, rm.persistDone)
 		}
 		// A peer or caller may have entered during the wait or flush, since rm
 		// stayed in s.rooms. Without force, a peer keeps the room; with force, rm
 		// leaves s.rooms under s.rmu, so these are the last peers. A caller keeps
 		// the room either way, as evictIdleRoom does.
 		rm.mu.Lock()
+		if err := waitCtx.Err(); err != nil {
+			rm.mu.Unlock()
+			s.rmu.Unlock()
+			return err
+		}
 		if err := rm.closeInUseErr(within, force); err != nil {
 			rm.mu.Unlock()
 			s.rmu.Unlock()
@@ -749,8 +776,8 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 				p.closeConn()
 			}
 			for _, p := range stop {
-				if p.left != nil {
-					<-p.left
+				if err := waitCloseSignal(waitCtx, p.left); err != nil {
+					return err
 				}
 			}
 			rm.mu.Lock()
@@ -775,9 +802,27 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 			return ErrRoomHasPeers
 		}
 	}
+	if s.CancelRoomCloseWaits && s.shuttingDown() {
+		rm.mu.Unlock()
+		s.rmu.Unlock()
+		return ErrServerShutdown
+	}
 	latePeers, lateDones := peerHandles(rm)
+	if err := waitCtx.Err(); err != nil {
+		rm.mu.Unlock()
+		s.rmu.Unlock()
+		return err
+	}
 	delete(s.rooms, name)
 	rm.closed = true
+	var finalized chan struct{}
+	if s.CancelRoomCloseWaits {
+		finalized = make(chan struct{})
+		if s.roomCloseDones == nil {
+			s.roomCloseDones = make(map[*room]chan struct{})
+		}
+		s.roomCloseDones[rm] = finalized
+	}
 	// The late peers' updates and a failed flush's batch reach the store only
 	// in the worker's exit flush, so a reload waits for the worker.
 	if len(latePeers) > 0 || flushFailed {
@@ -794,27 +839,34 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	rm.mu.Unlock()
 	s.rmu.Unlock()
 
-	for _, p := range latePeers {
+	if waitCtx.Done() == nil {
+		s.finalizeRoomClose(rm, name, latePeers, lateDones, finalized)
+		return nil
+	}
+	go s.finalizeRoomClose(rm, name, latePeers, lateDones, finalized)
+	return waitCloseSignal(waitCtx, finalized)
+}
+
+func (s *Server) finalizeRoomClose(rm *room, name string, peers []*peer, dones []chan struct{}, finalized chan struct{}) {
+	if finalized != nil {
+		defer func() {
+			s.rmu.Lock()
+			delete(s.roomCloseDones, rm)
+			close(finalized)
+			s.rmu.Unlock()
+		}()
+	}
+	for _, p := range peers {
 		p.closeConn()
 	}
-	// Released before the late peers' read loops end, so a hook on one of them
-	// can Apply the room.
 	if rm.persistDone != nil {
 		<-rm.persistDone
 	}
+	// Release the retirement barrier before waiting for a late peer whose
+	// hook may be trying to load the replacement room.
 	s.retireDone(name, rm)
-	closePeerConns(latePeers, lateDones)
-
-	// #60 — Fire OnUnloadDocument after locks are released and the
-	// persistence drain finished. (CloseRoom does not have its own
-	// OnLastPeer fire path — the per-peer handleDisconnect path fires
-	// it as those peers' read loops notice the closed connections.)
-	// Reaching this line implies we were the path that removed rm from
-	// s.rooms (the early-return above handled the lost-race case), so
-	// firing here is exactly-once vs handleDisconnect — see #93 self-
-	// review B1.
-	// Stop the awareness auto-expiry goroutine (if any) so it doesn't outlive
-	// the room. Idempotent; no-op when expiry was never started.
+	_ = waitClosePeers(context.Background(), dones)
+	// The path that removed the room owns these cleanup actions.
 	rm.awareness.Destroy()
 	s.teardownRelayRoom(rm, name)
 	if hook := s.OnUnloadDocument; hook != nil {
@@ -822,7 +874,6 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 			hook(context.Background(), name)
 		})
 	}
-	return nil
 }
 
 // peerHandles returns each peer in rm and its done channel; rm.mu must be held.
@@ -839,13 +890,28 @@ func peerHandles(rm *room) ([]*peer, []chan struct{}) {
 	return peers, dones
 }
 
-// closePeerConns closes the peers and waits for their read loops; the caller
-// must hold neither s.rmu nor rm.mu, which handleDisconnect takes.
-func closePeerConns(peers []*peer, dones []chan struct{}) {
-	for _, p := range peers {
-		p.closeConn()
+func waitClosePeers(ctx context.Context, dones []chan struct{}) error {
+	for _, done := range dones {
+		if err := waitCloseSignal(ctx, done); err != nil {
+			return err
+		}
 	}
-	for _, d := range dones {
-		<-d
+	return nil
+}
+
+func waitCloseSignal(ctx context.Context, done <-chan struct{}) error {
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		select {
+		case <-done:
+			return nil
+		default:
+			return ctx.Err()
+		}
 	}
 }

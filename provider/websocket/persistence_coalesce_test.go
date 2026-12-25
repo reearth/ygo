@@ -756,3 +756,81 @@ func TestPersistTeardown_CloseRoomFlushesBeforeEvict(t *testing.T) {
 	require.NoError(t, crdt.ApplyUpdateV1(got, a.stores[len(a.stores)-1], nil))
 	assert.Equal(t, "persisted", got.GetText("t").ToString())
 }
+
+func TestUnit_CloseRoomWithinContext_CancelsFlushAck(t *testing.T) {
+	a := newBlockingAdapter()
+	s := newCoalesceServer(a, newFakeClock(), time.Second, 2*time.Second)
+	s.CancelRoomCloseWaits = true
+	release := sync.OnceFunc(func() { close(a.release) })
+	t.Cleanup(func() {
+		release()
+		cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		require.NoError(t, s.Shutdown(cleanup))
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	closed, applied := make(chan error, 1), make(chan error, 1)
+	go func() {
+		applied <- s.Apply(context.Background(), "room", func(doc *crdt.Doc, transact func(func(*crdt.Transaction))) {
+			text := doc.GetText("t")
+			transact(func(txn *crdt.Transaction) { text.Insert(txn, 0, "kept", nil) })
+			closed <- s.CloseRoomWithinContext(ctx, "room", doc, false)
+		})
+	}()
+	awaitResult(t, a.blocked, "the on-demand flush to enter StoreUpdate")
+	doc := s.GetDoc("room")
+	require.NotNil(t, doc)
+	cancel()
+	require.ErrorIs(t, awaitResult(t, closed, "the close to stop waiting for the flush"), context.Canceled)
+	require.NoError(t, awaitResult(t, applied, "Apply"))
+	require.Same(t, doc, s.GetDoc("room"))
+
+	release()
+	cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	require.NoError(t, s.Shutdown(cleanup), "the worker must not block sending an abandoned flush acknowledgement")
+	data, err := a.LoadDoc("room")
+	require.NoError(t, err)
+	stored := crdt.New()
+	require.NoError(t, crdt.ApplyUpdateV1(stored, data, nil))
+	require.Equal(t, "kept", stored.GetText("t").ToString())
+}
+
+func TestUnit_CloseRoomContext_CancelsFlushRequest(t *testing.T) {
+	a := newBlockingAdapter()
+	s := NewServerWithPersistence(a)
+	s.CancelRoomCloseWaits = true
+	s.PersistCoalesceWindow = -1
+	release := sync.OnceFunc(func() { close(a.release) })
+	t.Cleanup(func() {
+		release()
+		shutdownReturnsNil(t, s, "shutdown after the blocked store")
+	})
+
+	rm, _, err := s.getOrCreateRoom(context.Background(), "room")
+	require.NoError(t, err)
+	s.releaseInflight(rm)
+	applyEdit(rm, "kept", 0)
+	awaitResult(t, a.blocked, "the strict worker to enter StoreUpdate")
+
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := &roomWaitContext{Context: base, waiting: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- s.CloseRoomContext(ctx, "room", false) }()
+	awaitResult(t, ctx.waiting, "the close to wait to send the flush request")
+	cancel()
+	require.ErrorIs(t, awaitResult(t, done, "the pending flush request to cancel"), context.Canceled)
+	require.Same(t, rm.doc, s.GetDoc("room"))
+
+	release()
+	go func() { done <- s.CloseRoom("room", false) }()
+	require.NoError(t, awaitResult(t, done, "the legacy close to drain the room"))
+	data, err := a.LoadDoc("room")
+	require.NoError(t, err)
+	stored := crdt.New()
+	require.NoError(t, crdt.ApplyUpdateV1(stored, data, nil))
+	require.Equal(t, "kept", stored.GetText("t").ToString())
+}
