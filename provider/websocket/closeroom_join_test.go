@@ -136,3 +136,59 @@ func TestUnit_CloseRoom_PeerJoinsWhileClosing(t *testing.T) {
 		})
 	}
 }
+
+func TestUnit_CloseRoomContext_CancelDuringFlush(t *testing.T) {
+	for _, cancelWaits := range []bool{false, true} {
+		t.Run(map[bool]string{false: "default", true: "cancel waits"}[cancelWaits], func(t *testing.T) {
+			store := newBlockingFirstStore()
+			srv := ygws.NewServerWithPersistence(store)
+			srv.PersistCoalesceWindow = time.Minute
+			srv.CancelRoomCloseWaits = cancelWaits
+			t.Cleanup(func() {
+				store.unblock()
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				require.NoError(t, srv.Shutdown(ctx))
+			})
+			insertText(t, srv, "before closing")
+			doc := srv.GetDoc("room")
+			require.NotNil(t, doc)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			closed := make(chan error, 1)
+			go func() { closed <- srv.CloseRoomContext(ctx, "room", true) }()
+			select {
+			case <-store.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("the close did not reach the blocked flush")
+			}
+			cancel()
+			if cancelWaits {
+				select {
+				case err := <-closed:
+					require.ErrorIs(t, err, context.Canceled)
+				case <-time.After(2 * time.Second):
+					t.Fatal("the close did not cancel while the flush was blocked")
+				}
+				require.Same(t, doc, srv.GetDoc("room"))
+				store.unblock()
+				require.NoError(t, srv.CloseRoom("room", true))
+			} else {
+				select {
+				case err := <-closed:
+					t.Fatalf("default close returned before its flush: %v", err)
+				case <-time.After(50 * time.Millisecond):
+				}
+				store.unblock()
+				select {
+				case err := <-closed:
+					require.NoError(t, err)
+				case <-time.After(2 * time.Second):
+					t.Fatal("the default close did not finish after the flush")
+				}
+			}
+			require.Nil(t, srv.GetDoc("room"))
+		})
+	}
+}

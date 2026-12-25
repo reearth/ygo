@@ -29,6 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   walked back over every item the transaction had already added, because none of
   them merge until it commits. 20,000 one-character inserts took 1.8 s and now
   take about 5 ms. The document and its encoded updates are unchanged.
+## [1.66.0] — 2026-12-25
+
+### Added
+
+- **`provider/websocket`: `Server.CancelRoomCloseWaits`** lets context-aware
+  room closes stop waiting for peers, persistence, and finalization.
+  `Shutdown` waits for removed rooms to finish finalizing when enabled.
+
+### Fixed
+
+- **`provider/websocket`:** `BroadcastUpdate` stops waiting for a room to load
+  when its context ends. Room teardown releases only its own relay resources,
+  even if the room was replaced and the relay was reattached.
 
 ## [1.65.0] — 2026-12-21
 
