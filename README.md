@@ -640,7 +640,7 @@ server.Authorize = func(r *http.Request) (ygws.ConnectionConfig, bool) {
 }
 ```
 
-To keep a read-only peer's presence, also set `ConnectionConfig.AwarenessWhileReadOnly` (v1.64.0). It applies only while `ReadOnly` is set: the peer's awareness updates are then applied and relayed as a read-write peer's are, under the same caps, so a viewer's cursor reaches the other peers, while its sync updates are still dropped and answered as [Hocuspocus sync status](#hocuspocus-sync-status) says for a read-only connection. A read-only connection to Hocuspocus shares awareness the same way. Like a read-write peer, such a viewer can also update or remove the presence of another connection's awareness clients. `OnTokenAuth` and `OnTokenAuthContext` can set it too: the `ConnectionConfig` they return replaces the one `Authorize` gave, so a token answer without it turns it off.
+To keep a read-only peer's presence, also set `ConnectionConfig.AwarenessWhileReadOnly` (v1.67.0). It applies only while `ReadOnly` is set: the peer's awareness updates are then applied and relayed as a read-write peer's are, under the same caps, so a viewer's cursor reaches the other peers, while its sync updates are still dropped and answered as [Hocuspocus sync status](#hocuspocus-sync-status) says for a read-only connection. A read-only connection to Hocuspocus shares awareness the same way. Like a read-write peer, such a viewer can also update or remove the presence of another connection's awareness clients. `OnTokenAuth` and `OnTokenAuthContext` can set it too: the `ConnectionConfig` they return replaces the one `Authorize` gave, so a token answer without it turns it off and removes the presence the connection had published.
 
 ```go
 return ygws.ConnectionConfig{ReadOnly: !isEditor(r), AwarenessWhileReadOnly: true}, true
@@ -677,7 +677,7 @@ Two more limits worth knowing. `OnPeerUpdate` fires only for peers connected to 
 - `Server.OnPeerLeave` (v1.67.0) — runs once per peer right after it leaves the room, including on shutdown or forced room close, so never before that peer's `OnPeerJoin` returns. It runs before any last-peer flush and `OnLastPeer` in the connection's teardown.
 - `Server.OnLastPeer` — runs when a room goes from one peer to zero.
 
-`OnPeerJoin` and `OnPeerLeave` are nil by default. Both receive the room name and a context: `OnPeerLeave` the WebSocket request context, `OnPeerJoin` one derived from it that is also cancelled once the peer's connection ends, so the hook may wait on it. With `OnTokenAuth` they also run for a peer whose token is rejected, since a peer joins before it sends one. They run without the room locks, and neither runs for a request that never joins a room.
+`OnPeerJoin` and `OnPeerLeave` are nil by default. Both receive a context and a `PeerInfo` with the room name, the peer's `Origin` (as in `OnPeerUpdate`) and its `Identity`: `OnPeerJoin` the one `Authorize` gave, `OnPeerLeave` the one in force when the peer left. The context is, for `OnPeerLeave`, the WebSocket request context and, for `OnPeerJoin`, one derived from it that is also cancelled once the peer's connection ends, so the hook may wait on it. With `OnTokenAuth` they also run for a peer whose token is rejected, since a peer joins before it sends one. They run without the room locks, and neither runs for a request that never joins a room.
 
 ### Graceful shutdown
 

@@ -921,3 +921,32 @@ func TestUnit_Server_OnPeerSend_ALetGoMessageKeepsItsPlaceBehindHeldOnes(t *test
 		assert.Equal(t, tagSyncStatus, got[1].tag, "then a's SyncStatus")
 	})
 }
+
+// A relayed frame is the sender's bytes, and an overlong sub-type still names a
+// document message.
+func TestUnit_Server_OnPeerSend_HoldsAnOverlongDocumentMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tag  uint64
+		sub  byte
+	}{
+		{"Update", tagSync, 2},
+		{"SyncStep2", tagSync, 1},
+		{"SyncReply SyncStep2", 4, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := &sendGate{}
+			_, ts := sendHookServer(t, gate, nil)
+			w := joinRoom(t, ts, crdt.New())
+			r := joinRoom(t, ts, crdt.New())
+			framesBeforePong(t, r)
+			gate.set(true, false)
+			msg := ygsync.EncodeUpdate(textEdit(crdt.New(crdt.WithClientID(7)), "x"))
+			msg = append([]byte{tc.sub | 0x80, 0x00}, msg[1:]...)
+			require.NoError(t, w.WriteMessage(gws.BinaryMessage, joinFrame(false, "room", tc.tag, msg)))
+			framesBeforePong(t, w)
+			require.Empty(t, documentFrames(framesBeforePong(t, r)))
+			require.Positive(t, gate.held())
+		})
+	}
+}

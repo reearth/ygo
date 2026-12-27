@@ -28,7 +28,7 @@ func itemViewDoc(t *testing.T) *Doc {
 
 func TestUnit_ItemsFromUpdateV1(t *testing.T) {
 	d := itemViewDoc(t)
-	views, ds, err := ItemsFromUpdateV1(d.EncodeStateAsUpdate())
+	views, ds, err := New().ItemsFromUpdateV1(d.EncodeStateAsUpdate())
 	require.NoError(t, err)
 	byClock := map[uint64]ItemView{}
 	for _, v := range views {
@@ -47,7 +47,7 @@ func TestUnit_ItemsFromUpdateV1(t *testing.T) {
 	assert.True(t, ds.IsDeleted(ID{Client: 1, Clock: 2}))
 	assert.False(t, ds.IsDeleted(ID{Client: 1, Clock: 3}))
 
-	_, _, err = ItemsFromUpdateV1([]byte{0xff})
+	_, _, err = New().ItemsFromUpdateV1([]byte{0xff})
 	assert.Error(t, err)
 }
 
@@ -167,7 +167,7 @@ func TestUnit_ItemsFromUpdateV1_NestedOriginChain(t *testing.T) {
 	d.Transact(func(tx *Transaction) { m.Set(tx, "k", 1) })
 	d.Transact(func(tx *Transaction) { m.Set(tx, "k", 2) })
 
-	views, _, err := ItemsFromUpdateV1(d.EncodeStateAsUpdate())
+	views, _, err := New().ItemsFromUpdateV1(d.EncodeStateAsUpdate())
 	require.NoError(t, err)
 	textID := &ID{Client: 1, Clock: 0}
 	mapID := &ID{Client: 1, Clock: 1}
@@ -231,7 +231,7 @@ func TestUnit_Doc_Item_Neighbours(t *testing.T) {
 	tail, _ := d.Item(ID{Client: 1, Clock: 4})
 	assert.Nil(t, tail.Right)
 
-	views, _, err := ItemsFromUpdateV1(d.EncodeStateAsUpdate())
+	views, _, err := New().ItemsFromUpdateV1(d.EncodeStateAsUpdate())
 	require.NoError(t, err)
 	for _, v := range views {
 		assert.Nil(t, v.Left)
@@ -246,7 +246,7 @@ func TestUnit_ItemsFromUpdateV1_DeletedFlag(t *testing.T) {
 		d.Transact(func(tx *Transaction) { txt.Insert(tx, 0, "hello", nil) })
 		d.Transact(func(tx *Transaction) { txt.Delete(tx, 1, 3) })
 
-		views, _, err := ItemsFromUpdateV1(d.EncodeStateAsUpdate())
+		views, _, err := New().ItemsFromUpdateV1(d.EncodeStateAsUpdate())
 		require.NoError(t, err)
 		for clock := uint64(0); clock < 5; clock++ {
 			var covered *ItemView
@@ -267,7 +267,7 @@ func TestUnit_ItemsFromUpdateV1_DeletedFlag(t *testing.T) {
 	}
 }
 
-func TestUnit_ItemsFromUpdateV1_RightOriginFallback(t *testing.T) {
+func TestUnit_ItemsFromUpdateV1_OriginInDoc(t *testing.T) {
 	c1 := New(WithClientID(1))
 	t1 := c1.GetText("t")
 	c1.Transact(func(tx *Transaction) { t1.Insert(tx, 0, "a", nil) })
@@ -287,7 +287,9 @@ func TestUnit_ItemsFromUpdateV1_RightOriginFallback(t *testing.T) {
 	require.Equal(t, "aXR", t3.ToString())
 
 	diff := EncodeStateAsUpdateV1(c3, StateVector{1: 1})
-	views, _, err := ItemsFromUpdateV1(diff)
+	server := New(WithClientID(9))
+	require.NoError(t, ApplyUpdateV1(server, u1, nil))
+	views, _, err := server.ItemsFromUpdateV1(diff)
 	require.NoError(t, err)
 	var x *ItemView
 	for i := range views {
@@ -298,7 +300,16 @@ func TestUnit_ItemsFromUpdateV1_RightOriginFallback(t *testing.T) {
 		}
 	}
 	require.NotNil(t, x)
+	assert.True(t, x.ParentKnown)
 	assert.Equal(t, "t", x.ParentName)
+
+	views, _, err = New().ItemsFromUpdateV1(diff)
+	require.NoError(t, err)
+	for _, v := range views {
+		if v.ID.Client == 3 {
+			assert.False(t, v.ParentKnown, "the origin is in neither the doc nor the update")
+		}
+	}
 }
 
 func TestUnit_Doc_Item_NestedAndSubdocContent(t *testing.T) {
@@ -392,7 +403,7 @@ func TestUnit_ItemsFromUpdateV1_PartialDelete(t *testing.T) {
 
 			merged, err := MergeUpdatesV1(uInsert, uDelete)
 			require.NoError(t, err)
-			views, _, err := ItemsFromUpdateV1(merged)
+			views, _, err := New().ItemsFromUpdateV1(merged)
 			require.NoError(t, err)
 			require.Len(t, views, len(tc.want))
 			for i, want := range tc.want {
@@ -419,7 +430,7 @@ func TestUnit_ItemsFromUpdateV1_PartialDelete(t *testing.T) {
 
 		merged, err := MergeUpdatesV1(uInsert, uDelete)
 		require.NoError(t, err)
-		views, _, err := ItemsFromUpdateV1(merged)
+		views, _, err := New().ItemsFromUpdateV1(merged)
 		require.NoError(t, err)
 		require.Len(t, views, 3)
 		assert.Equal(t, []any{"a"}, views[0].Content.(*ContentAny).Vals)
@@ -448,7 +459,7 @@ func TestUnit_ItemsFromUpdateV1_SplitKeepsOriginLookup(t *testing.T) {
 
 	merged, err := MergeUpdatesV1(uInsert, uDelete)
 	require.NoError(t, err)
-	views, _, err := ItemsFromUpdateV1(merged)
+	views, _, err := New().ItemsFromUpdateV1(merged)
 	require.NoError(t, err)
 	var embed *ItemView
 	for i := range views {

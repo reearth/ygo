@@ -152,7 +152,8 @@ func TestOnPeerJoinRunsOnceThePeerIsInTheRoom(t *testing.T) {
 			assert.Equal(t, "first", peerHookRequestID(ctx))
 		}
 		joined := make(chan struct{}, 2)
-		srv.OnPeerJoin = func(ctx context.Context, name string) {
+		srv.OnPeerJoin = func(ctx context.Context, info PeerInfo) {
+			name := info.Room
 			defer func() { joined <- struct{}{} }()
 			call := calls.Add(1)
 			assert.EqualValues(t, 1, firstCalls.Load(), "OnFirstPeer must run before OnPeerJoin")
@@ -186,7 +187,7 @@ func TestOnPeerJoinRunsOnceThePeerIsInTheRoom(t *testing.T) {
 	})
 
 	t.Run("rejected requests", func(t *testing.T) {
-		testPeerHookRejections(t, func(srv *Server, hook func(context.Context, string)) {
+		testPeerHookRejections(t, func(srv *Server, hook func(context.Context, PeerInfo)) {
 			srv.OnPeerJoin = hook
 		})
 	})
@@ -200,11 +201,13 @@ func TestOnPeerJoinMayCloseItsRoom(t *testing.T) {
 	var joinReturned atomic.Bool
 	left := make(chan bool, 2)
 	var leaves atomic.Int32
-	srv.OnPeerJoin = func(_ context.Context, name string) {
+	srv.OnPeerJoin = func(_ context.Context, info PeerInfo) {
+		name := info.Room
 		defer joinReturned.Store(true)
 		joinErr <- srv.CloseRoom(name, true)
 	}
-	srv.OnPeerLeave = func(ctx context.Context, name string) {
+	srv.OnPeerLeave = func(ctx context.Context, info PeerInfo) {
+		name := info.Room
 		leaves.Add(1)
 		assert.Equal(t, "room", name)
 		assert.Equal(t, "peer", peerHookRequestID(ctx))
@@ -236,7 +239,7 @@ func TestOnPeerJoinMayCloseItsRoomWhileAnUpdateApplies(t *testing.T) {
 	closed := make(chan error, 1)
 	var joins atomic.Int32
 	s, store, url := newLogServer(t, func(s *Server) {
-		s.OnPeerJoin = func(context.Context, string) {
+		s.OnPeerJoin = func(context.Context, PeerInfo) {
 			if joins.Add(1) == 1 {
 				<-start
 				closed <- s.CloseRoom("r", true)
@@ -284,13 +287,14 @@ func TestOnPeerJoinContextEndsWithTheConnection(t *testing.T) {
 	var joinReturned atomic.Bool
 	left := make(chan bool, 2)
 	var leaves atomic.Int32
-	srv.OnPeerJoin = func(ctx context.Context, _ string) {
+	srv.OnPeerJoin = func(ctx context.Context, _ PeerInfo) {
 		defer joinReturned.Store(true)
 		joining <- struct{}{}
 		<-ctx.Done()
 		joinEnded <- peerHookRequestID(ctx)
 	}
-	srv.OnPeerLeave = func(ctx context.Context, name string) {
+	srv.OnPeerLeave = func(ctx context.Context, info PeerInfo) {
+		name := info.Room
 		leaves.Add(1)
 		assert.Equal(t, "room", name)
 		assert.Equal(t, "peer", peerHookRequestID(ctx))
@@ -335,7 +339,8 @@ func TestOnPeerLeaveRunsOnceThePeerIsRemoved(t *testing.T) {
 		left := make(chan string, 2)
 		last := make(chan string, 1)
 		var calls atomic.Int32
-		srv.OnPeerLeave = func(ctx context.Context, name string) {
+		srv.OnPeerLeave = func(ctx context.Context, info PeerInfo) {
+			name := info.Room
 			calls.Add(1)
 			assert.Equal(t, "room", name)
 			id := peerHookRequestID(ctx)
@@ -411,7 +416,8 @@ func TestOnPeerLeaveRunsOnceThePeerIsRemoved(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			srv := NewServer()
 			var calls atomic.Int32
-			srv.OnPeerLeave = func(ctx context.Context, name string) {
+			srv.OnPeerLeave = func(ctx context.Context, info PeerInfo) {
+				name := info.Room
 				calls.Add(1)
 				assert.Equal(t, "room", name)
 				assert.Equal(t, "peer", peerHookRequestID(ctx))
@@ -441,12 +447,13 @@ func TestOnPeerLeaveRunsOnceThePeerIsRemoved(t *testing.T) {
 		var joinReturned atomic.Bool
 		left := make(chan bool, 2)
 		var calls atomic.Int32
-		srv.OnPeerJoin = func(ctx context.Context, _ string) {
+		srv.OnPeerJoin = func(ctx context.Context, _ PeerInfo) {
 			defer joinReturned.Store(true)
 			joining <- ctx
 			<-release
 		}
-		srv.OnPeerLeave = func(ctx context.Context, name string) {
+		srv.OnPeerLeave = func(ctx context.Context, info PeerInfo) {
+			name := info.Room
 			calls.Add(1)
 			assert.Equal(t, "room", name)
 			assert.Equal(t, "peer", peerHookRequestID(ctx))
@@ -487,13 +494,13 @@ func TestOnPeerLeaveRunsOnceThePeerIsRemoved(t *testing.T) {
 	})
 
 	t.Run("rejected requests", func(t *testing.T) {
-		testPeerHookRejections(t, func(srv *Server, hook func(context.Context, string)) {
+		testPeerHookRejections(t, func(srv *Server, hook func(context.Context, PeerInfo)) {
 			srv.OnPeerLeave = hook
 		})
 	})
 }
 
-func testPeerHookRejections(t *testing.T, setHook func(*Server, func(context.Context, string))) {
+func testPeerHookRejections(t *testing.T, setHook func(*Server, func(context.Context, PeerInfo))) {
 	t.Helper()
 	for _, tc := range []struct {
 		name   string
@@ -525,7 +532,8 @@ func testPeerHookRejections(t *testing.T, setHook func(*Server, func(context.Con
 				srv.MaxConnections = 1
 			}
 			var calls atomic.Int32
-			setHook(srv, func(ctx context.Context, name string) {
+			setHook(srv, func(ctx context.Context, info PeerInfo) {
+				name := info.Room
 				calls.Add(1)
 				assert.Equal(t, "room", name)
 				assert.Equal(t, "incumbent", peerHookRequestID(ctx), "a rejected request ran a peer hook")
@@ -555,7 +563,7 @@ func testPeerHookRejections(t *testing.T, setHook func(*Server, func(context.Con
 	t.Run("eviction before registration", func(t *testing.T) {
 		srv := NewServer()
 		var calls atomic.Int32
-		setHook(srv, func(context.Context, string) { calls.Add(1) })
+		setHook(srv, func(context.Context, PeerInfo) { calls.Add(1) })
 		srv.upgrader.CheckOrigin = func(*http.Request) bool {
 			// Remove the room during the upgrade, before the handler's final
 			// check that it still matches the room in the server map.
@@ -574,4 +582,36 @@ func testPeerHookRejections(t *testing.T, setHook func(*Server, func(context.Con
 		shutdownPeerHookServer(t, srv)
 		require.Zero(t, calls.Load())
 	})
+}
+
+// OnPeerJoin has the identity Authorize gave, OnPeerLeave the one a token
+// replaced it with, and both name the peer as OnPeerUpdate's Origin does.
+func TestOnPeerHooksIdentifyThePeer(t *testing.T) {
+	srv := NewServer()
+	srv.Authorize = func(*http.Request) (ConnectionConfig, bool) {
+		return ConnectionConfig{Identity: "request"}, true
+	}
+	srv.OnTokenAuth = func(string, string) (ConnectionConfig, error) {
+		return ConnectionConfig{Identity: "token"}, nil
+	}
+	joined, left := make(chan PeerInfo, 1), make(chan PeerInfo, 1)
+	srv.OnPeerJoin = func(_ context.Context, info PeerInfo) { joined <- info }
+	srv.OnPeerLeave = func(_ context.Context, info PeerInfo) { left <- info }
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	conn, _, err := gws.DefaultDialer.Dial("ws"+ts.URL[len("http"):]+"/r", nil)
+	require.NoError(t, err)
+	join := <-joined
+	require.NoError(t, conn.WriteMessage(gws.BinaryMessage, encoding.EncodeBytes(func(e *encoding.Encoder) {
+		e.WriteVarUint(msgAuth)
+		e.WriteVarUint(0)
+		e.WriteVarString("tok")
+	})))
+	require.NoError(t, conn.WriteMessage(gws.CloseMessage, gws.FormatCloseMessage(gws.CloseNormalClosure, "")))
+	leave := <-left
+	_ = conn.Close()
+	assert.Equal(t, "r", join.Room)
+	assert.Equal(t, "request", join.Identity)
+	assert.NotNil(t, join.Origin)
+	assert.Equal(t, PeerInfo{Room: "r", Origin: join.Origin, Identity: "token"}, leave)
 }

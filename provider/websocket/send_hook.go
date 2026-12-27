@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/reearth/ygo/crdt"
+	"github.com/reearth/ygo/encoding"
 	ygsync "github.com/reearth/ygo/sync"
 )
 
@@ -39,7 +40,8 @@ const (
 type PeerSendInfo struct {
 	// Room is the room name the peer is connected to.
 	Room string
-	// Doc is the room's document.
+	// Doc is the room's document, to tell room instances apart. The hook must
+	// not read or change it: a caller of BroadcastUpdate may hold its lock.
 	Doc *crdt.Doc
 	// Origin is the peer, as PeerUpdateInfo.Origin names it: the origin the
 	// peer's own updates apply with.
@@ -94,6 +96,13 @@ type PeerSendInfo struct {
 // recovered and logged, and the peer is closed with 4205 "Reset Connection",
 // as for a refused peer update: the message and every held one are dropped,
 // so a faulty hook never lets a message past it.
+//
+// To hold document content until it is stored, wait for the store to reach the
+// newest commit OnCommit has reported for the room when the hook runs: the
+// message does not say which commits it carries. Bound that wait, since a
+// stalled store closes every peer whose queue fills, and set
+// PeerWriteQueueBytes, since a held message can be a room's full state. A
+// close reason sent as a message (an Auth denial) is dropped if held.
 type PeerSendHook func(info PeerSendInfo) (wait <-chan struct{})
 
 // heldMessage is one message Server.OnPeerSend held for a peer, queued once
@@ -104,18 +113,21 @@ type heldMessage struct {
 }
 
 // peerSendKind is what a frame the server queues carries, read from its outer
-// tag and, for a sync message, its sub-type: each is one byte, the server's
-// tags and sub-types being all below 0x80.
+// tag and, for a sync message, its sub-type. Both are decoded as varuints: a
+// relayed frame is the sender's bytes, which may encode them overlong.
 func peerSendKind(frame []byte) PeerSendKind {
-	if len(frame) == 0 {
+	dec := encoding.NewDecoder(frame)
+	tag, err := dec.ReadVarUint()
+	if err != nil {
 		return PeerSendOther
 	}
-	switch uint64(frame[0]) {
+	switch tag {
 	case msgSync, msgSyncReply:
-		if len(frame) < 2 {
+		sub, err := dec.ReadVarUint()
+		if err != nil {
 			return PeerSendOther
 		}
-		switch int(frame[1]) {
+		switch sub {
 		case ygsync.MsgSyncStep1:
 			return PeerSendSyncStep1
 		case ygsync.MsgSyncStep2:

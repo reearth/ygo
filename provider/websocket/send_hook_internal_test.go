@@ -164,3 +164,10 @@ func TestUnit_PeerSendKind(t *testing.T) {
 		assert.Equal(t, tt.want, peerSendKind(tt.frame), "frame %v", tt.frame)
 	}
 }
+
+func TestUnit_PassesHeld(t *testing.T) {
+	for k := PeerSendOther; k <= PeerSendAuth; k++ {
+		want := k == PeerSendAwareness || k == PeerSendPong || k == PeerSendAuth
+		assert.Equal(t, want, passesHeld(k), "kind %d", k)
+	}
+}

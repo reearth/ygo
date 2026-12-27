@@ -1149,7 +1149,7 @@ type Server struct {
 	// connection ends, so the hook may wait on it. A hook that ends its own
 	// connection thereby cancels ctx: it may call CloseRoom(room, true), but
 	// should pass CloseRoomContext a context.WithoutCancel(ctx).
-	OnPeerJoin func(ctx context.Context, room string)
+	OnPeerJoin func(ctx context.Context, info PeerInfo)
 
 	// OnPeerLeave, if non-nil, fires once for each peer OnPeerJoin describes,
 	// after the server has removed it from the room and its OnPeerJoin has
@@ -1162,7 +1162,7 @@ type Server struct {
 	// flush and this connection's OnLastPeer. Hooks of different connections
 	// run concurrently, so OnLastPeer, OnUnloadDocument or a new OnFirstPeer
 	// for the room can run before another peer's OnPeerLeave.
-	OnPeerLeave func(ctx context.Context, room string)
+	OnPeerLeave func(ctx context.Context, info PeerInfo)
 
 	// OnLastPeer, if non-nil, fires when a room transitions from 1 to 0
 	// peers — i.e. the last peer just disconnected. Useful for cool-down
@@ -2530,9 +2530,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// its read loop, as CloseRoom(name, true) does, can return.
 	if hook := s.OnPeerJoin; hook != nil {
 		p.joinDone = make(chan struct{})
+		info := p.info() // copied before the read loop, which may replace the identity
 		go func() {
 			defer close(p.joinDone)
-			s.safeHook("OnPeerJoin", func() { hook(p.ctx, name) })
+			s.safeHook("OnPeerJoin", func() { hook(p.ctx, info) })
 		}()
 	}
 

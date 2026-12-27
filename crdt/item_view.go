@@ -9,13 +9,15 @@ type ItemView struct {
 	Origin      *ID
 	OriginRight *ID
 	// Left is the last ID of the item now on the left, Right the first ID of
-	// the item now on the right; nil at the edges and for items not
-	// integrated into a doc (from [ItemsFromUpdateV1]). Keyed entries share
-	// the parent's list, so a neighbour can be a map value or XML attribute
-	// even when the item itself is a sequence element, and vice versa.
+	// the item now on the right; nil at the edges and in views from
+	// [Doc.ItemsFromUpdateV1]. The neighbours of a keyed entry are the earlier
+	// and later values of its key, those of a sequence item never a keyed entry.
 	Left  *ID
 	Right *ID
-	// ParentName is the root type name, empty for a nested or unknown parent.
+	// ParentKnown is false when the parent could not be resolved, or was
+	// garbage-collected. ParentName, ParentID and ParentSub then mean nothing.
+	ParentKnown bool
+	// ParentName is the root type name when ParentID is nil.
 	ParentName string
 	// ParentID is the container item of a nested parent.
 	ParentID  *ID
@@ -52,28 +54,54 @@ func newItemView(item *Item, content Content) ItemView {
 		s := *item.ParentSub
 		v.ParentSub = &s
 	}
-	switch {
-	case item.Parent != nil && item.Parent.item != nil:
-		id := item.Parent.item.ID
-		v.ParentID = &id
-	case item.Parent != nil:
-		v.ParentName = item.Parent.name
-	case item.parentID != nil:
-		id := *item.parentID
-		v.ParentID = &id
-	}
+	v.setParent(item)
 	return v
 }
 
+// setParent sets v's parent to the one src carries, if any.
+func (v *ItemView) setParent(src *Item) {
+	switch {
+	case src.Parent != nil && src.Parent.item != nil:
+		id := src.Parent.item.ID
+		v.ParentID = &id
+	case src.Parent != nil:
+		v.ParentName = src.Parent.name
+	case src.parentID != nil:
+		id := *src.parentID
+		v.ParentID = &id
+	default:
+		return
+	}
+	v.ParentKnown = true
+}
+
 // ItemsFromUpdateV1 decodes the items and delete set of a V1 update without
-// applying it. Items are ordered by client, then clock. A parent is known only
-// when the update carries it, or carries the origin it is inherited from.
-// GC'd ranges come back as Deleted items holding ContentDeleted.
-func ItemsFromUpdateV1(update []byte) ([]ItemView, DeleteSet, error) {
+// applying it. Items are ordered by client, then clock. GC'd ranges come back
+// as Deleted items holding ContentDeleted.
+//
+// Most items name no parent on the wire and inherit it from an origin, which
+// is looked up in d first, as applying the update to d would, then in the
+// update. An origin found in neither leaves ParentKnown false.
+//
+// A caller deciding whether to apply the update to d must also know that:
+//   - nothing may change d between this call and the apply;
+//   - ranges d already holds are reported, with whatever parent the update
+//     claims for them, but applying skips them;
+//   - applying may also integrate structs parked in d by an earlier update,
+//     which are not reported here, so check each update when it arrives, and
+//     refuse one with an unknown parent;
+//   - deleting a container deletes its children, which are not listed;
+//   - an item whose origin or parent d has garbage-collected is reported live,
+//     but is stored as deleted.
+//
+// Must not be called from inside a Transact callback.
+func (d *Doc) ItemsFromUpdateV1(update []byte) ([]ItemView, DeleteSet, error) {
 	perClient, ds, err := buildMergeStore([][]byte{update}, decodeStructsV1)
 	if err != nil {
 		return nil, DeleteSet{}, err
 	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	store := &StructStore{clients: perClient}
 	resolved := map[*Item]*Item{}
 	var out []ItemView
@@ -82,15 +110,9 @@ func ItemsFromUpdateV1(update []byte) ([]ItemView, DeleteSet, error) {
 		ri := 0
 		for _, item := range perClient[c] {
 			v := newItemView(item, item.Content)
-			if item.Parent == nil && v.ParentID == nil {
-				if src := parentSource(store, item, resolved); src != nil {
-					switch {
-					case src.Parent != nil:
-						v.ParentName = src.Parent.name
-					case src.parentID != nil:
-						id := *src.parentID
-						v.ParentID = &id
-					}
+			if !v.ParentKnown {
+				if src := parentSource(d.store, store, item, resolved); src != nil {
+					v.setParent(src)
 					if v.ParentSub == nil && src.ParentSub != nil {
 						s := *src.ParentSub
 						v.ParentSub = &s
@@ -137,11 +159,11 @@ func splitAtDeletes(item *Item, base ItemView, ranges []DeleteRange, ri int) ([]
 	out := make([]ItemView, 0, len(cuts)-1)
 	rem := base.Content.Copy()
 	var vals []any
-	switch rem.(type) {
+	switch c := rem.(type) {
 	case *ContentAny:
-		vals = rem.(*ContentAny).Vals
+		vals = c.Vals
 	case *ContentJSON:
-		vals = rem.(*ContentJSON).Vals
+		vals = c.Vals
 	}
 	for i := 0; i+1 < len(cuts); i++ {
 		for ri < len(ranges) && (ranges[ri].Len == 0 || ranges[ri].Clock+ranges[ri].Len <= cuts[i]) {
@@ -180,11 +202,11 @@ func splitAtDeletes(item *Item, base ItemView, ranges []DeleteRange, ri int) ([]
 // parentSource follows item's origin chain to the item that carries its parent:
 // a named root type or a nested container's ID. Results, including misses, are
 // cached in memo for every item walked, and a chain that revisits an item ends.
-func parentSource(store *StructStore, item *Item, memo map[*Item]*Item) *Item {
+func parentSource(known, store *StructStore, item *Item, memo map[*Item]*Item) *Item {
 	var chain []*Item
 	seen := map[*Item]bool{}
 	var src *Item
-	for it := item; it != nil; it = originParentRef(store, it) {
+	for it := item; it != nil; it = originParentRef(known, store, it) {
 		if s, ok := memo[it]; ok {
 			src = s
 			break
@@ -205,16 +227,21 @@ func parentSource(store *StructStore, item *Item, memo map[*Item]*Item) *Item {
 	return src
 }
 
-func originParentRef(store *StructStore, it *Item) *Item {
-	if it.Origin != nil {
-		if ref := store.Find(*it.Origin); ref != nil {
-			return ref
-		}
+// originParentRef returns the item it inherits its parent from: the right
+// origin only when there is no left one, and the item known already holds over
+// a copy in the update, which may be forged.
+func originParentRef(known, store *StructStore, it *Item) *Item {
+	id := it.Origin
+	if id == nil {
+		id = it.OriginRight
 	}
-	if it.OriginRight != nil {
-		return store.Find(*it.OriginRight)
+	if id == nil {
+		return nil
 	}
-	return nil
+	if ref := known.Find(*id); ref != nil {
+		return ref
+	}
+	return store.Find(*id)
 }
 
 // viewContentCopy keeps the type or document a wrapper points at: Copy makes
@@ -230,7 +257,8 @@ func viewContentCopy(c Content) Content {
 	}
 }
 
-// Item returns a view of the integrated item containing id. Must not be called
+// Item returns a view of the integrated item containing id. A nested type or
+// subdocument in its Content is the live one, not a copy. Must not be called
 // from inside a Transact callback.
 func (d *Doc) Item(id ID) (ItemView, bool) {
 	d.mu.RLock()
@@ -244,8 +272,8 @@ func (d *Doc) Item(id ID) (ItemView, bool) {
 
 // IndexOf returns the rendered index of id within its parent type. It reports
 // false when id is unknown, deleted, not countable, moved away or a keyed
-// entry (a map value or XML attribute). The walk
-// stops at the nearest search marker to the left, O(n) in the worst case.
+// entry (a map value or XML attribute). The walk stops at the nearest search
+// marker to the left, O(n) in the worst case.
 // Must not be called from inside a Transact callback.
 func (d *Doc) IndexOf(id ID) (int, bool) {
 	d.mu.RLock()
@@ -262,8 +290,7 @@ func (d *Doc) IndexOf(id ID) (int, bool) {
 }
 
 // indexOfItem returns the rendered start of item: the rendered length of
-// everything before it. Keyed items share the list with sequence items (XML
-// attributes sit beside children) but take no rendered position.
+// everything before it.
 func (t *abstractType) indexOfItem(item *Item) int {
 	if countable, _, _ := t.renderedStep(item); countable {
 		if i, ok := t.markerIndex(item); ok {
@@ -272,9 +299,6 @@ func (t *abstractType) indexOfItem(item *Item) int {
 	}
 	idx := 0
 	for p := item.Left; p != nil; p = p.Left {
-		if p.ParentSub != nil {
-			continue
-		}
 		countable, n, _ := t.renderedStep(p)
 		if !countable {
 			continue

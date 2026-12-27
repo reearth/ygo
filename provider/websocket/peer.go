@@ -429,6 +429,9 @@ func (p *peer) handleAuth(dec *encoding.Decoder) {
 
 	// safe: all three are only read on this read-loop goroutine
 	p.readOnly, p.awarenessWhileRO, p.identity = cfg.ReadOnly, cfg.AwarenessWhileReadOnly, cfg.Identity
+	if p.readOnly && !p.awarenessWhileRO {
+		p.removeOwnAwareness() // the peer can no longer update or remove it
+	}
 	scope := "read-write"
 	if cfg.ReadOnly {
 		scope = "readonly"
@@ -663,13 +666,16 @@ func (p *peer) handleDisconnect(ctx context.Context) {
 			close(p.left)
 		}
 
+		// Before any eviction below, which stops the relay lane.
+		p.removeOwnAwareness()
+
 		// After close(p.left): a join hook may be inside a CloseRoom that waits
 		// for this peer to leave.
 		if p.joinDone != nil {
 			<-p.joinDone
 		}
 		if hook := p.server.OnPeerLeave; hook != nil {
-			p.server.safeHook("OnPeerLeave", func() { hook(ctx, p.roomName) })
+			p.server.safeHook("OnPeerLeave", func() { hook(ctx, p.info()) })
 		}
 
 		// Release semaphore slots now that the peer has left. These run
@@ -815,27 +821,30 @@ func (p *peer) handleDisconnect(ctx context.Context) {
 				})
 			}
 		}
-
-		p.cidMu.Lock()
-		clientIDs := make([]uint64, 0, len(p.clientIDs))
-		for id := range p.clientIDs {
-			clientIDs = append(clientIDs, id)
-		}
-		p.cidMu.Unlock()
-
-		if len(clientIDs) == 0 {
-			return
-		}
-
-		removalBytes := encodeAwarenessRemoval(p.room.awareness, clientIDs)
-		if removalBytes == nil {
-			return
-		}
-		if err := p.room.awareness.ApplyUpdate(removalBytes, nil); err != nil {
-			p.server.log().Warn("apply removal awareness failed", "room", p.roomName, "err", err)
-		}
-		p.broadcastAwareness(removalBytes)
 	})
+}
+
+// removeOwnAwareness removes from the room the presence of every client this
+// peer introduced and tells the room's peers.
+func (p *peer) removeOwnAwareness() {
+	p.cidMu.Lock()
+	clientIDs := make([]uint64, 0, len(p.clientIDs))
+	for id := range p.clientIDs {
+		clientIDs = append(clientIDs, id)
+	}
+	clear(p.clientIDs)
+	p.cidMu.Unlock()
+	if len(clientIDs) == 0 {
+		return
+	}
+	removalBytes := encodeAwarenessRemoval(p.room.awareness, clientIDs)
+	if removalBytes == nil {
+		return
+	}
+	if err := p.room.awareness.ApplyUpdate(removalBytes, nil); err != nil {
+		p.server.log().Warn("apply removal awareness failed", "room", p.roomName, "err", err)
+	}
+	p.broadcastAwareness(removalBytes)
 }
 
 // encodeAwarenessRemoval builds a raw awareness update that marks the given
