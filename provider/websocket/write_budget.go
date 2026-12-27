@@ -2,7 +2,10 @@ package websocket
 
 // enqueueLocked queues data and charges it to the peer's byte budget, closing
 // a peer already over budget on a non-handshake frame because such a peer
-// drains only if it reads.
+// drains only if it reads. With Server.OnPeerSend set, a frame other than a
+// handshake frame is offered to it first (offerLocked), and one it holds or
+// drops is not queued here; held messages count against the queue's frames
+// as they do against its bytes.
 func (p *peer) enqueueLocked(data []byte, path string, handshake bool) (full bool) {
 	if !handshake && p.overBudgetLocked() {
 		p.server.log().Warn("peer queued bytes over budget; closing peer",
@@ -14,6 +17,17 @@ func (p *peer) enqueueLocked(data []byte, path string, handshake bool) (full boo
 			"queueSize", cap(p.writeCh))
 		p.closeQueueLocked()
 		return false
+	}
+	if !handshake && p.server.OnPeerSend != nil {
+		// Released messages go first, so Held counts only the waiting ones
+		// and nothing offered now overtakes them.
+		p.releaseReadyLocked()
+		if len(p.writeCh)+len(p.held) >= cap(p.writeCh) {
+			return true
+		}
+		if !p.offerLocked(data) {
+			return false
+		}
 	}
 	select {
 	case p.writeCh <- data:
