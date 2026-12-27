@@ -298,7 +298,7 @@ func TestOnPeerJoinContextEndsWithTheConnection(t *testing.T) {
 		leaves.Add(1)
 		assert.Equal(t, "room", name)
 		assert.Equal(t, "peer", peerHookRequestID(ctx))
-		assert.NoError(t, ctx.Err(), "the end of the connection cancelled the leave hook's context")
+		require.NoError(t, ctx.Err(), "the end of the connection cancelled the leave hook's context")
 		left <- joinReturned.Load()
 	}
 	ts, done := newPeerHookHTTPServer(t, srv)

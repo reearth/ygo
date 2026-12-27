@@ -5,6 +5,82 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.67.0] — 2026-12-27
+
+### Added
+
+- **`provider/websocket`: `Server.StoredAck`, a SyncStatus that means
+  "stored".** With it, the SyncStatus 1 answering a peer's SyncStep2 or Update
+  is sent only once the persistence adapter has stored what it answers, so a
+  client that keeps an edit until it is answered 1 holds every edit no store
+  holds yet. Answers keep the order of the peer's frames. An Update that parks
+  on a missing predecessor waits until the room holds all of it; a SyncStep2 is
+  answered for what the room integrated; a read-only peer's SyncStep2 waits for
+  the stored state that holds it. `MaxPendingAcks` and `MaxAckDelay` bound
+  what a peer may have waiting and `MaxParkedAckBytes` what a room may, closing
+  the peer with `AckLimitClose`; `OnAckEvent` and `Server.PendingAcks` report the queues.
+  Under `StoredAck` a load whose `OnLoadDocument` changes the document fails, and
+  `PersistLocalOnly` is ignored, since an answer may rest only on what this
+  server stored itself. By @jpease (#479), like the next four entries.
+- **`provider/websocket`: `ResidentAdapter`, persistence calls that name the
+  room instance.** An optional `PersistenceAdapter` extension. The server calls
+  its `LoadResident`, `StoreResident` and `CompactResident` instead of
+  `LoadDoc`, `StoreUpdate`/`StoreUpdateContext` and `Compact` on every path,
+  each with the document of the instance the data belongs to: the pointer
+  `OnLoadDocument` and `OnRetainedBatch` receive. An adapter can then tell a
+  room's older instance, still storing or compacting, from the one loaded after
+  it under the same name. Under `StoredAck` a load whose `LoadResident` changes
+  the document fails. Adapters without the interface are called as before.
+- **`provider/websocket`: a failed store is retried on its own timer.** With
+  `StoredAck` or `RetainedRetryFirst` set, a retained batch (and on the strict
+  path, the failed update and those behind it) is stored again after
+  `RetainedRetryFirst`, doubling up to `RetainedRetryMax`, instead of only on
+  the room's next update; meanwhile new updates join the batch without arming
+  the coalescing timers. `Shutdown`'s final store retries until its context
+  ends. A room whose last-peer flush failed becomes idle, or is evicted in
+  eager mode, once the retry stores it. `OnRetainedBatch` reports when a room
+  instance starts and stops holding an unstored batch, including when it is
+  evicted with one.
+- **`provider/websocket`: `ErrStorePermanent`.** A `StoreUpdate` or `Compact`
+  error wrapping it drops the room's batch and closes that room instance and
+  its peers, with the `*PeerClose` the error wraps. Nothing more of the instance
+  is stored, commits made after its worker retired included.
+- **`crdt`: `ApplyUpdateV1Seq`, `DocContainsUpdateV1Seq` and
+  `Doc.CommitSeq`.** They report, under the apply's or the read's lock, the
+  commit number (see `OnCommit`) that covers an update, and whether anything of
+  it is left parked. `ApplyUpdateV1Seq` takes `ApplyOptions`, as
+  `ApplyUpdateV1With` does, so `Server.MaxIntegrateScan` bounds a peer's
+  update under `StoredAck` too.
+- **`provider/websocket`: `Server.OnPeerSend`** is asked about each message
+  about to be queued for one peer and may hold it until a channel closes, for
+  example until an update is in the embedder's database. Held messages keep their
+  order and count against `PeerWriteQueueSize` and `PeerWriteQueueBytes`;
+  awareness, Pong and Auth answers may pass them. It cannot be combined with
+  `SlowPeerResync`. By @sjawhar (#461).
+- **`provider/websocket`: `Server.OnPeerJoin` and `Server.OnPeerLeave`** run
+  once for each peer that joins and leaves a room, with a `PeerInfo` naming the
+  room, the peer and its `Identity`. `OnFirstPeer` and `OnLastPeer` report only
+  a room's first join and last leave. By @sjawhar (#437).
+- **`provider/websocket`: `ConnectionConfig.AwarenessWhileReadOnly`** applies and
+  relays the awareness of a read-only peer, as Hocuspocus does, so a viewer's
+  cursor shows. Off by default; the peer still cannot change the document. By
+  @sjawhar (#464).
+- **`crdt`: `Doc.ItemsFromUpdateV1`, `Doc.Item` and `Doc.IndexOf`** inspect items
+  without changing the document: what an update would insert and into which
+  type, one stored item with its neighbours, and an item's position in its
+  parent. A server can use them to check an update against a user's permissions
+  before applying it. By @4nd3r5on (#431).
+
+### Fixed
+
+- **`provider/websocket`: the presence of a node's last peer no longer stays on
+  the other nodes.** The room was evicted, and its relay subscription dropped,
+  before the removal was published, so with `RoomIdleTimeout` 0 the other nodes
+  kept showing that peer.
+- **`provider/websocket`: a token that makes a connection read-only removes the
+  presence it had published.** The peer could no longer update or remove it, so it
+  stayed frozen until the peer disconnected.
+
 ## [1.66.0] — 2026-12-27
 
 ### Added
