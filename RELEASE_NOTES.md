@@ -1,3 +1,54 @@
+## v1.66.0
+
+**Who is affected: `provider/websocket` servers with a persistence adapter.**
+No wire format change, and nothing changes unless you opt in, except that the
+persistence observer now runs after a commit's `OnUpdate` observers.
+New API: `Server.StoredAck`, `MaxPendingAcks`, `MaxAckDelay`,
+`MaxParkedAckBytes`, `AckLimitClose`, `OnAckEvent`, `PendingAcks`,
+`RetainedRetryFirst`, `RetainedRetryMax`, `OnRetainedBatch`,
+`ErrStorePermanent` and `ResidentAdapter`; `crdt.ApplyUpdateV1Seq`,
+`crdt.AppliedUpdate`, `crdt.DocContainsUpdateV1Seq` and `Doc.CommitSeq`.
+
+**A SyncStatus that means "stored".** `@hocuspocus/provider` keeps an edit
+until the server answers it 1, and the server answers once the room applied
+it, so an edit still in the coalescing window is lost when the process is
+killed and the tab closes. With `Server.StoredAck` (Hocuspocus framing and a
+persistence adapter), an answer 1 waits until the adapter has stored
+everything in that frame its sender could lose. Each commit is numbered under
+the document's lock, the persistence worker keeps the longest stored prefix
+of those numbers, and each stored flush sends the answers it now covers, in
+the order of each peer's frames. An Update that parks on a missing
+predecessor is answered once the room holds all of it and that is stored; a
+SyncStep2 is answered for what the room integrated, since its parked
+remainder is the client's own pending state; a read-only peer's SyncStep2 the
+room holds waits for the stored state that holds it. An answer 0 waits only
+for the answers ahead of it. `MaxPendingAcks`, `MaxAckDelay` and
+`MaxParkedAckBytes` bound what one peer may have waiting and close it with
+`AckLimitClose`; its client resends what was not answered 1. Under
+`StoredAck`, `OnLoadDocument` must not change the document, since nothing
+would store what it writes: such a load fails.
+
+**A failed store is retried on its own timer.** With `StoredAck` or
+`RetainedRetryFirst`, a batch whose store failed is stored again after
+`RetainedRetryFirst`, doubling up to `RetainedRetryMax`, instead of waiting
+for the room's next update, so a writer that stopped typing is still
+answered. `Shutdown` retries the final store the same way until its context
+ends, and a room whose last-peer flush failed idles, or is evicted in eager
+mode, once a retry stores it. `OnRetainedBatch` reports each room instance
+that holds an unstored batch.
+
+**Permanent store errors.** A `StoreUpdate` or `Compact` error wrapping
+`ErrStorePermanent`, such as for a document that no longer exists, drops the
+batch, answers none of it, closes the room's peers with the `*PeerClose` the
+error wraps (4205 otherwise) and closes that room instance, never a later one
+of the same name.
+
+**Persistence calls that name the room instance.** An adapter implementing
+`ResidentAdapter` is called with `LoadResident`, `StoreResident` and
+`CompactResident`, each given the instance's document, so it can tell an
+evicted instance still storing or compacting from the one loaded after it
+under the same name.
+
 ## v1.65.0
 
 **Who is affected: `provider/websocket` and cluster servers, and `crdt` users
