@@ -14,7 +14,7 @@ const nHeavy = 100_000
 
 // buildHeavyTextDoc builds a doc whose YText "t" holds n characters. One bulk
 // insert leaves the same single struct as n appends in one transaction, which
-// merge at commit but cost O(n^2) to make.
+// merge at commit.
 func buildHeavyTextDoc(n int) (*Doc, *YText) {
 	doc := New(WithClientID(ClientID(1)))
 	txt := doc.GetText("t")

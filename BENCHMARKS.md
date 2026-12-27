@@ -32,10 +32,10 @@ go version go1.26.5 darwin/arm64
 - CI (`.github/workflows/benchmark.yml`) uses `-count=6` on the PR comparison,
   the fewest samples for which `benchstat` reports a 95% confidence interval,
   with base and head runs interleaved. The nightly light tier runs once
-  (`-count=1`), as a drift artifact. The nightly heavy tier uses `-count=3`: `crdt`
-  alone costs ~6.5min per sample, so six samples did not fit in the run, and a
-  drift artifact produced every night is worth more than six samples in a run
-  that never finishes. A nightly is skipped when `main`'s head commit already
+  (`-count=1`), as a drift artifact. The nightly heavy tier uses `-count=3`: each
+  `crdt` sample takes minutes, so six samples did not fit in the run, and a
+  drift artifact from a run that finishes is worth more than six samples in one
+  that does not. A nightly is skipped when `main`'s head commit already
   passed one.
 - This document's numbers use `-count=3` (light tier) and `-count=1`
   (`-benchtime=10x`, heavy tier) — enough to sanity-check the shape of the

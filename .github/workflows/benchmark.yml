@@ -220,12 +220,10 @@ jobs:
           # -timeout is set explicitly too: the default is a silent 10m, and this
           # tier needs far longer.
           #
-          # -count=3, not 6. Measured: crdt alone is ~6.5min per sample at
-          # -benchtime=10x on a fast 4-core machine, so count=6 is ~39min there
-          # and more on a runner. Almost none of that is the measured operations
-          # — it is per-sample setup that ns/op never shows (Conflict_B3 is
-          # 0.42s/op, and the SearchMarker_*_100k_Cold family rebuilds 100k-element
-          # structures). The PR comparison is where benchstat gates a decision;
+          # -count=3, not 6: crdt alone takes minutes per sample on a runner,
+          # mostly per-sample setup that ns/op never shows (the
+          # SearchMarker_*_100k_Cold family rebuilds 100k-element structures).
+          # The PR comparison is where benchstat gates a decision;
           # this tier uploads drift artifacts, and spotting drift across nights
           # needs a run that finishes every night more than it needs six samples
           # in one.
