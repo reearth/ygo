@@ -63,11 +63,8 @@ func TestUnit_Peer_ACloseDropsAndUnchargesHeldMessages(t *testing.T) {
 	assert.True(t, p.offerLocked(frame), "a message the hook lets go is still queued")
 }
 
-// Every way the server closes a peer drops what the peer holds, uncharged,
-// and the peer holds nothing more: a close frame queued for it
-// (enqueueClose), its connection closed (closeConn: Shutdown, CloseRoom, a
-// Close message, a failed write, a cancelled request context), a full queue
-// or byte budget (closeQueueLocked), and its disconnect (handleDisconnect).
+// Every way the server closes a peer drops and uncharges its held messages, and
+// it holds none after.
 func TestUnit_Peer_EveryCloseDropsHeldMessages(t *testing.T) {
 	closes := []struct {
 		name  string

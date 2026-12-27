@@ -32,10 +32,8 @@ func nextHocuspocusFrame(t *testing.T, conn *gws.Conn, room string) (uint64, *en
 	return kind, dec
 }
 
-// sendHocuspocusMarker sends a BroadcastStateless frame carrying text from
-// conn. The server relays it to the room's other peers as Stateless and
-// handles conn's frames in order, so a marker that reaches another peer
-// first shows that nothing conn sent before it was relayed.
+// sendHocuspocusMarker sends a BroadcastStateless frame carrying text; frames are
+// handled in order, so its arrival shows nothing earlier from conn was relayed.
 func sendHocuspocusMarker(t *testing.T, conn *gws.Conn, room, text string) {
 	t.Helper()
 	require.NoError(t, conn.WriteMessage(gws.BinaryMessage, encoding.EncodeBytes(func(enc *encoding.Encoder) {
@@ -69,11 +67,8 @@ func requireViewerCursor(t *testing.T, dec *encoding.Decoder, msg string) {
 	require.InEpsilon(t, float64(5), state.State["cursor"], 1e-9, msg)
 }
 
-// checkViewerAwareness sends a one-client awareness update from viewer, a
-// read-only peer, and checks what viewer and other read next. With share
-// (ConnectionConfig.AwarenessWhileReadOnly), the update's state reaches both,
-// as a read-write peer's does. Without it, viewer gets the fixed empty
-// response, and other reads the marker viewer sends after the update first.
+// checkViewerAwareness sends an awareness update from the read-only viewer and
+// checks that it reaches both peers with share, and nobody without it.
 func checkViewerAwareness(t *testing.T, viewer, other *gws.Conn, room string, share bool) {
 	t.Helper()
 	sender := awareness.New(42)
@@ -113,12 +108,8 @@ func sendHocuspocusSync(t *testing.T, conn *gws.Conn, room string, subType uint6
 	return flag
 }
 
-// checkViewerSync sends an Update from viewer and checks how it is handled.
-// For a read-only viewer, the Update is answered SyncStatus(0), reaches no
-// other peer and leaves the room's document unchanged, and a SyncStep2 the
-// room already holds is answered 1: what a read-only peer gets without
-// AwarenessWhileReadOnly. For a read-write viewer, the Update is applied,
-// answered 1 and relayed.
+// checkViewerSync sends an Update from viewer and checks that it is dropped and
+// answered 0 when readOnly, and applied, relayed and answered 1 otherwise.
 func checkViewerSync(t *testing.T, srv *Server, viewer, other *gws.Conn, room string, readOnly bool) {
 	t.Helper()
 	d := crdt.New()
@@ -143,11 +134,7 @@ func checkViewerSync(t *testing.T, srv *Server, viewer, other *gws.Conn, room st
 	require.Equal(t, uint64(1), held, "a read-only peer's SyncStep2 the room holds is answered 1")
 }
 
-// A read-only peer on a Hocuspocus-framed connection: with
-// AwarenessWhileReadOnly its awareness is applied and relayed as a read-write
-// peer's is, while its Update is still dropped and answered 0 and a SyncStep2
-// the room holds is still answered 1; without it, the awareness gets the
-// empty response and reaches nobody, as before.
+// AwarenessWhileReadOnly shares a read-only peer's awareness and nothing else.
 func TestInteg_AwarenessWhileReadOnly_HocuspocusFraming(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -178,10 +165,8 @@ func TestInteg_AwarenessWhileReadOnly_HocuspocusFraming(t *testing.T) {
 	}
 }
 
-// The ConnectionConfig an in-band Auth hook returns replaces the one Authorize
-// gave, AwarenessWhileReadOnly included: set by OnTokenAuth or
-// OnTokenAuthContext it takes effect, a token answer without it clears the
-// one Authorize set, and with ReadOnly off it changes nothing.
+// The ConnectionConfig a token hook returns replaces Authorize's,
+// AwarenessWhileReadOnly included.
 func TestInteg_AwarenessWhileReadOnly_TokenAuth(t *testing.T) {
 	shared := ConnectionConfig{ReadOnly: true, AwarenessWhileReadOnly: true}
 	for _, tc := range []struct {

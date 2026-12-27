@@ -23,12 +23,8 @@ import (
 	ygsync "github.com/reearth/ygo/sync"
 )
 
-// sendGate stands in for an embedder's Server.OnPeerSend. While it holds, it
-// holds every document message (a SyncStep2 or an Update), and with statuses
-// set every SyncStatus too, each on a wait of its own; once it stops, such a
-// message for a peer that still holds messages is queued behind them on an
-// already closed wait, so it cannot overtake them. Every other message goes
-// now. It records what it was asked, and what it held.
+// sendGate is an OnPeerSend hook that holds document messages, and with statuses
+// SyncStatuses, each on its own wait, and records what it was asked and held.
 type sendGate struct {
 	mu       sync.Mutex
 	holding  bool
@@ -274,11 +270,8 @@ func readerClosedBeforePong(t *testing.T, conn *gws.Conn, why string) {
 	}
 }
 
-// Every path that queues document content for a peer asks OnPeerSend, and
-// a held message reaches the peer only once its wait is closed: the relay of
-// a peer's update, the answer to a SyncStep1, BroadcastUpdate, Apply's
-// fan-out and an injected update. No caller waits for the hold, and the read
-// loop of the peer whose update is relayed keeps reading.
+// Every path that queues document content asks OnPeerSend, and none of them
+// waits for the hold.
 func TestUnit_Server_OnPeerSend_HoldsEveryPathThatSendsDocumentContent(t *testing.T) {
 	update := textEdit(crdt.New(crdt.WithClientID(7)), "x")
 	paths := []struct {
@@ -498,10 +491,8 @@ func TestUnit_Server_OnPeerSend_AHookThatDoesNotReturnHoldsShutdownOnlyUntilItsC
 	}
 }
 
-// A peer closed while it holds messages is closed at once, with the code the
-// embedder named, and its held messages never reach it, also when their wait
-// closes after the close: releasing them then sends nothing and does not
-// fault. Shutdown with messages held completes.
+// A peer closed while it holds messages closes at once with the given code and
+// never gets them, even when their wait closes later.
 func TestUnit_Server_OnPeerSend_AClosedPeerDropsItsHeldMessages(t *testing.T) {
 	gate := &sendGate{}
 	srv := ygws.NewServer()
@@ -575,10 +566,8 @@ func TestUnit_Server_OnPeerSend_HeldBytesCountAgainstPeerWriteQueueBytes(t *test
 	readerClosedBeforePong(t, reader, "the reader over its budget is closed before its Ping is answered")
 }
 
-// Held messages count against PeerWriteQueueSize as queued ones do: a peer
-// whose held and queued messages fill its write queue is closed on the next
-// message offered, so a hook that holds without end cannot grow a peer's
-// memory past the queue's bound. One message short of it, the peer is served.
+// Held messages count against PeerWriteQueueSize, so an endless hold closes the
+// peer instead of growing its memory.
 func TestUnit_Server_OnPeerSend_HeldMessagesCountAgainstPeerWriteQueueSize(t *testing.T) {
 	const queueSize = 4
 	gate := &sendGate{}
@@ -754,10 +743,8 @@ func TestUnit_Server_OnPeerSend_TellsTheHookWhatEachMessageIs(t *testing.T) {
 		"the reader: its SyncStep1's answer, the relayed update")
 }
 
-// A SyncStatus is offered to the hook like a document message, and a held
-// one keeps its place among the messages held for its peer: a document
-// message held after it waits for it, and it reaches the peer first. The
-// peer's Ping is answered while both are held.
+// A held SyncStatus keeps its place among held document messages, and a Ping is
+// still answered.
 func TestUnit_Server_OnPeerSend_ASyncStatusIsHeldInOrderWithDocumentMessages(t *testing.T) {
 	gate := &sendGate{statuses: true}
 	ws := newWhoServer(t, gate.hook)
@@ -862,11 +849,8 @@ func tagsOf(seen []frameSeen) []uint64 {
 	return tags
 }
 
-// A message the hook lets go now does not overtake the peer's held messages
-// unless it is awareness, a Pong or an Auth answer: a SyncStatus keeps its
-// place behind a held SyncStatus or a held document message, so a client
-// still reads the answers in the order of the frames they answer. Awareness
-// and the Pong pass.
+// A message the hook lets go passes held ones only if it is awareness, a Pong or
+// an Auth answer, so SyncStatuses keep their order.
 func TestUnit_Server_OnPeerSend_ALetGoMessageKeepsItsPlaceBehindHeldOnes(t *testing.T) {
 	t.Run("behind a held SyncStatus", func(t *testing.T) {
 		release := make(chan struct{})

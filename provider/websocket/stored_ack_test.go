@@ -27,10 +27,8 @@ import (
 	ygsync "github.com/reearth/ygo/sync"
 )
 
-// Tests of Server.StoredAck: a SyncStatus 1 is sent only once a store holding
-// what it answers has committed. Each store the adapter below commits is logged
-// with its time, so an answer can be checked against what was stored when it
-// arrived.
+// The adapter below logs when each store commits, so a test can check an answer
+// against what was stored when it arrived.
 
 var errSATransient = errors.New("store unavailable")
 
@@ -1005,10 +1003,8 @@ func TestInteg_StoredAck_PartlyParkedUpdateWaitsForItsParkedPart(t *testing.T) {
 	assert.True(t, st.heldBy(t, e.at, partly))
 }
 
-// An Update that stops at MaxIntegrateScan failed, so it is answered 0 at once,
-// even while the store holds nothing of what it landed; the resends land one
-// bound more each, and the one that completes it is answered 1 once the store
-// holds all of it.
+// An Update that stops at MaxIntegrateScan is answered 0 at once, and the resend
+// that completes it is answered 1 once stored.
 func TestInteg_StoredAck_ScanBoundTripAnswered0(t *testing.T) {
 	const l, n = 200, 4
 	state := crdt.EncodeStateAsUpdateV1(unmergedText(t, l), nil)
@@ -1182,10 +1178,8 @@ func TestInteg_StoredAck_ParkedBytesGivenBack(t *testing.T) {
 	require.False(t, closed, "the bytes of a departed peer's parked answer still count")
 }
 
-// While a caller such as Apply is inside a room whose store failed
-// permanently, the room cannot close yet: its peers and any joiner get the
-// stored close, nothing more of it is stored, and the instance is gone once
-// the caller leaves.
+// A permanently failed room that a caller is still inside closes its peers and
+// joiners, stores nothing more, and goes away once the caller leaves.
 func TestInteg_StoredAck_PermanentFailureWithACallerInside(t *testing.T) {
 	st := newSAStore()
 	st.permanent = fmt.Errorf("gone: %w: %w", ygws.ErrStorePermanent, &ygws.PeerClose{Code: 4410, Reason: "gone"})

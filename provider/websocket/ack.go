@@ -116,11 +116,9 @@ func (s *Server) ackEvent(room string, kind AckKind, waited time.Duration) {
 	}
 }
 
-// answer answers one SyncStep2 or Update with SyncStatus flag, on a connection
-// using Hocuspocus framing. Without StoredAck it is sent at once. Under it, the
-// answer joins the peer's queue, a 1 to be sent once the stored prefix reaches
-// seq, or, when parked is set, once the room holds all of parked and that is
-// stored; every answer at the head of the queue that is due is then sent.
+// answer answers one SyncStep2 or Update with SyncStatus flag. Under StoredAck a 1
+// first waits until the store covers seq or, when parked is set, until the room
+// holds all of parked and that is stored.
 func (p *peer) answer(flag bool, seq uint64, parked []byte) {
 	if !p.hocuspocusFraming {
 		return
@@ -340,10 +338,8 @@ func (s *Server) releaseAcks(r *room) {
 	}
 }
 
-// closeWith sends a close frame with code and reason and closes the
-// connection. It may run on any goroutine, as the close ServeHTTP sends for a
-// cancel cause does: the read loop drops input from the call on, and a peer
-// that cannot take the frame within closeFrameTimeout is closed without it.
+// closeWith sends a close frame and closes the connection, from any goroutine. A
+// peer that cannot take the frame within closeFrameTimeout is closed without it.
 func (p *peer) closeWith(code int, reason string) {
 	p.inputClosed.Store(true)
 	_ = p.conn.WriteControl(gws.CloseMessage, gws.FormatCloseMessage(code, reason), time.Now().Add(closeFrameTimeout))

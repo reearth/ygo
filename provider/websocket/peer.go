@@ -67,11 +67,9 @@ type peer struct {
 	// such as closeConn() waking the read loop during a ctx-cancel teardown.
 	disconnectOnce sync.Once
 
-	// held is the messages Server.OnPeerSend held, in the order it held them,
-	// and heldClosed is set once the peer is closing, after which it holds
-	// none; both under wmu. heldKick wakes runWriter when held gains a first
-	// message. All three are used only when the server sets OnPeerSend
-	// (send_hook.go), whose panic also sets queueClosed.
+	// held is the messages OnPeerSend held, in order; heldClosed is set once the
+	// peer is closing and holds no more. Both are under wmu. heldKick wakes
+	// runWriter when held gains a first message.
 	held       []heldMessage
 	heldClosed bool
 	heldKick   chan struct{}

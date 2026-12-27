@@ -780,12 +780,8 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 }
 
 // idleAfterRecovery makes a room without peers idle once its retained batch is
-// stored. A room whose last-peer flush failed stays resident and is not
-// stamped idle, so without this it would stay until a peer joined and left
-// again or the server shut down. With RoomIdleTimeout > 0 the room is stamped
-// idle, unless it already is; in eager-evict mode it is handed to the eager
-// reap. Runs on the room's persistence goroutine, which the reap's flush needs
-// free, so the reap runs on its own goroutine (reapAsync).
+// stored, since a failed last-peer flush left it resident and unstamped. The eager
+// reap needs this persistence goroutine free, so it runs on its own.
 func (s *Server) idleAfterRecovery(r *room, name string) {
 	if s.RoomIdleTimeout > 0 {
 		r.mu.Lock()
@@ -805,14 +801,10 @@ const (
 	permanentCloseRetryMax   = time.Second
 )
 
-// failPermanently drops a room whose store failed permanently: it stops every
-// further store and acknowledgement of this room instance, records the close
-// its peers get (the error's *PeerClose, else 4205 "Reset Connection"), and
-// closes the room on another goroutine, since the close waits for the
-// persistence worker that calls this. Only the first call acts. Calls are
-// serialised: they run on that worker or, once it has exited, in
-// persistStranded under persistFallbackMu. permanentClose is published by the
-// store to permanent that follows it.
+// failPermanently stops every further store and answer of r, records the close its
+// peers get, and closes it on another goroutine, since the close waits for the
+// worker calling this. Only the first call acts; calls are serialised by the
+// worker or persistFallbackMu.
 func (s *Server) failPermanently(r *room, name string, err error) {
 	if r.permanent.Load() {
 		return
@@ -828,13 +820,9 @@ func (s *Server) failPermanently(r *room, name string, err error) {
 	go s.dropRoomPermanent(r, name)
 }
 
-// dropRoomPermanent closes room r after a permanent store failure: every peer
-// with r.permanentClose, dropping their waiting answers, then the room itself,
-// by identity, so a later instance of the same name is never closed by
-// mistake. A peer that joins meanwhile is closed the same way as it joins
-// (closeIfPermanent). While a caller such as Server.Apply is inside the room,
-// the close is refused, so it is tried again with backoff until the instance
-// is gone or the server shuts down.
+// dropRoomPermanent closes r's peers with r.permanentClose, then r itself, by
+// identity so a later instance of the name survives. A caller inside the room
+// refuses the close, so it is retried until r is gone or the server shuts down.
 func (s *Server) dropRoomPermanent(r *room, name string) {
 	r.mu.Lock()
 	peers := make([]*peer, 0, len(r.peers))
@@ -864,10 +852,8 @@ func (s *Server) dropRoomPermanent(r *room, name string) {
 	}
 }
 
-// closeIfPermanent closes p with its room's stored close when the room failed
-// permanently, for a peer that joined after the failure; it reports whether it
-// did. A peer registered before the flag was set is in dropRoomPermanent's
-// snapshot, which is taken after it.
+// closeIfPermanent closes p, and reports so, when its room failed permanently
+// before p joined; dropRoomPermanent closes peers that joined earlier.
 func (p *peer) closeIfPermanent() bool {
 	r := p.room
 	if !r.permanent.Load() {

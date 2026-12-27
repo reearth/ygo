@@ -91,9 +91,9 @@ type PeerSendInfo struct {
 //
 // The hook runs with the peer's write lock held, on whichever goroutine
 // queues the message: a peer's read loop, the caller of Server.Apply,
-// Server.BroadcastUpdate or Server.Inject, a room's persistence worker. It must return at once and must
-// not call into the server: a send to the same peer deadlocks. Locks it takes
-// must never be held across a call into the server. A hook that panics is
+// Server.BroadcastUpdate or Server.Inject, a room's persistence worker. It must
+// return at once and must not call into the server: a send to the same peer
+// deadlocks. Locks it takes must never be held across a call into the server. A hook that panics is
 // recovered and logged, and the peer is closed with 4205 "Reset Connection",
 // as for a refused peer update: the message and every held one are dropped,
 // so a faulty hook never lets a message past it.
@@ -102,10 +102,10 @@ type PeerSendInfo struct {
 // goroutine, read info.Doc.CommitSeq, which covers whatever the message
 // carries, then close the wait once every commit up to that number is stored.
 // The last number OnCommit reported is not enough: a message can carry a commit
-// whose observers have not run yet. Bound that wait, since a
-// stalled store closes every peer whose queue fills, and set
-// PeerWriteQueueBytes, since a held message can be a room's full state. A
-// close reason sent as a message (an Auth denial) is dropped if held.
+// whose observers have not run yet. Bound that wait, since a stalled store closes
+// every peer whose queue fills, and set PeerWriteQueueBytes, since a held message
+// can be a room's full state. A close reason sent as a message (an Auth denial) is
+// dropped if held.
 //
 // With StoredAck a SyncStatus is offered only once it is due, and counts as
 // sent (AckReleased) from then on, so return nil for PeerSendSyncStatus.
@@ -168,11 +168,8 @@ var alreadyClosed = func() <-chan struct{} {
 	return c
 }()
 
-// offerLocked asks Server.OnPeerSend, with p's write lock held, about one
-// frame about to be queued for p. It reports whether to queue the frame now:
-// false when the hook held it, or it keeps its place behind held messages, at
-// the end of p.held and charged to p's byte budget, or when it was dropped (p
-// is closing, or the hook panicked and p is closing now).
+// offerLocked asks Server.OnPeerSend about frame, with p's write lock held, and
+// reports whether to queue it now; otherwise it was held or dropped.
 func (p *peer) offerLocked(frame []byte) (now bool) {
 	info := PeerSendInfo{
 		Room:    p.roomName,
@@ -215,12 +212,9 @@ func (p *peer) offerLocked(frame []byte) (now bool) {
 	return false
 }
 
-// releaseReadyLocked queues, with p's write lock held, the messages at the
-// head of p.held whose wait has closed, in order, while writeCh has room;
-// runWriter looks again once it has taken a frame off writeCh. Their bytes
-// were charged when they were held. Once p's close is decided (inputClosed)
-// it drops them instead: closeConn sets that flag without the write lock,
-// and every step that queues for p, runWriter's included, comes here first.
+// releaseReadyLocked queues, with p's write lock held, the head messages of p.held
+// whose wait has closed, while writeCh has room. It drops them once p's close is
+// decided, since closeConn sets inputClosed without the write lock.
 func (p *peer) releaseReadyLocked() {
 	if p.inputClosed.Load() {
 		p.closeHeldLocked()
@@ -247,11 +241,8 @@ func (p *peer) releaseReadyLocked() {
 	p.held = nil
 }
 
-// closeHeldLocked drops p's held messages, uncharging their bytes, and makes
-// offerLocked drop every message the hook holds from now on: p is closing,
-// and a held message must not reach it once its close is decided. It runs
-// with p's write lock held on each path that closes p under that lock, and
-// from releaseReadyLocked for the paths that close p without it.
+// closeHeldLocked drops p's held messages, with its write lock held, and makes
+// offerLocked drop every later one: none may reach p once its close is decided.
 func (p *peer) closeHeldLocked() {
 	if p.writeBudget > 0 {
 		for _, m := range p.held {
@@ -262,11 +253,9 @@ func (p *peer) closeHeldLocked() {
 	p.heldClosed = true
 }
 
-// closeForSendHookPanicLocked closes p, with its write lock held, after
-// Server.OnPeerSend panicked on a message for it: that message and every held
-// one are dropped, nothing queued later is sent, and the close frame, 4205
-// "Reset Connection" as for a refused peer update, follows the frames writeCh
-// already holds. A close already decided goes out as it is.
+// closeForSendHookPanicLocked closes p with 4205, with its write lock held, after
+// OnPeerSend panicked, and drops that message and every held one. A close
+// already decided goes out as it is.
 func (p *peer) closeForSendHookPanicLocked() {
 	p.inputClosed.Store(true)
 	p.closeHeldLocked()
@@ -282,10 +271,8 @@ func (p *peer) closeForSendHookPanicLocked() {
 	}
 }
 
-// nextFrame takes the next frame off writeCh for runWriter. With
-// Server.OnPeerSend set it first queues the held messages whose wait has
-// closed, and waits for a frame on writeCh, for the wait of the message at
-// the head of p.held, or for p.held to gain a first message.
+// nextFrame takes the next frame off writeCh for runWriter, queueing held messages
+// first as their waits close.
 func (p *peer) nextFrame() ([]byte, bool) {
 	if p.heldKick == nil {
 		data, ok := <-p.writeCh

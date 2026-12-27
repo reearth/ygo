@@ -1077,16 +1077,10 @@ type Server struct {
 	// PeerUpdateHook.
 	OnPeerUpdate PeerUpdateHook
 
-	// OnPeerSend, if non-nil, is asked about each message about to be queued
-	// for one peer, the connect frames excepted, and may hold it: a non-nil
-	// wait puts it at the end of the peer's own ordered list of held
-	// messages, which reach the peer's write queue in order once their wait
-	// is closed. A nil wait queues it now, ahead of held messages only for
-	// awareness, a Pong or an Auth answer; any other message keeps its place
-	// behind them, so answers keep the order of the frames they answer. Held
-	// messages count against PeerWriteQueueSize and PeerWriteQueueBytes, and
-	// a peer that closes drops them. Nil keeps the behaviour without a hook.
-	// A server that sets it refuses SlowPeerResync. See PeerSendHook.
+	// OnPeerSend, if non-nil, is asked about each message about to be queued for
+	// one peer, the connect frames excepted, and may hold it until a wait it
+	// returns closes. A server that sets it refuses SlowPeerResync. See
+	// PeerSendHook.
 	OnPeerSend PeerSendHook
 
 	// OnTokenAuth, if non-nil, validates the token from a Hocuspocus in-band

@@ -14,10 +14,8 @@ import (
 	"github.com/reearth/ygo/crdt"
 )
 
-// Tests of ResidentAdapter: every load, store and compaction names the
-// document of the room instance its data belongs to. Each test compares the
-// whole sequence of calls, written "store A" for a store naming the first
-// instance loaded, "store B" for the second.
+// Each test compares the whole sequence of ResidentAdapter calls: "store A" names
+// the first instance loaded, "store B" the second.
 
 const (
 	residentWindow  = 50 * time.Millisecond

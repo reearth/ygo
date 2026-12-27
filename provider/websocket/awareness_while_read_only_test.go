@@ -16,11 +16,8 @@ import (
 	ygws "github.com/reearth/ygo/provider/websocket"
 )
 
-// sendMarker sends a BroadcastStateless (tag 6) frame carrying text, which
-// the server relays to the room's other peers as a Stateless (tag 5) frame.
-// The server handles one connection's frames in order, so a marker that
-// reaches another peer first shows that nothing its sender sent before it
-// was relayed.
+// sendMarker sends a BroadcastStateless frame carrying text; frames are handled
+// in order, so its arrival shows nothing earlier from conn was relayed.
 func sendMarker(t *testing.T, conn *gws.Conn, text string) {
 	t.Helper()
 	enc := encoding.NewEncoder()
@@ -50,13 +47,8 @@ func nextAwarenessStates(t *testing.T, conn *gws.Conn) map[uint64]awareness.Clie
 	return received.GetStates()
 }
 
-// Two read-only peers of one room, as two viewers. With
-// ConnectionConfig.AwarenessWhileReadOnly, each viewer's awareness is applied
-// and relayed as a read-write peer's is: it comes back to the viewer, reaches
-// the other viewer and the room, and its removal reaches the other viewer when
-// the viewer leaves; the viewer's document update is still dropped and
-// relayed to nobody. Without it, the awareness gets the empty response and
-// reaches nobody, as before.
+// Two viewers see each other's awareness, and its removal on leave, only with
+// AwarenessWhileReadOnly; their document updates are always dropped.
 func TestInteg_AwarenessWhileReadOnly_PlainFraming(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
