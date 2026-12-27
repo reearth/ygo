@@ -79,7 +79,8 @@ apply.
 
 **A user who left could stay visible on other servers of a cluster.** With
 `RoomIdleTimeout` 0, when the last peer of a room on one server left, the others
-were not told. They now are.
+were not told. They now are. A peer's presence is now removed before the last-peer
+flush and `OnLastPeer`, so that hook no longer sees it.
 
 **A connection made read-only by a token left its cursor behind.** Its presence is
 now removed, unless the token's config sets `AwarenessWhileReadOnly`.

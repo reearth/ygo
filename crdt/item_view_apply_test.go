@@ -3,6 +3,7 @@ package crdt
 import (
 	"fmt"
 	"math/rand"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -343,4 +344,44 @@ func TestUnit_Doc_IndexOf_MatchesReads(t *testing.T) {
 		}
 	}
 	require.Positive(t, checks)
+}
+
+// Cutting between, inside and around surrogate pairs gives the pieces repeated
+// splitUTF16 calls give.
+func TestUnit_SplitStringAt(t *testing.T) {
+	const s = "a😀b😀😀cé"
+	n := uint64(utf16Len(s))
+	for mask := 0; mask < 1<<(n-1); mask++ {
+		cuts := []uint64{10}
+		var want []string
+		rest, start := s, uint64(0)
+		for c := uint64(1); c < n; c++ {
+			if mask&(1<<(c-1)) != 0 {
+				var left string
+				left, rest = splitUTF16(rest, int(c-start))
+				want, start, cuts = append(want, left), c, append(cuts, 10+c)
+			}
+		}
+		require.Equal(t, append(want, rest), splitStringAt(s, append(cuts, 10+n)), "cuts %v", cuts)
+	}
+}
+
+// Deleting half of every emoji must not make each view keep the rest of the
+// string alive.
+func TestUnit_ItemsFromUpdateV1_SurrogateCutsStaySmall(t *testing.T) {
+	const n = 4000
+	cuts := make([]DeleteRange, 0, n)
+	for i := range uint64(n) {
+		cuts = append(cuts, DeleteRange{Clock: 2*i + 1, Len: 1})
+	}
+	u := rawUpdate([]rg{{1, 0, []rs{{root: "t", str: strings.Repeat("😀", n)}}}}, map[ClientID][]DeleteRange{1: cuts})
+	res := testing.Benchmark(func(b *testing.B) {
+		d := New()
+		for range b.N {
+			if _, _, err := d.ItemsFromUpdateV1(u); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	assert.Less(t, res.AllocedBytesPerOp(), int64(16<<20))
 }

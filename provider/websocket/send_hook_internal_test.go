@@ -2,7 +2,9 @@ package websocket
 
 import (
 	"context"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -169,5 +171,31 @@ func TestUnit_PassesHeld(t *testing.T) {
 	for k := PeerSendOther; k <= PeerSendAuth; k++ {
 		want := k == PeerSendAwareness || k == PeerSendPong || k == PeerSendAuth
 		assert.Equal(t, want, passesHeld(k), "kind %d", k)
+	}
+}
+
+// A wait that closes just as the writer looks at it still wakes the writer.
+func TestUnit_NextFrame_WaitClosingAsTheWriterLooks(t *testing.T) {
+	for i := range 30000 {
+		wait := make(chan struct{})
+		p := &peer{
+			writeCh: make(chan []byte, 4), heldKick: make(chan struct{}, 1),
+			held: []heldMessage{{frame: []byte{1}, wait: wait}},
+		}
+		got, start := make(chan struct{}), make(chan struct{})
+		go func() { <-start; p.nextFrame(); close(got) }()
+		go func() {
+			<-start
+			for range i % 60 {
+				runtime.KeepAlive(i)
+			}
+			close(wait)
+		}()
+		close(start)
+		select {
+		case <-got:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("iteration %d: frame never sent", i)
+		}
 	}
 }

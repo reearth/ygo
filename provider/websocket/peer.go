@@ -708,8 +708,9 @@ func (p *peer) handleDisconnect(ctx context.Context) {
 			close(p.left)
 		}
 
-		// Before any eviction below, which stops the relay lane.
-		p.removeOwnAwareness()
+		// Before any eviction below, which stops the relay lane. An embedder's
+		// observer runs in it and must not end the teardown by panicking.
+		p.server.safeHook("awareness observer", p.removeOwnAwareness)
 
 		// After close(p.left): a join hook may be inside a CloseRoom that waits
 		// for this peer to leave.
@@ -867,14 +868,14 @@ func (p *peer) handleDisconnect(ctx context.Context) {
 }
 
 // removeOwnAwareness removes from the room the presence of every client this
-// peer introduced and tells the room's peers.
+// peer introduced and tells the room's peers. The peer keeps a client whose
+// removal lost to a newer update, so that a later call removes it.
 func (p *peer) removeOwnAwareness() {
 	p.cidMu.Lock()
 	clientIDs := make([]uint64, 0, len(p.clientIDs))
 	for id := range p.clientIDs {
 		clientIDs = append(clientIDs, id)
 	}
-	clear(p.clientIDs)
 	p.cidMu.Unlock()
 	if len(clientIDs) == 0 {
 		return
@@ -886,6 +887,14 @@ func (p *peer) removeOwnAwareness() {
 	if err := p.room.awareness.ApplyUpdate(removalBytes, nil); err != nil {
 		p.server.log().Warn("apply removal awareness failed", "room", p.roomName, "err", err)
 	}
+	live := p.room.awareness.GetStates()
+	p.cidMu.Lock()
+	for _, id := range clientIDs {
+		if _, ok := live[id]; !ok {
+			delete(p.clientIDs, id)
+		}
+	}
+	p.cidMu.Unlock()
 	p.broadcastAwareness(removalBytes)
 }
 

@@ -103,8 +103,11 @@ func (s *Server) acksClock() ackClock {
 	return realAckClock{}
 }
 
-// storedAck reports whether answers wait for the store.
-func (s *Server) storedAck() bool { return s.StoredAck && s.persistence != nil }
+// storedAck reports whether answers wait for the store. Only Hocuspocus framing
+// has answers.
+func (s *Server) storedAck() bool {
+	return s.StoredAck && s.HocuspocusFraming && s.persistence != nil
+}
 
 // ackEvent reports e to OnAckEvent, if set.
 func (s *Server) ackEvent(room string, kind AckKind, waited time.Duration) {
@@ -129,7 +132,7 @@ func (p *peer) answer(flag bool, seq uint64, parked []byte) {
 	}
 	p.ackMu.Lock()
 	defer p.ackMu.Unlock()
-	if p.ackDone {
+	if p.ackDone || p.room.permanent.Load() {
 		return
 	}
 	e := ackEntry{flag: flag, seq: seq, at: s.acksClock().now()}
@@ -201,6 +204,10 @@ func (p *peer) resumeAcks() {
 // the store's delay, so no timer runs for it. ackMu is held.
 func (p *peer) drainAcksLocked() (blocked bool) {
 	s := p.server
+	if p.room.permanent.Load() {
+		p.dropAcksLocked() // the room is closing; its peers resend
+		return false
+	}
 	storedSeq := p.room.storedSeq.Load()
 	now := s.acksClock().now()
 	sent := 0

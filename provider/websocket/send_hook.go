@@ -40,8 +40,9 @@ const (
 type PeerSendInfo struct {
 	// Room is the room name the peer is connected to.
 	Room string
-	// Doc is the room's document, to tell room instances apart. The hook must
-	// not read or change it: a caller of BroadcastUpdate may hold its lock.
+	// Doc is the room's document. The hook itself must not read or change it,
+	// since a caller of BroadcastUpdate may hold its lock; a goroutine the hook
+	// starts may.
 	Doc *crdt.Doc
 	// Origin is the peer, as PeerUpdateInfo.Origin names it: the origin the
 	// peer's own updates apply with.
@@ -97,9 +98,11 @@ type PeerSendInfo struct {
 // as for a refused peer update: the message and every held one are dropped,
 // so a faulty hook never lets a message past it.
 //
-// To hold document content until it is stored, wait for the store to reach the
-// newest commit OnCommit has reported for the room when the hook runs: the
-// message does not say which commits it carries. Bound that wait, since a
+// To hold document content until it is stored, return a wait and, on another
+// goroutine, read info.Doc.CommitSeq, which covers whatever the message
+// carries, then close the wait once every commit up to that number is stored.
+// The last number OnCommit reported is not enough: a message can carry a commit
+// whose observers have not run yet. Bound that wait, since a
 // stalled store closes every peer whose queue fills, and set
 // PeerWriteQueueBytes, since a held message can be a room's full state. A
 // close reason sent as a message (an Auth denial) is dropped if held.
@@ -293,13 +296,9 @@ func (p *peer) nextFrame() ([]byte, bool) {
 		p.releaseReadyLocked()
 		var wait <-chan struct{}
 		if len(p.held) > 0 {
-			select {
-			case <-p.held[0].wait:
-				// Ready, waiting for room: writeCh is full, so the receive
-				// below returns.
-			default:
-				wait = p.held[0].wait
-			}
+			// Even when releaseReadyLocked just saw it open: it may close before
+			// the select below.
+			wait = p.held[0].wait
 		}
 		p.wmu.Unlock()
 		select {

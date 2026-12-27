@@ -1,6 +1,7 @@
 package websocket
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -102,7 +103,14 @@ func internalAckServer(t *testing.T, a PersistenceAdapter, configure func(*Serve
 		configure(s)
 	}
 	ts := httptest.NewServer(s)
-	t.Cleanup(ts.Close)
+	t.Cleanup(func() {
+		// Stops the sweeper and any retry; a store the test left failing or
+		// blocked ends it at the deadline.
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		_ = s.Shutdown(ctx)
+		ts.Close()
+	})
 	return s, "ws" + strings.TrimPrefix(ts.URL, "http") + "/r"
 }
 
@@ -303,6 +311,9 @@ func TestUnit_StoredAck_TimeBoundOnTheQueueClock(t *testing.T) {
 	internalSendUpdate(t, conn, soleUpdate(1))
 	require.Eventually(t, func() bool { return s.PendingAcks() == 1 }, 2*time.Second, 5*time.Millisecond)
 
+	_, p := onlyPeer(t, s)
+	p.ackMu.Lock()   // the answer counts as pending before its timer is armed
+	p.ackMu.Unlock() //nolint:staticcheck // empty on purpose
 	clock.advance(30*time.Second - time.Millisecond)
 	assert.Equal(t, 0, readClose(conn, 200*time.Millisecond), "closed before MaxAckDelay")
 	clock.advance(time.Millisecond)
@@ -369,7 +380,7 @@ func TestUnit_Server_RetainedRetryDefaults(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			s := NewServerWithPersistence(&recordAdapter{})
-			s.StoredAck = c.storedAck
+			s.StoredAck, s.HocuspocusFraming = c.storedAck, true
 			s.RetainedRetryFirst, s.RetainedRetryMax = c.first, c.max
 			on, first, maxWait := s.retainedRetry()
 			assert.Equal(t, c.on, on)
@@ -387,4 +398,43 @@ func TestUnit_AckKind_String(t *testing.T) {
 	} {
 		assert.Equal(t, want, k.String())
 	}
+}
+
+// Due answers waiting for room in the write queue are not the store's delay:
+// MaxAckDelay does not close their peer, and they go out as it drains.
+func TestUnit_StoredAck_DelayDoesNotCountQueueRoom(t *testing.T) {
+	clock := newFakeAckClock()
+	s := NewServerWithPersistence(&recordAdapter{})
+	s.StoredAck, s.HocuspocusFraming = true, true
+	s.MaxAckDelay, s.ackClock = 30*time.Second, clock
+	p := &peer{server: s, room: &room{doc: crdt.New()}, hocuspocusFraming: true, writeCh: make(chan []byte, 2)}
+	p.answer(true, 0, nil)
+	p.answer(true, 0, nil)
+	require.Len(t, p.writeCh, 1, "answers take half the queue")
+	require.Equal(t, 1, s.PendingAcks())
+	require.Nil(t, p.ackTimerStop, "no deadline runs while blocked")
+	clock.advance(time.Minute)
+	p.ackDeadline()
+	require.False(t, p.ackDone, "closed for its own write queue")
+	<-p.writeCh
+	p.resumeAcks()
+	assert.Len(t, p.writeCh, 1)
+	assert.Zero(t, s.PendingAcks())
+}
+
+// Once a store has failed permanently no answer is sent, even one whose commit
+// was stored before.
+func TestUnit_StoredAck_NoAnswerAfterAPermanentFailure(t *testing.T) {
+	s := NewServerWithPersistence(&recordAdapter{})
+	s.StoredAck, s.HocuspocusFraming = true, true
+	p := &peer{server: s, room: &room{doc: crdt.New()}, hocuspocusFraming: true, writeCh: make(chan []byte, 2)}
+	p.answer(true, 0, nil)
+	p.answer(true, 0, nil)
+	require.Len(t, p.writeCh, 1)
+	p.room.permanent.Store(true)
+	<-p.writeCh
+	p.resumeAcks()
+	p.answer(true, 0, nil)
+	assert.Empty(t, p.writeCh)
+	assert.Zero(t, s.PendingAcks())
 }

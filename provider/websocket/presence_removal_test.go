@@ -1,8 +1,10 @@
 package websocket_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +24,12 @@ import (
 func presenceAuthorize(r *http.Request) (ygws.ConnectionConfig, bool) {
 	ro := r.Header.Get("X-Read-Only") == "1"
 	return ygws.ConnectionConfig{ReadOnly: ro, AwarenessWhileReadOnly: true}, true
+}
+
+func shutdownNow(srv *ygws.Server) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
 }
 
 func rawSend(t *testing.T, c *gws.Conn, f func(e *encoding.Encoder)) {
@@ -67,6 +75,7 @@ func TestInteg_TokenWithoutAwareness_RemovesPresence(t *testing.T) {
 			}
 			ts := httptest.NewServer(srv)
 			defer ts.Close()
+			defer shutdownNow(srv)
 			keeper := dial(t, ts, "room")
 			drainHandshake(t, keeper, crdt.New())
 			c := dial(t, ts, "room")
@@ -89,6 +98,7 @@ func TestInteg_AwarenessWhileReadOnly_DocumentStaysUnwritable(t *testing.T) {
 	srv.Authorize = presenceAuthorize
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
+	defer shutdownNow(srv)
 	v := dialReadOnly(t, ts, "room", true)
 	drainHandshake(t, v, crdt.New())
 	other := dialReadOnly(t, ts, "room", false)
@@ -111,6 +121,7 @@ func TestInteg_AwarenessWhileReadOnly_CapsAndOwnership(t *testing.T) {
 	srv.Authorize = presenceAuthorize
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
+	defer shutdownNow(srv)
 	ed := dialReadOnly(t, ts, "room", false)
 	drainHandshake(t, ed, crdt.New())
 	v := dialReadOnly(t, ts, "room", true)
@@ -168,6 +179,8 @@ func TestInteg_ClusterPresenceRemovedOnLeave(t *testing.T) {
 			tsA, tsB := httptest.NewServer(a), httptest.NewServer(b)
 			defer tsA.Close()
 			defer tsB.Close()
+			defer shutdownNow(a)
+			defer shutdownNow(b)
 			if !tc.last {
 				k := dialReadOnly(t, tsA, "room", false)
 				drainHandshake(t, k, crdt.New())
@@ -182,4 +195,30 @@ func TestInteg_ClusterPresenceRemovedOnLeave(t *testing.T) {
 			assert.Eventually(t, func() bool { return !hasClient(b, "room", 42) }, time.Second, 10*time.Millisecond, "node B must drop it")
 		})
 	}
+}
+
+// An embedder's awareness observer that panics as a peer leaves does not stop
+// the rest of the peer's teardown.
+func TestInteg_AwarenessObserverPanicOnLeave(t *testing.T) {
+	srv := ygws.NewServer()
+	srv.MaxConnections = 1
+	var last atomic.Int32
+	srv.OnLastPeer = func(context.Context, string) { last.Add(1) }
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	defer shutdownNow(srv)
+	c := dial(t, ts, "room")
+	drainHandshake(t, c, crdt.New())
+	aw, ok := srv.GetAwareness("room")
+	require.True(t, ok)
+	aw.OnChange(func(ev awareness.ChangeEvent) {
+		if len(ev.Removed) > 0 {
+			panic("embedder observer")
+		}
+	})
+	sendAwareness(t, c, awEntries(1, `{"u":1}`, 7777))
+	require.Eventually(t, func() bool { return hasClient(srv, "room", 7777) }, 2*time.Second, 5*time.Millisecond)
+	_ = c.Close()
+	require.Eventually(t, func() bool { return last.Load() == 1 && srv.GetDoc("room") == nil }, 2*time.Second, 5*time.Millisecond)
+	dial(t, ts, "other") // its connection slot was released
 }

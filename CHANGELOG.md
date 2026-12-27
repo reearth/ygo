@@ -76,7 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`provider/websocket`: the presence of a node's last peer no longer stays on
   the other nodes.** The room was evicted, and its relay subscription dropped,
   before the removal was published, so with `RoomIdleTimeout` 0 the other nodes
-  kept showing that peer.
+  kept showing that peer. The presence is now removed first when a peer leaves,
+  so `OnLastPeer` no longer sees it.
 - **`provider/websocket`: a token that makes a connection read-only removes the
   presence it had published.** The peer could no longer update or remove it, so it
   stayed frozen until the peer disconnected.

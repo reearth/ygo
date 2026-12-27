@@ -214,7 +214,14 @@ func saServe(t *testing.T, st ygws.PersistenceAdapter, configure func(*ygws.Serv
 		configure(srv)
 	}
 	ts := httptest.NewServer(srv)
-	t.Cleanup(ts.Close)
+	t.Cleanup(func() {
+		// Stops the sweeper and any retry; a store the test left failing or
+		// blocked ends it at the deadline.
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		ts.Close()
+	})
 	return srv, "ws" + strings.TrimPrefix(ts.URL, "http") + "/r"
 }
 
@@ -654,7 +661,7 @@ func TestInteg_StoredAck_ShutdownRetriesTheFinalStore(t *testing.T) {
 	})
 	a := saDial(t, url, false)
 	a.sendUpdate(t, u1)
-	time.Sleep(100 * time.Millisecond)
+	saWait(t, "the update applied", 2*time.Second, func() bool { return srv.PendingAcks() == 1 })
 	st.mu.Lock()
 	st.failNext = 2
 	st.mu.Unlock()
@@ -667,12 +674,13 @@ func TestInteg_StoredAck_ShutdownRetriesTheFinalStore(t *testing.T) {
 }
 
 // Under StoredAck a load whose OnLoadDocument changed the document fails:
-// nothing would store what the hook wrote.
+// nothing would store what the hook wrote. Without Hocuspocus framing StoredAck
+// is ignored.
 func TestInteg_StoredAck_LoadHookThatWritesFailsTheLoad(t *testing.T) {
-	for _, storedAck := range []bool{true, false} {
-		t.Run(fmt.Sprintf("storedAck=%v", storedAck), func(t *testing.T) {
+	for _, tc := range []struct{ storedAck, framing bool }{{true, true}, {false, true}, {true, false}} {
+		t.Run(fmt.Sprintf("storedAck=%v framing=%v", tc.storedAck, tc.framing), func(t *testing.T) {
 			_, url := saServe(t, newSAStore(), func(s *ygws.Server) {
-				s.StoredAck = storedAck
+				s.StoredAck, s.HocuspocusFraming = tc.storedAck, tc.framing
 				s.OnLoadDocument = func(_ context.Context, _ string, doc *crdt.Doc) error {
 					m := doc.GetMap("m")
 					doc.Transact(func(txn *crdt.Transaction) { m.Set(txn, "seed", "v") })
@@ -683,7 +691,7 @@ func TestInteg_StoredAck_LoadHookThatWritesFailsTheLoad(t *testing.T) {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			if storedAck {
+			if tc.storedAck && tc.framing {
 				require.Error(t, err)
 				assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
 				return
@@ -918,6 +926,7 @@ func TestInteg_StoredAck_ShutdownWithAnswersWaiting(t *testing.T) {
 		clients[i].sendUpdate(t, ups[i])
 	}
 	saWait(t, "the store", 2*time.Second, func() bool { c, _ := st.stats(); return c > 0 })
+	saWait(t, "every update applied", 2*time.Second, func() bool { return srv.PendingAcks() == len(clients) })
 	done := make(chan error, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

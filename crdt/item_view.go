@@ -1,5 +1,7 @@
 package crdt
 
+import "unicode/utf8"
+
 // ItemView is a read-only copy of an item. ID and Length describe the item as
 // stored when the view was taken; splits, merges and GC can change them later.
 // Values inside Content are shared and must not be mutated.
@@ -159,7 +161,10 @@ func splitAtDeletes(item *Item, base ItemView, ranges []DeleteRange, ri int) ([]
 	out := make([]ItemView, 0, len(cuts)-1)
 	rem := base.Content.Copy()
 	var vals []any
+	var strs []string
 	switch c := rem.(type) {
+	case *ContentString:
+		strs = splitStringAt(c.Str, cuts)
 	case *ContentAny:
 		vals = c.Vals
 	case *ContentJSON:
@@ -178,7 +183,9 @@ func splitAtDeletes(item *Item, base ItemView, ranges []DeleteRange, ri int) ([]
 		if i > 0 {
 			piece.Origin = &ID{Client: item.ID.Client, Clock: cuts[i] - 1}
 		}
-		if vals != nil {
+		if strs != nil {
+			piece.Content = NewContentString(strs[i])
+		} else if vals != nil {
 			lo := int(cuts[i] - start)
 			hi := lo + int(piece.Length)
 			switch rem.(type) {
@@ -197,6 +204,31 @@ func splitAtDeletes(item *Item, base ItemView, ranges []DeleteRange, ri int) ([]
 		out = append(out, piece)
 	}
 	return out, ri
+}
+
+// splitStringAt cuts s at each clock in cuts, whose first and last are its start
+// and end, in UTF-16 units. A cut inside a surrogate pair puts U+FFFD on both
+// sides, as splitUTF16 does, but copies only that piece, never the rest of s.
+func splitStringAt(s string, cuts []uint64) []string {
+	out := make([]string, 0, len(cuts)-1)
+	next, from, prefix := 1, 0, ""
+	pos := cuts[0]
+	for i, r := range s {
+		if next < len(cuts)-1 && pos == cuts[next] {
+			out = append(out, prefix+s[from:i])
+			next, from, prefix = next+1, i, ""
+		}
+		if r <= 0xFFFF {
+			pos++
+			continue
+		}
+		if next < len(cuts)-1 && pos+1 == cuts[next] {
+			out = append(out, prefix+s[from:i]+replacementChar)
+			next, from, prefix = next+1, i+utf8.RuneLen(r), replacementChar
+		}
+		pos += 2
+	}
+	return append(out, prefix+s[from:])
 }
 
 // parentSource follows item's origin chain to the item that carries its parent:

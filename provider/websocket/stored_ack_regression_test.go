@@ -2,6 +2,7 @@ package websocket_test
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -87,8 +88,9 @@ func TestInteg_StoredAck_ParkedHeadQueuedAfterItsStore(t *testing.T) {
 	require.True(t, st.heldBy(t, time.Now(), second))
 	time.Sleep(200 * time.Millisecond)
 	close(hold)
-	_, ok = a.next(3 * time.Second)
+	e, ok = a.next(3 * time.Second)
 	require.True(t, ok, "stored update never answered; pending=%d", srv.PendingAcks())
+	require.Equal(t, 1, e.status)
 }
 
 // Defaults for the ack bounds: an outage outlasting one write queue.
@@ -176,4 +178,48 @@ func TestInteg_Shutdown_StoresACommitBehindASlowObserver(t *testing.T) {
 	<-done
 	require.NoError(t, err)
 	require.Equal(t, 1, n, "rows stored when Shutdown returned nil")
+}
+
+// With the smallest queues and budgets, and with answers held, every answer
+// still goes out.
+func TestInteg_StoredAck_SmallQueuesNeverStrand(t *testing.T) {
+	t.Parallel()
+	for _, size := range []int{1, 4} {
+		for _, budget := range []int64{0, 5} {
+			for _, hold := range []bool{false, true} {
+				t.Run(fmt.Sprintf("size%d_budget%d_hold%v", size, budget, hold), func(t *testing.T) {
+					t.Parallel()
+					st := newSAStore()
+					st.failAll.Store(true)
+					srv, url := saServe(t, st, func(s *ygws.Server) {
+						s.MaxPendingAcks, s.MaxAckDelay = 0, 0
+						s.PeerWriteQueueSize, s.PeerWriteQueueBytes = size, budget
+						if hold {
+							s.OnPeerSend = func(i ygws.PeerSendInfo) <-chan struct{} {
+								if i.Kind != ygws.PeerSendSyncStatus {
+									return nil
+								}
+								c := make(chan struct{})
+								time.AfterFunc(200*time.Microsecond, func() { close(c) })
+								return c
+							}
+						}
+					})
+					a := saDial(t, url, false)
+					time.Sleep(50 * time.Millisecond) // the connect frames leave the queue
+					const n = 200
+					for _, u := range saChain(3, n) {
+						a.sendUpdate(t, u)
+					}
+					saWait(t, "queued", 10*time.Second, func() bool { return srv.PendingAcks() == n })
+					st.failAll.Store(false)
+					for got := range n {
+						e, ok := a.next(5 * time.Second)
+						require.True(t, ok, "stranded after %d", got)
+						require.Equal(t, 1, e.status, "code %d after %d", e.code, got)
+					}
+				})
+			}
+		}
+	}
 }
