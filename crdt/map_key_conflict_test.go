@@ -394,3 +394,45 @@ func TestUnit_Item_KeysStaySeparateUnderConcurrentEdits(t *testing.T) {
 		}
 	}
 }
+
+// A client ID used by two sessions can link another type's items into a key's
+// list. Collecting that key's map must not collect them.
+func TestUnit_RunGC_KeepsItemsOfAnotherTypeLinkedByAReusedClientID(t *testing.T) {
+	enc := func(d *Doc) []byte { return EncodeStateAsUpdateV1(d, nil) }
+
+	host := New(WithClientID(1))
+	hostMap := host.GetMap("m")
+	host.Transact(func(txn *Transaction) { hostMap.Set(txn, "n", NewMapPrelim()) })
+
+	first := New(WithClientID(5))
+	text := first.GetText("t")
+	first.Transact(func(txn *Transaction) { text.Insert(txn, 0, "ab", nil) })
+
+	second := New(WithClientID(5))
+	require.NoError(t, ApplyUpdateV1(second, enc(host), nil))
+	v, ok := second.GetMap("m").Get("n")
+	require.True(t, ok)
+	nested := v.(*YMap)
+	key := "k"
+	second.Transact(func(txn *Transaction) {
+		item := &Item{
+			ID:        ID{Client: 5, Clock: 0},
+			Parent:    &nested.abstractType,
+			ParentSub: &key,
+			Content:   NewContentString("xyz"),
+		}
+		item.integrate(txn, 0)
+	})
+
+	doc := New(WithClientID(9))
+	m, got := doc.GetMap("m"), doc.GetText("t")
+	for _, u := range [][]byte{enc(host), enc(first), enc(second)} {
+		require.NoError(t, ApplyUpdateV1(doc, u, nil))
+	}
+	before := got.ToString()
+	require.NotEmpty(t, before)
+
+	doc.Transact(func(txn *Transaction) { m.Delete(txn, "n") })
+	RunGC(doc)
+	require.Equal(t, before, got.ToString())
+}
