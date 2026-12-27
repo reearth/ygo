@@ -32,9 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   They added to `YText.Len` and shifted positions, and text inserted next to one
   was lost on other peers.
 - **`crdt`: less text is lost when two sessions use the same client ID.** If
-  one of them typed text at clocks that the other used for a map key, part of the
-  text could be stored under the map, so it did not show. Client IDs must still be
-  unique per session.
+  the start of an insert used clocks that the other session had used for a map
+  key, the rest of the insert could be stored under the map, so it did not show.
+  Other edits can still be lost, so client IDs must be unique per session.
 - **`crdt`: appending items one at a time inside one `Transact` is no longer
   quadratic (#476).** A `YText.Insert`, `YArray.Insert` or `YArray.Push` at the
   end walked back over every item the transaction had already added, because none

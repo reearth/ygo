@@ -441,9 +441,6 @@ func gcTypeItems(root *abstractType, contents *gcContents) {
 		t := types[len(types)-1]
 		types = types[:len(types)-1]
 		t.eachItem(func(item *Item) {
-			if item.Parent != t {
-				return // linked here by a client ID that two sessions used
-			}
 			if ct, ok := item.Content.(*ContentType); ok && ct.Type != nil {
 				types = append(types, ct.Type)
 			}

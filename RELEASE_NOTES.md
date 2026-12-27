@@ -39,11 +39,11 @@ still loads as a value of that attribute.
 
 ### Two sessions with one client ID
 
-**Less text is lost when two sessions use the same client ID by mistake.** If one
-of them typed text at clocks that the other used for a map key, part of the text
-could be stored under the map, so it did not show. It now stays in the text. Give
-each session its own client ID all the same: two sessions that share one can still
-overwrite each other's edits, and peers can still end up different.
+**Less text is lost when two sessions use the same client ID by mistake.** If the
+start of an insert used clocks that the other session had used for a map key, the
+rest of the insert could be stored under the map, so it did not show. The rest now
+stays in the text. Give each session its own client ID all the same: other edits of
+two sessions that share one can still be lost, and peers can still end up different.
 
 ### Appends in one transaction
 

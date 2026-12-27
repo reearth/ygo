@@ -394,8 +394,8 @@ func TestUnit_Item_KeysStaySeparateUnderConcurrentEdits(t *testing.T) {
 	}
 }
 
-// A client ID used by two sessions can link another type's items into a key's
-// list, and collecting that key's map must not collect them.
+// A split key item whose client ID another session used for text must not be
+// linked to that text, or collecting the key's map collects the text too.
 func TestUnit_RunGC_KeepsItemsOfAnotherTypeLinkedByAReusedClientID(t *testing.T) {
 	enc := func(d *Doc) []byte { return EncodeStateAsUpdateV1(d, nil) }
 
