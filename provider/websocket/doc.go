@@ -28,7 +28,8 @@
 // Set Server.OnTokenAuth to validate the token carried in an Auth message:
 // a nil error accepts the connection (replying Authenticated with a
 // "read-write" or "readonly" scope, per the returned ConnectionConfig, which
-// replaces the one Server.Authorize set, both its ReadOnly and its Identity);
+// replaces the one Server.Authorize set: its ReadOnly, its
+// AwarenessWhileReadOnly and its Identity);
 // a non-nil error replies PermissionDenied and closes the connection with the
 // Hocuspocus 4401 code. Set Server.OnTokenAuthContext instead when the hook
 // needs the connection's request context: with a key the embedder puts on it,
