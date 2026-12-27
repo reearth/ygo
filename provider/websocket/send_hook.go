@@ -90,7 +90,7 @@ type PeerSendInfo struct {
 //
 // The hook runs with the peer's write lock held, on whichever goroutine
 // queues the message: a peer's read loop, the caller of Server.Apply,
-// Server.BroadcastUpdate or Server.Inject. It must return at once and must
+// Server.BroadcastUpdate or Server.Inject, a room's persistence worker. It must return at once and must
 // not call into the server: a send to the same peer deadlocks. Locks it takes
 // must never be held across a call into the server. A hook that panics is
 // recovered and logged, and the peer is closed with 4205 "Reset Connection",
@@ -103,6 +103,9 @@ type PeerSendInfo struct {
 // stalled store closes every peer whose queue fills, and set
 // PeerWriteQueueBytes, since a held message can be a room's full state. A
 // close reason sent as a message (an Auth denial) is dropped if held.
+//
+// With StoredAck a SyncStatus is offered only once it is due, and counts as
+// sent (AckReleased) from then on, so return nil for PeerSendSyncStatus.
 type PeerSendHook func(info PeerSendInfo) (wait <-chan struct{})
 
 // heldMessage is one message Server.OnPeerSend held for a peer, queued once

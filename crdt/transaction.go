@@ -80,6 +80,10 @@ type Transaction struct {
 	// landed, when set, receives ApplyUpdateV1Landed's update of what this
 	// failed apply integrated, encoded after the GC as OnUpdate's update is.
 	landed *[]byte
+	// seqOut, when set, receives at commit, under the document lock, the
+	// commit's sequence number when the transaction changes the document, and
+	// otherwise the number of the last commit before it (ApplyUpdateV1Seq).
+	seqOut *uint64
 	// deletedFormats holds, per client and sorted, the clocks of the format
 	// markers this remote transaction deleted, recorded for the format
 	// cleanup before the GC.
