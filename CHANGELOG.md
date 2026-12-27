@@ -5,7 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.65.1] — 2026-12-22
+## [1.66.0] — 2026-12-27
+
+### Added
+
+- **`provider/websocket`: `Server.CancelRoomCloseWaits`** lets
+  `CloseRoomContext` and `CloseRoomWithinContext` stop waiting for peers,
+  persistence and cleanup when their context ends. Off by default. `Shutdown`
+  waits for the cleanup of rooms such a call removed. By @sjawhar (#477).
 
 ### Fixed
 
@@ -14,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   quadratic when the map had an `Observe` callback, or when another client had
   overwritten the same keys concurrently. The items of each key are now in a list
   of their own, as in Yjs, so `YMapEvent.Keys`, the conflict scan and undo only
-  visit that key.
+  visit that key. By @state303 (#474), as are the next three.
 - **`crdt`: concurrent map writes no longer spend `ApplyOptions.MaxIntegrateScan`
   on unrelated keys (#473).** A valid update that overwrote many contested keys
   of a large map could be refused with `ErrIntegrateScanBudget`.
@@ -25,23 +32,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   They added to `YText.Len` and shifted positions, and text inserted next to one
   was lost on other peers.
 - **`crdt`: appending items one at a time inside one `Transact` is no longer
-  quadratic.** A `YText.Insert`, `YArray.Insert` or `YArray.Push` at the end
-  walked back over every item the transaction had already added, because none of
-  them merge until it commits. 20,000 one-character inserts took 1.8 s and now
+  quadratic (#476).** A `YText.Insert`, `YArray.Insert` or `YArray.Push` at the
+  end walked back over every item the transaction had already added, because none
+  of them merge until it commits. 20,000 one-character inserts took 1.8 s and now
   take about 5 ms. The document and its encoded updates are unchanged.
-## [1.66.0] — 2026-12-25
-
-### Added
-
-- **`provider/websocket`: `Server.CancelRoomCloseWaits`** lets context-aware
-  room closes stop waiting for peers, persistence, and finalization.
-  `Shutdown` waits for removed rooms to finish finalizing when enabled.
-
-### Fixed
-
-- **`provider/websocket`:** `BroadcastUpdate` stops waiting for a room to load
-  when its context ends. Room teardown releases only its own relay resources,
-  even if the room was replaced and the relay was reattached.
+- **`provider/websocket`: `BroadcastUpdate` stops waiting for a room to load
+  when its context ends**, without cancelling the load. By @sjawhar (#477), as
+  is the next.
+- **`provider/websocket`: a force close while a peer is joining no longer calls
+  the relay's `RoomDeactivated` before that room's `RoomActivated`**, which could
+  leave the relay subscribed to a closed room. A room's teardown now releases
+  only what that room activated, even if the room was replaced or the relay
+  reattached.
 
 ## [1.65.0] — 2026-12-21
 

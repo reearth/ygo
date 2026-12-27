@@ -1,7 +1,21 @@
-## v1.65.1
+## v1.66.0
 
-**Who is affected: `crdt` users and servers with large `YMap`s, XML undo, or
-attributes on a `Y.Text`.** No wire format or API change.
+**Who is affected:**
+
+- `crdt` users and servers with large `YMap`s, XML undo, or attributes on a
+  `Y.Text`.
+- Anyone who adds many items to a `YText` or `YArray` with separate calls inside
+  one `Transact`, such as an importer.
+- `provider/websocket` servers that close rooms, call `BroadcastUpdate`, or use a
+  cluster relay.
+
+No wire format change. One new field, `Server.CancelRoomCloseWaits`, off by
+default. `YText.Len` now gives a smaller, correct value for a text on which Yjs
+set attributes.
+
+### Maps, XML and text attributes
+
+By @state303 (#474).
 
 **Overwriting many keys of a large map no longer takes seconds.** Applying such
 an update was quadratic when the map had an `Observe` callback, or when another
@@ -19,9 +33,11 @@ inserted right after an attribute that Yjs set on a `Y.Text`. Other peers read
 such a child or text as a value of that attribute and did not show it. Text
 attributes also counted in `YText.Len`. The values of each key or attribute are
 now in a list of their own, as in Yjs.
-**Who is affected: anyone who adds many items to a `YText` or `YArray` with
-separate calls inside one `Transact`,** such as an importer that inserts one
-line or one element at a time. No API, wire format or behaviour change.
+
+An XML child or text that v1.65.0 or older already saved next to an attribute
+still loads as a value of that attribute.
+
+### Appends in one transaction
 
 **Large imports in one transaction now take linear time.** Each insert at the
 end walked back over everything the transaction had already added, so doubling
@@ -38,20 +54,27 @@ M4 Max:
 
 A single insert of the whole content, or one transaction per insert, was not
 affected and costs what it did.
-## v1.66.0
 
-**Who is affected: `provider/websocket` servers.** No wire format change.
+### Closing rooms
 
-Set `Server.CancelRoomCloseWaits` before serving to let `CloseRoomContext`
-and `CloseRoomWithinContext` stop waiting for peers, persistence, or cleanup
-when their context ends. A close that detects cancellation before removal
-does not remove the room or reopen peers it has already disconnected.
-After removal, the old room finishes cleanup without retiring the replacement's
-relay. `Shutdown` waits for that cleanup until its own context ends. The
-option is off by default.
+By @sjawhar (#477).
 
-`BroadcastUpdate` also honors its context while waiting for a room to load,
-without cancelling the load itself.
+**A room close can stop waiting when its context ends.** Set
+`Server.CancelRoomCloseWaits` before serving to let `CloseRoomContext` and
+`CloseRoomWithinContext` stop waiting for peers, persistence or cleanup. A close
+cancelled before it removes the room leaves the room in place, but does not
+reopen peers it has already disconnected. After removal, cleanup continues in
+the background, and `Shutdown` waits for it until its own context ends. A
+context error does not say whether the room was removed, and a later
+`ErrRoomNotFound` does not mean its last writes are stored; `OnUnloadDocument`
+reports the end.
+
+**`BroadcastUpdate` honors its context while a room loads**, without cancelling
+the load.
+
+**A relay no longer stays subscribed to a closed room.** A force close while a
+peer was joining could tell the relay to drop the room before telling it to
+start, and the late start was then never undone.
 
 ## v1.65.0
 

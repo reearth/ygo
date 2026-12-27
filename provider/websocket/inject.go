@@ -537,6 +537,10 @@ func (s *Server) CloseRoom(name string, force bool) error {
 // from removing the room, but does not reopen peers already disconnected.
 // After removal, only the removed room is finalized, even if the call returns
 // ctx.Err().
+//
+// A ctx.Err() result does not say whether the room was removed. A later
+// ErrRoomNotFound says only that it is no longer resident: its last writes and
+// its unload hook may still be running. OnUnloadDocument reports the end.
 func (s *Server) CloseRoomContext(ctx context.Context, name string, force bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
