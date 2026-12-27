@@ -718,14 +718,10 @@ type room struct {
 	// room, so the fallback must provide that serialisation itself.
 	persistFallbackMu sync.Mutex
 
-	// flushReq requests an on-demand durable flush of the pending batch without
-	// stopping the worker. The worker drains persistCh, flushes with a
-	// background ctx, and reports the result on the sent ack channel: true only
-	// if the batch was fully persisted, false if any store failed (the batch is
-	// then retained for a later retry). The ack is a real durability barrier —
-	// teardown gates eviction on a true result. Callers MUST use a buffered ack
-	// (cap 1) so the worker's send never blocks. nil when no PersistenceAdapter
-	// is configured.
+	// flushReq asks the worker to attempt buffered writes without stopping.
+	// A true acknowledgement means all writes covered by the flush succeeded.
+	// The acknowledgement channel must have a buffer of one so the worker can
+	// reply even if the caller stops waiting. Nil without a persistence adapter.
 	flushReq chan chan bool
 
 	// relayUnsub holds the doc.OnUpdate / awareness.OnChange unsubscribe
@@ -751,15 +747,10 @@ type room struct {
 	// room's mu, set once by registerRelayObservers alongside relayUnsub.
 	relayLane *relayRoomLane
 
-	// relaySentinel is the echo-guard origin THIS room's observers compare
-	// against, remembered because Sink.Inject must stamp its updates with
-	// the same one. Inject can capture a sentinel and then block loading the
-	// room, and the attach it came from may be rolled back and replaced
-	// while it waits; stamping that stale sentinel would leave the new
-	// attach's observers unable to recognise the update as an echo, and
-	// publish a remote change straight back out. Guarded by the room's mu,
-	// set by registerRelayObservers alongside relayUnsub.
-	relaySentinel any
+	// relayState owns this room's relay observers and activation, including the
+	// echo sentinel they use. Both fields are guarded by mu.
+	relayState     *relayState
+	relayActivated bool // activation issued or queued in relayState.pending
 
 	// idleSince records when this room last went empty while
 	// Server.RoomIdleTimeout > 0 (#183). Zero value means "not idle" — either
@@ -948,6 +939,10 @@ type Server struct {
 	// reaps releaseInflightAsync starts; Shutdown joins it.
 	serving inFlight
 
+	// Explicit closes register here under rmu when they remove a room.
+	// Shutdown closes shutdownCh before taking rmu to snapshot these finalizers.
+	roomCloseDones map[*room]chan struct{}
+
 	// AuthFunc, if non-nil, is called before upgrading each incoming WebSocket
 	// connection. Return false to reject the connection; the server responds
 	// with 401 Unauthorized. Use this hook for token validation, session checks,
@@ -1093,11 +1088,9 @@ type Server struct {
 	// / public APIs.
 	OnLoadDocument func(ctx context.Context, room string, doc *crdt.Doc) error
 
-	// OnUnloadDocument, if non-nil, is called once per room immediately
-	// after the room has been evicted from the server's in-memory map.
-	// Fires from both handleDisconnect (last-peer-leaves) and CloseRoom.
-	// Use this to release per-room caches, flush metrics, or notify
-	// downstream systems that the doc is no longer hot. (#60)
+	// OnUnloadDocument, if non-nil, runs once for each evicted room instance
+	// after its persistence worker has stopped. A replacement with the same
+	// name may already be resident when this notification runs.
 	OnUnloadDocument func(ctx context.Context, room string)
 
 	// OnFirstPeer, if non-nil, fires when a room transitions from 0 to 1
@@ -1189,6 +1182,12 @@ type Server struct {
 	// synchronisation and must not be mutated while the server is handling
 	// connections.
 	SlowPeerPolicy SlowPeerPolicy
+
+	// CancelRoomCloseWaits lets CloseRoomContext and CloseRoomWithinContext
+	// stop waiting for peers, persistence, or finalization when their context
+	// ends. A removed room finishes finalizing and Shutdown waits for it,
+	// including its unload hook. The default is false. Set before serving.
+	CancelRoomCloseWaits bool
 
 	// RoomIdleTimeout, when > 0, switches room eviction from eager to lazy
 	// (#183): when the last peer leaves a room, the v1.37.0 durable
@@ -1610,6 +1609,11 @@ func NewServer() *Server {
 // connection started before Shutdown began and that waits on the relay
 // context, which Shutdown cancels only after this wait. A hook that calls
 // Shutdown waits for its own connection, so it must pass a ctx that expires.
+//
+// With CancelRoomCloseWaits, Shutdown also joins finalization of rooms
+// removed by explicit closes, including an unload hook or a RoomDeactivated
+// call already in progress. An unload hook that calls Shutdown waits for
+// itself, so it must pass a context that expires.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
 
@@ -1634,10 +1638,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// can still commit while connections close and their updates must reach a
 	// live room lane.
 
-	// Collect all active peers and persistence channels.
+	// Snapshot resident rooms and explicit closes that already removed theirs.
 	s.rmu.RLock()
 	var peers []*peer
-	var persistDones []chan struct{}
+	var roomDones []chan struct{}
+	for _, done := range s.roomCloseDones {
+		roomDones = append(roomDones, done)
+	}
 	for _, r := range s.rooms {
 		r.mu.Lock()
 		for p := range r.peers {
@@ -1661,7 +1668,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		select {
 		case <-r.ready:
 			if r.persistDone != nil {
-				persistDones = append(persistDones, r.persistDone)
+				roomDones = append(roomDones, r.persistDone)
 			}
 		default:
 		}
@@ -1681,19 +1688,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// started before can still hold this join until it returns or ctx expires.
 	s.serving.wait(ctx)
 
-	// Wait for all persistence goroutines to drain in-flight writes.
-	// Disconnect handlers (triggered by the connection closes above) signal
-	// persistence goroutines to stop as rooms become empty.
-	done := make(chan struct{})
-	go func() {
-		for _, ch := range persistDones {
-			<-ch
+	// Join the persistence workers and the finalizers of explicitly removed rooms.
+	for _, done := range roomDones {
+		if waitCloseSignal(ctx, done) != nil {
+			break
 		}
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
 	}
 
 	// Join the stranded writers, since a read loop can still commit while its
@@ -1878,15 +1877,8 @@ func (s *Server) getOrCreateRoomFor(ctx context.Context, name string, join bool)
 		// This goroutine owns the load. It runs with s.rmu released; other
 		// callers (same or different room) never block on it via s.rmu.
 		s.loadRoom(ctx, r, name)
-		if st := s.relayAttach.Load(); r.loadErr == nil && st != nil && !s.shuttingDown() {
-			// Off-lock and post-ready: a re-entrant Sink.Inject from RoomActivated
-			// finds the published room and waits on the already-closed ready.
-			// Held back while the attach window is open — AttachRelay issues it
-			// once Start has returned and the relay can accept it. Skipped once
-			// Shutdown has begun: see teardownRelayRoom.
-			if !st.deferActivation(r, name) {
-				st.relay.RoomActivated(name)
-			}
+		if r.loadErr == nil {
+			s.activateRelayRoom(r, name)
 		}
 	} else {
 		// Cancelling one waiter must not cancel the shared load.

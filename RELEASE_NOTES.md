@@ -1,3 +1,89 @@
+## v1.66.0
+
+**Who is affected:**
+
+- `crdt` users and servers with large `YMap`s, XML undo, or attributes on a
+  `Y.Text`.
+- Anyone who adds many items to a `YText` or `YArray` with separate calls inside
+  one `Transact`, such as an importer.
+- `provider/websocket` servers that close rooms, call `BroadcastUpdate`, or use a
+  cluster relay.
+
+No wire format change. One new field, `Server.CancelRoomCloseWaits`, off by
+default. `YText.Len` now gives a smaller, correct value for a text on which Yjs
+set attributes.
+
+### Maps, XML and text attributes
+
+By @state303 (#474).
+
+**Overwriting many keys of a large map no longer takes seconds.** Applying such
+an update was quadratic when the map had an `Observe` callback, or when another
+client had overwritten the same keys concurrently: each key walked past the
+items of all others. It now only visits the items of its own key (#473).
+
+**A scan bound no longer refuses valid map updates.** With
+`ApplyOptions.MaxIntegrateScan` or `Server.MaxIntegrateScan` set, concurrent
+overwrites of many keys counted the items of unrelated keys, and could be
+refused with `ErrIntegrateScanBudget`.
+
+**XML children and text no longer get lost next to attributes.** Undo could
+restore an XML child right after an attribute of its element, and text could be
+inserted right after an attribute that Yjs set on a `Y.Text`. Other peers read
+such a child or text as a value of that attribute and did not show it. Text
+attributes also counted in `YText.Len`. The values of each key or attribute are
+now in a list of their own, as in Yjs.
+
+An XML child or text that v1.65.0 or older already saved next to an attribute
+still loads as a value of that attribute.
+
+### Two sessions with one client ID
+
+**Less text is lost when two sessions use the same client ID by mistake.** If the
+start of an insert used clocks that the other session had used for a map key, the
+rest of the insert could be stored under the map, so it did not show. The rest now
+stays in the text. Give each session its own client ID all the same: other edits of
+two sessions that share one can still be lost, and peers can still end up different.
+
+### Appends in one transaction
+
+**Large imports in one transaction now take linear time.** Each insert at the
+end walked back over everything the transaction had already added, so doubling
+the import made it four times slower. Yjs has the same cost. Mixed inserts and
+deletes in one transaction are faster too. Time for one transaction on an Apple
+M4 Max:
+
+| one-character inserts | before | after |
+|---|---|---|
+| 5,000 | 115 ms | 1.1 ms |
+| 10,000 | 459 ms | 2.2 ms |
+| 20,000 | 1.83 s | 4.6 ms |
+| 100,000 | 46.6 s | 24 ms |
+
+A single insert of the whole content, or one transaction per insert, was not
+affected and costs what it did.
+
+### Closing rooms
+
+By @sjawhar (#477).
+
+**A room close can stop waiting when its context ends.** Set
+`Server.CancelRoomCloseWaits` before serving to let `CloseRoomContext` and
+`CloseRoomWithinContext` stop waiting for peers, persistence or cleanup. A close
+cancelled before it removes the room leaves the room in place, but does not
+reopen peers it has already disconnected. After removal, cleanup continues in
+the background, and `Shutdown` waits for it until its own context ends. A
+context error does not say whether the room was removed, and a later
+`ErrRoomNotFound` does not mean its last writes are stored; `OnUnloadDocument`
+reports the end.
+
+**`BroadcastUpdate` honors its context while a room loads**, without cancelling
+the load.
+
+**A relay no longer stays subscribed to a closed room.** A force close while a
+peer was joining could tell the relay to drop the room before telling it to
+start, and the late start was then never undone.
+
 ## v1.65.0
 
 **Who is affected: `provider/websocket` and cluster servers, and `crdt` users

@@ -36,17 +36,21 @@ type deepSub struct {
 }
 
 // abstractType is the base embedded in every shared type (YArray, YMap, YText).
-// It owns the doubly-linked list of Items that backs the type's content and
-// provides the bookkeeping that Item integration needs.
+// It owns the doubly-linked list of Items that backs the type's sequence and the
+// one that backs each map key, and provides the bookkeeping that Item
+// integration needs.
 type abstractType struct {
 	doc     *Doc
-	start   *Item
-	itemMap map[string]*Item // last live item per key; non-nil only for map-based types
-	length  int              // logical length (non-deleted, countable items only)
+	start   *Item            // first sequence item; items with a map key are not in this list
+	itemMap map[string]*Item // last item per key, whose Left links lead to the key's older items
+	length  int              // logical length (non-deleted, countable sequence items only)
 	item    *Item            // the Item containing this type when nested
 	parent  *abstractType    // item.Parent at integration; GC clears item.Parent, not this
 	owner   sharedType       // back-pointer to the concrete wrapper
 	name    string           // root type name; used during V1 update encoding
+
+	// keyStart holds the first item of the keys firstOfKey had to look for.
+	keyStart map[string]*Item
 
 	// stagedOn is the container whose staged (prelim) content currently holds
 	// this DETACHED type, nil otherwise. It exists so the staging entry points

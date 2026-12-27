@@ -36,7 +36,7 @@ type relayRoomLane struct {
 }
 
 // relayOriginSentinel is the concrete type of the origin value AttachRelay
-// stamps on every relay-injected doc/awareness change (see s.relaySentinel).
+// stamps on relay-injected document and awareness changes.
 // registerRelayObservers' echo guard compares an update's origin against this
 // value by == to tell "this arrived via the relay, don't re-publish it" apart
 // from "this is a local change, publish it".
@@ -331,19 +331,21 @@ func (s *Server) detachRelayRooms() {
 	}
 }
 
-// detachRelayRoom unsubscribes r's relay observers and forgets its lane.
-// Idempotent: the rollback's pass and a registration undoing its own wiring
-// can both reach the same room, and the second finds nothing left.
-func detachRelayRoom(r *room) {
+// detachRelayRoom consumes this room's relay resources once, including when
+// rollback races with eviction or a registration undoing its own wiring.
+func detachRelayRoom(r *room) (*relayState, *relayRoomLane, bool) {
 	r.mu.Lock()
+	st, lane, activated := r.relayState, r.relayLane, r.relayActivated
 	unsubs := r.relayUnsub
 	r.relayUnsub = nil
 	r.relayLane = nil
-	r.relaySentinel = nil
+	r.relayState = nil
+	r.relayActivated = false
 	r.mu.Unlock()
 	for _, u := range unsubs {
 		u()
 	}
+	return st, lane, activated
 }
 
 // ensureRelayLane creates and starts a FRESH outbound lane for room, for the
@@ -430,7 +432,7 @@ func (s *Server) ensureRelayLane(st *relayState, room string) *relayRoomLane {
 	if hadPrev {
 		close(prev.done)
 	}
-	go s.relayLaneWorker(st.ctx, room, l)
+	go s.relayLaneWorker(st, room, l)
 	return l
 }
 
@@ -460,9 +462,12 @@ func (s *Server) ensureRelayLane(st *relayState, room string) *relayRoomLane {
 // cluster/redis's Relay (see its `retired` field doc) and is not solvable
 // without either blocking this lookup against teardown or keeping every
 // retired lane around forever.
-func (s *Server) relayLaneFor(room string) *relayRoomLane {
+func (s *Server) relayLaneFor(st *relayState, room string) *relayRoomLane {
 	s.relayLanesMu.RLock()
 	defer s.relayLanesMu.RUnlock()
+	if s.relayAttach.Load() != st {
+		return nil // an observer from a rolled-back attach cannot reach the new relay
+	}
 	return s.relayLanes[room]
 }
 
@@ -484,11 +489,11 @@ func (s *Server) relayLaneFor(room string) *relayRoomLane {
 // successor lane's worker CAN call relay.Publish for the same room name at
 // the same time — that is a different, deliberately accepted overlap between
 // two distinct lanes, not a violation of this one.
-func (s *Server) relayLaneWorker(ctx context.Context, room string, l *relayRoomLane) {
+func (s *Server) relayLaneWorker(st *relayState, room string, l *relayRoomLane) {
 	defer s.relayWG.Done()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-st.ctx.Done():
 			// The relay context is dead, so the backlog cannot be published —
 			// but it must not vanish while Dropped reads zero (#202): count
 			// every abandoned payload. In the ordinary Shutdown sequence this
@@ -499,10 +504,10 @@ func (s *Server) relayLaneWorker(ctx context.Context, room string, l *relayRoomL
 			s.discardRelayLane(room, l)
 			return
 		case <-l.done:
-			s.drainRelayLane(ctx, room, l)
+			s.drainRelayLane(st, room, l)
 			return
 		case <-l.lane.Signal():
-			s.drainRelayLane(ctx, room, l)
+			s.drainRelayLane(st, room, l)
 		}
 	}
 }
@@ -570,35 +575,28 @@ func (s *Server) retireRelayLanes(detach bool) {
 	}
 }
 
-func (s *Server) drainRelayLane(ctx context.Context, room string, l *relayRoomLane) {
+func (s *Server) drainRelayLane(st *relayState, room string, l *relayRoomLane) {
 	for {
 		if data, ok := l.lane.TakeSync(); ok {
-			s.publishRelay(ctx, room, cluster.KindSync, data)
+			s.publishRelay(st, room, cluster.KindSync, data)
 			continue
 		}
 		if data, ok := l.lane.TakeAwareness(); ok {
-			s.publishRelay(ctx, room, cluster.KindAwareness, data)
+			s.publishRelay(st, room, cluster.KindAwareness, data)
 			continue
 		}
 		return
 	}
 }
 
-func (s *Server) publishRelay(ctx context.Context, room string, kind cluster.Kind, data []byte) {
-	st := s.relayAttach.Load()
-	if st == nil {
-		// The attach was undone (a failed Start) while this lane still held
-		// a payload: a loss, so count it like any other.
-		s.relayDropped.Add(1)
-		return
-	}
+func (s *Server) publishRelay(st *relayState, room string, kind cluster.Kind, data []byte) {
 	// A lane created inside AttachRelay's window can get here before Start
 	// has returned, where a relay may legitimately refuse the publish — and
 	// the payload is already off the lane, so that refusal would lose it.
 	// Wait the attach out; the lane holds the rest of the backlog meanwhile.
 	select {
 	case <-st.attached:
-	case <-ctx.Done():
+	case <-st.ctx.Done():
 		s.relayDropped.Add(1)
 		return
 	}
@@ -609,7 +607,7 @@ func (s *Server) publishRelay(ctx context.Context, room string, kind cluster.Kin
 		return
 	}
 
-	if err := st.relay.Publish(ctx, cluster.Outbound{
+	if err := st.relay.Publish(st.ctx, cluster.Outbound{
 		Room: room, Kind: kind, Data: data,
 	}); err != nil {
 		// The payload was already taken off the lane, so a failed Publish
@@ -708,7 +706,7 @@ func (s *Server) registerRelayObservers(r *room, name string, st *relayState) {
 		// the bounded outbound queue and returns, so the data may be read by the
 		// worker after this observer returns.
 		cp := append([]byte(nil), update...)
-		s.enqueueRelayOutbound(name, cluster.Outbound{
+		s.enqueueRelayOutbound(st, name, cluster.Outbound{
 			Room: name, Kind: cluster.KindSync, Data: cp, Origin: origin,
 		})
 	})
@@ -722,7 +720,7 @@ func (s *Server) registerRelayObservers(r *room, name string, st *relayState) {
 			return
 		}
 		data := r.awareness.EncodeUpdate(ids)
-		s.enqueueRelayOutbound(name, cluster.Outbound{
+		s.enqueueRelayOutbound(st, name, cluster.Outbound{
 			Room: name, Kind: cluster.KindAwareness, Data: data, Origin: ev.Origin,
 		})
 	})
@@ -730,7 +728,7 @@ func (s *Server) registerRelayObservers(r *room, name string, st *relayState) {
 	r.mu.Lock()
 	r.relayUnsub = append(r.relayUnsub, unsubDoc, unsubAw)
 	r.relayLane = relayLane
-	r.relaySentinel = sentinel
+	r.relayState = st
 	r.mu.Unlock()
 
 	// Re-read after storing: a failed Start's rollback may have passed over
@@ -791,8 +789,8 @@ func (s *Server) registerRelayObservers(r *room, name string, st *relayState) {
 // exact lane's retirement and drain. That is counted as a drop too, for the
 // same reason — it is not recoverable in general — rather than silently
 // discarded or treated as a bug.
-func (s *Server) enqueueRelayOutbound(name string, out cluster.Outbound) {
-	l := s.relayLaneFor(name)
+func (s *Server) enqueueRelayOutbound(st *relayState, name string, out cluster.Outbound) {
+	l := s.relayLaneFor(st, name)
 	if l == nil {
 		s.relayDropped.Add(1)
 		s.log().Debug("relay outbound: no lane for room, dropping", "room", name)
@@ -976,7 +974,10 @@ func (s *Server) RelayStats() RelayStats {
 func roomRelaySentinel(r *room) any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.relaySentinel
+	if r.relayState == nil {
+		return nil
+	}
+	return r.relayState.sentinel
 }
 
 // changedAwarenessIDs returns the union of added/updated/removed client IDs.
@@ -988,30 +989,45 @@ func changedAwarenessIDs(ev awareness.UpdateEvent) []uint64 {
 	return ids
 }
 
-// teardownRelayRoom unsubscribes the relay observers for an evicted room and
-// notifies the relay. Safe to call when no relay is attached (no-op) and
-// idempotent per room (relayUnsub is cleared after firing).
-func (s *Server) teardownRelayRoom(r *room, name string) {
-	st := s.relayAttach.Load()
-	if st == nil {
+// activateRelayRoom runs after the room is ready, with no lock held across
+// the relay call so that a relay can replay updates through Inject.
+func (s *Server) activateRelayRoom(r *room, name string) {
+	r.mu.Lock()
+	st := r.relayState
+	if st == nil || s.relayAttach.Load() != st || s.shuttingDown() {
+		r.mu.Unlock()
 		return
 	}
-	r.mu.Lock()
-	unsubs := r.relayUnsub
-	r.relayUnsub = nil
-	relayLane := r.relayLane
-	r.relayLane = nil
-	r.relaySentinel = nil
-	r.mu.Unlock()
-	for _, u := range unsubs {
-		u()
+	if st.deferActivation(r, name) {
+		r.relayActivated = true
+		r.mu.Unlock()
+		return
 	}
-	// Pass THIS instance's own remembered lane, not name alone: r.relayLane's
-	// doc explains why a name-only lookup here would be unsafe across the
-	// evict-then-reconnect window.
-	s.stopRelayLane(name, relayLane)
-	if st.takeActivation(r) {
-		return // its RoomActivated is still held back: nothing to undo
+	r.mu.Unlock()
+
+	st.relay.RoomActivated(name)
+	r.mu.Lock()
+	stillOwned := r.relayState == st
+	if stillOwned {
+		r.relayActivated = true
+	}
+	r.mu.Unlock()
+	// If a force close removed a joining room during the callback, the
+	// activation owes its own deactivation. Teardown could not wait for the
+	// callback: it can re-enter the server.
+	if !stillOwned && !s.shuttingDown() {
+		st.relay.RoomDeactivated(name)
+	}
+}
+
+// teardownRelayRoom releases the removed instance's lane and balances only
+// its own activation. The relay counts overlapping activations by room name,
+// so a single matching deactivation cannot unsubscribe a replacement.
+func (s *Server) teardownRelayRoom(r *room, name string) {
+	st, lane, activated := detachRelayRoom(r)
+	s.stopRelayLane(name, lane)
+	if !activated || st != s.relayAttach.Load() || st.takeActivation(r) {
+		return
 	}
 	// Skipped once Shutdown has begun, since a relay call can wait on the relay
 	// context, which Shutdown cancels only after joining the connections.

@@ -5,6 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.66.0] — 2026-12-27
+
+### Added
+
+- **`provider/websocket`: `Server.CancelRoomCloseWaits`** lets
+  `CloseRoomContext` and `CloseRoomWithinContext` stop waiting for peers,
+  persistence and cleanup when their context ends. Off by default. `Shutdown`
+  waits for the cleanup of rooms such a call removed. By @sjawhar (#477).
+
+### Fixed
+
+- **`crdt`: work on one map key no longer walks past the items of other keys
+  (#473).** Applying an update that overwrites many keys of a large `YMap` was
+  quadratic when the map had an `Observe` callback, or when another client had
+  overwritten the same keys concurrently. The items of each key are now in a list
+  of their own, as in Yjs, so `YMapEvent.Keys`, the conflict scan and undo only
+  visit that key. By @state303 (#474), as are the next three.
+- **`crdt`: concurrent map writes no longer spend `ApplyOptions.MaxIntegrateScan`
+  on unrelated keys (#473).** A valid update that overwrote many contested keys
+  of a large map could be refused with `ErrIntegrateScanBudget`.
+- **`crdt`: undo no longer restores an XML child as an attribute value.** Undo
+  could place a restored child right after an attribute of its element, and other
+  peers then lost the child, and sometimes the attribute.
+- **`crdt`: attributes that Yjs sets on a `Y.Text` no longer count as text.**
+  They added to `YText.Len` and shifted positions, and text inserted next to one
+  was lost on other peers.
+- **`crdt`: less text is lost when two sessions use the same client ID.** If
+  the start of an insert used clocks that the other session had used for a map
+  key, the rest of the insert could be stored under the map, so it did not show.
+  Other edits can still be lost, so client IDs must be unique per session.
+- **`crdt`: appending items one at a time inside one `Transact` is no longer
+  quadratic (#476).** A `YText.Insert`, `YArray.Insert` or `YArray.Push` at the
+  end walked back over every item the transaction had already added, because none
+  of them merge until it commits. 20,000 one-character inserts took 1.8 s and now
+  take about 5 ms. The document and its encoded updates are unchanged.
+- **`provider/websocket`: `BroadcastUpdate` stops waiting for a room to load
+  when its context ends**, without cancelling the load. By @sjawhar (#477), as
+  is the next.
+- **`provider/websocket`: a force close while a peer is joining no longer calls
+  the relay's `RoomDeactivated` before that room's `RoomActivated`**, which could
+  leave the relay subscribed to a closed room. A room's teardown now releases
+  only what that room activated, even if the room was replaced or the relay
+  reattached.
+
 ## [1.65.0] — 2026-12-21
 
 ### Added

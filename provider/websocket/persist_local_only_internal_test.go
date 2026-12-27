@@ -144,7 +144,7 @@ func TestOnlyRelayedStoresWhatItCannotVouchFor(t *testing.T) {
 // applyRelayed publishes no record for an update it cannot decode, so the
 // commits of that apply are stored.
 func TestApplyRelayedPublishesNoRecordForUndecodableUpdate(t *testing.T) {
-	r := &room{doc: crdt.New(), persistLocalOnly: true, relaySentinel: &relayOriginSentinel{}}
+	r := &room{doc: crdt.New(), persistLocalOnly: true, relayState: &relayState{sentinel: &relayOriginSentinel{}}}
 	if _, _, err := r.applyRelayed([]byte{0xff, 0xff, 0xff, 0xff}); err == nil {
 		t.Fatal("want an apply error for an undecodable update")
 	}

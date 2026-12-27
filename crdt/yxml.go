@@ -37,7 +37,7 @@ type xmlRenderFrame struct {
 func nextXMLChild(item *Item) (xmlNode, *Item) {
 	for item != nil {
 		next := item.Right
-		if !item.Deleted && item.ParentSub == nil {
+		if !item.Deleted {
 			if content, ok := item.Content.(*ContentType); ok {
 				if node, ok := content.Type.owner.(xmlNode); ok {
 					return node, next
@@ -176,7 +176,7 @@ func (f *YXmlFragment) Len() int {
 	}
 	count := 0
 	for item := f.start; item != nil; item = item.Right {
-		if !item.Deleted && item.Content.IsCountable() && item.ParentSub == nil {
+		if !item.Deleted && item.Content.IsCountable() {
 			count += item.Content.Len()
 		}
 	}
@@ -218,30 +218,7 @@ func (f *YXmlFragment) Insert(txn *Transaction, index int, nodes ...xmlNode) {
 			at.doc = txn.doc
 		}
 
-		var origin *ID
-		var originRight *ID
-		if left != nil {
-			end := left.ID.Clock + uint64(left.Content.Len()) - 1
-			origin = &ID{Client: left.ID.Client, Clock: end}
-			// originRight is the next child item (skip attribute items).
-			for r := left.Right; r != nil; r = r.Right {
-				if r.ParentSub == nil {
-					id := r.ID
-					originRight = &id
-					break
-				}
-			}
-		} else {
-			// Inserting at start: find first existing child as originRight.
-			for it := t.start; it != nil; it = it.Right {
-				if it.ParentSub == nil {
-					id := it.ID
-					originRight = &id
-					break
-				}
-			}
-		}
-
+		origin, originRight := itemOrigins(left, t)
 		item := &Item{
 			ID:          ID{Client: txn.doc.clientID, Clock: txn.doc.store.NextClock(txn.doc.clientID)},
 			Origin:      origin,
@@ -354,7 +331,7 @@ func (f *YXmlFragment) Children() []xmlNode {
 	}
 	var result []xmlNode
 	for item := f.start; item != nil; item = item.Right {
-		if item.Deleted || item.ParentSub != nil {
+		if item.Deleted {
 			continue
 		}
 		if ct, ok := item.Content.(*ContentType); ok {
@@ -412,8 +389,8 @@ func (f *YXmlFragment) Observe(fn func(YXmlEvent)) func() {
 // ordered child nodes. It embeds YXmlFragment for child management.
 //
 // Attributes are stored as map-keyed items (ParentSub = attribute name) in the
-// same abstractType as children. Children are ContentType items with
-// ParentSub = "".
+// same abstractType as children, but in one list per key. Children are
+// ContentType items without a ParentSub.
 type YXmlElement struct {
 	YXmlFragment
 	NodeName   string
@@ -741,8 +718,7 @@ func readOwner(owner any) any {
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
-// leftChildAt is like abstractType.leftNeighbourAt but skips attribute items
-// (ParentSub != nil), counting only child nodes (ParentSub == nil).
+// leftChildAt is like abstractType.leftNeighbourAt, without search markers.
 func leftChildAt(t *abstractType, index int) (*Item, int) {
 	if index == 0 {
 		return nil, 0
@@ -750,7 +726,7 @@ func leftChildAt(t *abstractType, index int) (*Item, int) {
 	counted := 0
 	var lastItem *Item
 	for item := t.start; item != nil; item = item.Right {
-		if !item.Deleted && item.Content.IsCountable() && item.ParentSub == nil {
+		if !item.Deleted && item.Content.IsCountable() {
 			n := item.Content.Len()
 			if counted+n >= index {
 				offset := index - counted
@@ -766,8 +742,8 @@ func leftChildAt(t *abstractType, index int) (*Item, int) {
 	return lastItem, 0
 }
 
-// deleteChildRange deletes length child nodes (ParentSub == nil) starting at
-// child position index. Mirrors deleteRange from yarray.go.
+// deleteChildRange deletes length child nodes starting at child position index.
+// Mirrors deleteRange from yarray.go.
 func deleteChildRange(t *abstractType, txn *Transaction, index, length int) {
 	if length <= 0 {
 		return
@@ -775,7 +751,7 @@ func deleteChildRange(t *abstractType, txn *Transaction, index, length int) {
 	counted := 0
 	item := t.start
 	for item != nil && length > 0 {
-		if item.Deleted || !item.Content.IsCountable() || item.ParentSub != nil {
+		if item.Deleted || !item.Content.IsCountable() {
 			item = item.Right
 			continue
 		}

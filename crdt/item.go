@@ -1,9 +1,15 @@
 package crdt
 
+import (
+	"cmp"
+	"slices"
+)
+
 // Item is the fundamental unit of the Yjs CRDT. Every insertion creates
-// one Item. Items form a doubly-linked list inside each shared type and are
-// never removed — deleted items become tombstones (Deleted = true, content
-// replaced by ContentDeleted when GC runs).
+// one Item. The sequence items of a shared type form a doubly-linked list, and
+// so do the items of each of its map keys, as in Yjs. Items are never removed —
+// deleted items become tombstones (Deleted = true, content replaced by
+// ContentDeleted when GC runs).
 type Item struct {
 	ID          ID
 	Origin      *ID   // ID of the left neighbour at insertion time; nil = inserted at start
@@ -68,21 +74,82 @@ func parentSubEqual(a, b *string) bool {
 	return *a == *b
 }
 
+// sameList reports whether both items belong to the same type and map key.
+func (item *Item) sameList(other *Item) bool {
+	return item.Parent == other.Parent && parentSubEqual(item.ParentSub, other.ParentSub)
+}
+
+// firstOfKey returns the leftmost item of a map key, or nil if it has none, and
+// keeps it in keyStart so that later calls do not walk the key's list again.
+func (t *abstractType) firstOfKey(key string) *Item {
+	item := t.itemMap[key]
+	if item == nil || item.Left == nil {
+		return item
+	}
+	if first, ok := t.keyStart[key]; ok {
+		return first
+	}
+	for item.Left != nil {
+		item = item.Left
+	}
+	t.setFirstOfKey(key, item)
+	return item
+}
+
+// setFirstOfKey records item as the leftmost item of a map key, which only
+// integrate can change since splits and merges keep the left item.
+func (t *abstractType) setFirstOfKey(key string, item *Item) {
+	if t.keyStart == nil {
+		t.keyStart = make(map[string]*Item)
+	}
+	t.keyStart[key] = item
+}
+
+// eachItem calls fn, which may unlink the item it gets, for t's sequence items
+// and then for the items of each map key.
+func (t *abstractType) eachItem(fn func(*Item)) {
+	for item := t.start; item != nil; {
+		next := item.Right
+		fn(item)
+		item = next
+	}
+	for _, item := range t.itemMap {
+		for item != nil {
+			next := item.Left
+			fn(item)
+			item = next
+		}
+	}
+}
+
 // strPtr returns a pointer to a copy of s — used when setting a map key so the
 // stored pointer is stable and independent of the caller's variable.
 func strPtr(s string) *string { return &s }
 
-// integrate inserts this item into its parent's linked list using the YATA
-// conflict-resolution algorithm. After integrate returns, Left and Right
-// reflect the item's final position. An item whose right origin is a GC struct
-// is stored as an unlinked GC struct instead.
+// integrate inserts this item into its parent's linked list, or into its key's
+// own list when it has a map key, using the YATA conflict-resolution algorithm.
+// After integrate returns, Left and Right reflect the item's final position. An
+// item whose right origin is a GC struct is stored as an unlinked GC struct
+// instead.
 //
 // offset skips an already integrated prefix when the item's range partially
 // overlaps the store, either during decoding or when retrying a parked item.
 func (item *Item) integrate(txn *Transaction, offset int) {
 	if offset > 0 {
 		item.ID.Clock += uint64(offset)
-		item.Left = txn.doc.store.getItemCleanEnd(txn, item.ID.Client, item.ID.Clock-1)
+		left := txn.doc.store.getItemCleanEnd(txn, item.ID.Client, item.ID.Clock-1)
+		if left != nil && !left.isGCOrphan() && !item.sameList(left) {
+			// Two sessions used this client ID and left is in another list, so
+			// the suffix keeps the origin of the whole item if that is in this one.
+			left = nil
+			if item.Origin != nil {
+				left = txn.doc.store.getItemCleanEnd(txn, item.Origin.Client, item.Origin.Clock)
+			}
+			if left == nil || !item.sameList(left) {
+				left, item.Origin = nil, nil
+			}
+		}
+		item.Left = left
 		if item.Left != nil {
 			last := item.Left.ID.Clock + uint64(item.Left.Content.Len()) - 1
 			item.Origin = &ID{Client: item.Left.ID.Client, Clock: last}
@@ -123,21 +190,22 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 
 	// Determine the starting scan position: immediately right of the left origin.
 	left := item.Left
-	var o *Item
-	if left == nil {
-		o = item.Parent.start
-	} else {
+	var o, first *Item // first is the list's head, needed only without a left origin
+	switch {
+	case left != nil:
 		o = left.Right
+	case item.ParentSub != nil:
+		first = item.Parent.firstOfKey(*item.ParentSub)
+		o = first
+	default:
+		first = item.Parent.start
+		o = first
 	}
 
 	// Fast path: no conflict scanning needed when there are no items between
 	// the left origin and the right origin. This is the common case for local
 	// inserts at the end of a run and for remote items decoded in clock order.
-	// Different map keys have independent conflict orders. A new key or a
-	// replacement immediately after its current winner has no same-key
-	// competitor to its right. Keep unrelated keys out of conflict scanning.
-	uncontestedMapKey := item.ParentSub != nil && item.Parent.itemMap[*item.ParentSub] == item.Left
-	if !uncontestedMapKey && o != nil && o != item.Right {
+	if o != nil && o != item.Right {
 		// Slow path: conflicting is the set of items in the current conflict
 		// group (items with the same left origin as us that we are comparing
 		// against). beforeOrigin tracks every item we have scanned past, so we
@@ -163,11 +231,6 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 					panic(integrateScanBudgetExceeded{left: scanFrom, item: item})
 				}
 				txn.scanLeft--
-			}
-			// Children and keyed attributes have independent conflict orders.
-			if !parentSubEqual(item.ParentSub, o.ParentSub) {
-				o = o.Right
-				continue
 			}
 			step++
 			marks[o] = scanMark{scan: scan, step: step}
@@ -209,8 +272,13 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 
 	// Insert item between left and left.Right.
 	item.Left = left
-	if left == nil {
-		item.Right = item.Parent.start
+	if left == nil && item.ParentSub != nil {
+		item.Right = first
+		if first != nil {
+			item.Parent.setFirstOfKey(*item.ParentSub, item)
+		}
+	} else if left == nil {
+		item.Right = first
 		item.Parent.start = item
 		// New head — the firstLive memoisation may point past us; reset it
 		// so the next cleanup walk picks up the new live item (#86).
@@ -246,7 +314,7 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 	// insert (ContentMove) must not leave it for a later, unrelated insert.
 	hint := item.Parent.insertHint
 	item.Parent.insertHint = 0
-	if !item.Deleted && item.Content.IsCountable() {
+	if !item.Deleted && item.Content.IsCountable() && item.ParentSub == nil {
 		item.Parent.length += item.Content.Len()
 		if item.Right != nil {
 			if hint > 0 {
@@ -380,29 +448,11 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 	// key is the RIGHTMOST same-key item in YATA order (Yjs's parent._map value).
 	// YATA placement above already orders concurrent same-key writes
 	// deterministically by (origin, clientID), so this resolution is independent
-	// of arrival order. We must scan past items of OTHER keys (and tombstones) to
-	// the right rather than inspecting only the immediate right neighbour: a
-	// different-key item landing between two same-key items would otherwise make
-	// us falsely believe we are the rightmost, permanently diverging the winner
-	// and losing the key on cross-sync (review finding C-1).
+	// of arrival order. A key's list keeps its tombstones, so any right neighbour
+	// is a more recent value.
 	if item.ParentSub != nil {
 		key := *item.ParentSub
-		rightmost := true
-		// A new key has no successor with the same key. Likewise, when the
-		// previous rightmost same-key item is immediately to our left, no
-		// same-key item can be to our right. Avoid scanning unrelated keys for
-		// these common insertion and replacement cases.
-		if previous, exists := item.Parent.itemMap[key]; exists && previous != item.Left {
-			for r := item.Right; r != nil; r = r.Right {
-				if parentSubEqual(r.ParentSub, item.ParentSub) {
-					// A same-key item (live or tombstone) sits to our right and is
-					// therefore the more-recent value — we are superseded.
-					rightmost = false
-					break
-				}
-			}
-		}
-		if !rightmost {
+		if item.Right != nil {
 			item.delete(txn)
 		} else {
 			// We are the rightmost item for this key; delete the previous winner.
@@ -464,9 +514,10 @@ func (item *Item) lastID() ID {
 // (nextDeleteItem), so a remotely built tree of any depth deletes without
 // growing the goroutine stack.
 func (item *Item) delete(txn *Transaction) {
+	var values []*Item // live map values still to visit, innermost type last
 	for current := item; current != nil; {
 		if current.Deleted {
-			current = nextDeleteItem(current, item)
+			current = nextDeleteItem(current, item, &values)
 			continue
 		}
 
@@ -477,7 +528,7 @@ func (item *Item) delete(txn *Transaction) {
 		if _, ok := current.Content.(*ContentFormat); ok && current.Parent != nil {
 			current.Parent.fmtGen++
 		}
-		if current.Parent != nil && current.Content.IsCountable() {
+		if current.Parent != nil && current.Content.IsCountable() && current.ParentSub == nil {
 			current.Parent.length -= current.Content.Len()
 			if !txn.Local {
 				current.Parent.clearMarkers()
@@ -520,37 +571,64 @@ func (item *Item) delete(txn *Transaction) {
 			// A child an earlier transaction deleted is not in txn's delete
 			// set; queue it so its GC struct merges, as Yjs ContentType.delete does.
 			for c := ct.Type.start; c != nil; c = c.Right {
-				if c.ParentSub == nil && c.Deleted && c.ID.Clock < txn.beforeState.Clock(c.ID.Client) {
-					txn.mergeStructs = append(txn.mergeStructs, c)
-				}
-			}
-			for _, c := range ct.Type.itemMap {
 				if c.Deleted && c.ID.Clock < txn.beforeState.Clock(c.ID.Client) {
 					txn.mergeStructs = append(txn.mergeStructs, c)
 				}
 			}
+			// Only a key's last item can be live. Values are visited in ID
+			// order, since a Go map has no order of its own.
+			queued := len(values)
+			for _, c := range ct.Type.itemMap {
+				if !c.Deleted {
+					values = append(values, c)
+				} else if c.ID.Clock < txn.beforeState.Clock(c.ID.Client) {
+					txn.mergeStructs = append(txn.mergeStructs, c)
+				}
+			}
+			slices.SortFunc(values[queued:], func(a, b *Item) int {
+				return cmp.Or(cmp.Compare(b.ID.Client, a.ID.Client), cmp.Compare(b.ID.Clock, a.ID.Clock))
+			})
 			child := ct.Type.start
 			for child != nil && child.Deleted {
 				child = child.Right
+			}
+			if child == nil {
+				child = popValue(&values, ct.Type)
 			}
 			if child != nil {
 				current = child
 				continue
 			}
 		}
-		current = nextDeleteItem(current, item)
+		current = nextDeleteItem(current, item, &values)
 	}
 }
 
+// popValue takes the next queued map value of t, or returns nil if t has none
+// left.
+func popValue(values *[]*Item, t *abstractType) *Item {
+	n := len(*values)
+	if n == 0 || (*values)[n-1].Parent != t {
+		return nil
+	}
+	value := (*values)[n-1]
+	*values = (*values)[:n-1]
+	return value
+}
+
 // nextDeleteItem returns the item after current in root's depth-first cascade:
-// the next live sibling of current or of its nearest ancestor below root, or
-// nil once the walk is back at root.
-func nextDeleteItem(current, root *Item) *Item {
+// the next live sibling of current or of its nearest ancestor below root, then
+// the next of that type's queued map values, or nil once the walk is back at
+// root.
+func nextDeleteItem(current, root *Item, values *[]*Item) *Item {
 	for current != root {
 		for sibling := current.Right; sibling != nil; sibling = sibling.Right {
 			if !sibling.Deleted {
 				return sibling
 			}
+		}
+		if value := popValue(values, current.Parent); value != nil {
+			return value
 		}
 		if current.Parent == nil || current.Parent.item == nil {
 			return nil
@@ -641,13 +719,23 @@ func (left *Item) mergeable(right *Item) bool {
 // removes right from the store.
 func (left *Item) absorb(right *Item) {
 	// A marker on right now names left, whose start is left's length earlier.
+	// left keeps one marker, so a merged run does not fill the cache.
 	if t := left.Parent; t != nil {
 		_, n, _ := t.renderedStep(left)
-		for i := range t.markers {
-			if t.markers[i].item == right {
-				t.markers[i].item = left
-				t.markers[i].index -= n
+		marked := false
+		for i := 0; i < len(t.markers); i++ {
+			m := &t.markers[i]
+			if m.item == right {
+				m.item = left
+				m.index -= n
+			} else if m.item != left {
+				continue
 			}
+			if marked {
+				t.markers = slices.Delete(t.markers, i, i+1)
+				i--
+			}
+			marked = true
 		}
 	}
 	switch lc := left.Content.(type) {

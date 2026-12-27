@@ -241,8 +241,13 @@ peer connections. With `RoomIdleTimeout` at zero (the default), such rooms
 linger until process exit without `CloseRoom`; with `RoomIdleTimeout > 0`
 the idle sweeper reclaims them once they have been idle that long.
 
-`CloseRoomContext(ctx, name, force)` is the same with a context that bounds
-the wait for a room that is still loading.
+By default, the context passed to `CloseRoomContext(ctx, name, force)` bounds
+only the wait for a room that is still loading. Set `Server.CancelRoomCloseWaits`
+before serving to also let the context end the wait for peers, persistence, or
+finalization. Cancellation before removal stops this close from removing the
+room, but does not reopen peers it already disconnected. Cancellation after
+removal leaves the old instance to finish finalizing. `Shutdown` waits for
+that work and its unload hook, bounded by the shutdown context.
 
 ```go
 if err := server.CloseRoom("my-room", false); err != nil { /* ... */ }
@@ -293,6 +298,9 @@ act: the room leaves the server before the call returns, so anything `fn`
 mutates afterwards lands on a detached document. Called where nobody is
 inside the room at all, a call that escaped its `Apply`, it closes
 nothing and returns `ErrNotInApply`.
+
+`CloseRoomWithinContext(ctx, name, doc, force)` uses the same cancellation
+rules as `CloseRoomContext`.
 
 ### Access control: `Server.OnInject`
 
