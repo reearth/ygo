@@ -74,9 +74,8 @@ func parentSubEqual(a, b *string) bool {
 	return *a == *b
 }
 
-// firstOfKey returns the leftmost item of a map key, or nil if the key has none.
-// It walks the key's list at most once, then keeps the answer in keyStart, so
-// many clients setting the same new key do not each walk all earlier values.
+// firstOfKey returns the leftmost item of a map key, or nil if it has none, and
+// keeps it in keyStart so that later calls do not walk the key's list again.
 func (t *abstractType) firstOfKey(key string) *Item {
 	item := t.itemMap[key]
 	if item == nil || item.Left == nil {
@@ -92,8 +91,8 @@ func (t *abstractType) firstOfKey(key string) *Item {
 	return item
 }
 
-// setFirstOfKey records item as the leftmost item of a map key. Splits and
-// merges keep the left item, so only integrate can change it.
+// setFirstOfKey records item as the leftmost item of a map key, which only
+// integrate can change since splits and merges keep the left item.
 func (t *abstractType) setFirstOfKey(key string, item *Item) {
 	if t.keyStart == nil {
 		t.keyStart = make(map[string]*Item)
@@ -101,8 +100,8 @@ func (t *abstractType) setFirstOfKey(key string, item *Item) {
 	t.keyStart[key] = item
 }
 
-// eachItem calls fn for every item of t: its sequence items, then the items of
-// each map key. fn may unlink the item it gets.
+// eachItem calls fn, which may unlink the item it gets, for t's sequence items
+// and then for the items of each map key.
 func (t *abstractType) eachItem(fn func(*Item)) {
 	for item := t.start; item != nil; {
 		next := item.Right

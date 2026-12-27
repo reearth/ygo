@@ -99,8 +99,8 @@ func TestCompat_MapReplacementInsideDeletedRun(t *testing.T) {
 	}
 }
 
-// XML children and attributes have separate conflict orders. Concurrent children
-// retain client order in every delivery.
+// XML children and attributes have separate conflict orders, so concurrent
+// children retain client order in every delivery.
 func TestUnit_Item_XmlChildrenIgnoreConcurrentAttribute(t *testing.T) {
 	for _, version := range []int{1, 2} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
@@ -218,9 +218,8 @@ func TestUnit_Item_ConcurrentOverwritesScanOnlyTheirKey(t *testing.T) {
 	}
 }
 
-// Many clients that each set the same new key send items without an origin,
-// which go before all others when clients arrive in descending order. Finding
-// the key's first item must not walk all of them every time.
+// Items without an origin go first when clients arrive in descending order, so
+// finding the key's first item must not walk all of them every time.
 func TestUnit_Item_FirstOfKeyDoesNotWalkTheKeyAgain(t *testing.T) {
 	const clients = 50
 	d := New(WithClientID(1000))
@@ -248,8 +247,8 @@ func TestUnit_Item_FirstOfKeyDoesNotWalkTheKeyAgain(t *testing.T) {
 	requireSeparateLists(t, d)
 }
 
-// Undo puts a deleted child back next to its old neighbours. Those must never be
-// attributes, or peers read the child as a value of that attribute.
+// Undo must not put a restored child next to an attribute, or peers read the
+// child as a value of that attribute.
 func TestUnit_Item_UndoKeepsRestoredChildApartFromAttributes(t *testing.T) {
 	for _, dFirst := range []bool{false, true} {
 		t.Run(fmt.Sprintf("dFirst=%v", dFirst), func(t *testing.T) {
@@ -302,7 +301,7 @@ func TestUnit_Item_UndoKeepsRestoredChildApartFromAttributes(t *testing.T) {
 
 // A Yjs text can have attributes, which are not part of its content.
 func TestCompat_TextInsertIgnoresTextAttributes(t *testing.T) {
-	// Generated with yjs@13.6.33. Client 1: insert(0, "ab"), then
+	// Generated with yjs@13.6.33 by client 1: insert(0, "ab"), then
 	// setAttribute("k", "v1") and setAttribute("k", "v2").
 	base, err := base64.StdEncoding.DecodeString("AQMBAAQBAXQCYWIhAQF0AWsBqAECAXcCdjIBAQECAQ==")
 	require.NoError(t, err)
@@ -396,7 +395,7 @@ func TestUnit_Item_KeysStaySeparateUnderConcurrentEdits(t *testing.T) {
 }
 
 // A client ID used by two sessions can link another type's items into a key's
-// list. Collecting that key's map must not collect them.
+// list, and collecting that key's map must not collect them.
 func TestUnit_RunGC_KeepsItemsOfAnotherTypeLinkedByAReusedClientID(t *testing.T) {
 	enc := func(d *Doc) []byte { return EncodeStateAsUpdateV1(d, nil) }
 

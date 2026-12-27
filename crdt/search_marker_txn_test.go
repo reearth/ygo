@@ -76,8 +76,8 @@ func TestUnit_SearchMarker_TxnAppendKeepsMarkerNearEnd(t *testing.T) {
 	}
 }
 
-// A lookup that lands before tombstones marks the item that renders there,
-// because a lookup from a marker on a tombstone walks from the head.
+// A lookup that lands before another client's tombstone marks the item that
+// renders there, because a lookup from a marker on a tombstone walks from the head.
 func TestUnit_SearchMarker_MarksItemThatRenders(t *testing.T) {
 	src := New(WithClientID(2))
 	srcText := src.GetText("t")
@@ -91,7 +91,8 @@ func TestUnit_SearchMarker_MarksItemThatRenders(t *testing.T) {
 	txt := doc.GetText("t")
 	doc.Transact(func(txn *Transaction) {
 		for i := 0; i < 50; i++ {
-			txt.Delete(txn, 2*i+1, 1)
+			txt.Insert(txn, 3*i+1, "x", nil)
+			txt.Delete(txn, 3*i+1, 1)
 		}
 	})
 	doc.Transact(func(txn *Transaction) {
