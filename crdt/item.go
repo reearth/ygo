@@ -74,6 +74,11 @@ func parentSubEqual(a, b *string) bool {
 	return *a == *b
 }
 
+// sameList reports whether both items belong to the same type and map key.
+func (item *Item) sameList(other *Item) bool {
+	return item.Parent == other.Parent && parentSubEqual(item.ParentSub, other.ParentSub)
+}
+
 // firstOfKey returns the leftmost item of a map key, or nil if it has none, and
 // keeps it in keyStart so that later calls do not walk the key's list again.
 func (t *abstractType) firstOfKey(key string) *Item {
@@ -132,7 +137,19 @@ func strPtr(s string) *string { return &s }
 func (item *Item) integrate(txn *Transaction, offset int) {
 	if offset > 0 {
 		item.ID.Clock += uint64(offset)
-		item.Left = txn.doc.store.getItemCleanEnd(txn, item.ID.Client, item.ID.Clock-1)
+		left := txn.doc.store.getItemCleanEnd(txn, item.ID.Client, item.ID.Clock-1)
+		if left != nil && !left.isGCOrphan() && !item.sameList(left) {
+			// Two sessions used this client ID and left is in another list, so
+			// the suffix keeps the origin of the whole item if that is in this one.
+			left = nil
+			if item.Origin != nil {
+				left = txn.doc.store.getItemCleanEnd(txn, item.Origin.Client, item.Origin.Clock)
+			}
+			if left == nil || !item.sameList(left) {
+				left, item.Origin = nil, nil
+			}
+		}
+		item.Left = left
 		if item.Left != nil {
 			last := item.Left.ID.Clock + uint64(item.Left.Content.Len()) - 1
 			item.Origin = &ID{Client: item.Left.ID.Client, Clock: last}

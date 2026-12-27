@@ -435,3 +435,107 @@ func TestUnit_RunGC_KeepsItemsOfAnotherTypeLinkedByAReusedClientID(t *testing.T)
 	RunGC(doc)
 	require.Equal(t, before, got.ToString())
 }
+
+// reusedClientUpdates returns updates in which two sessions share client 5: one
+// types "ab" after "document ", the other sets key "k" of the map that target
+// returns four times, so that its merged run overlaps the text's clocks.
+func reusedClientUpdates(t *testing.T, target func(*Doc) *YMap) [][]byte {
+	t.Helper()
+	enc := func(d *Doc) []byte { return EncodeStateAsUpdateV1(d, nil) }
+
+	host := New(WithClientID(1))
+	hostMap, hostText := host.GetMap("m"), host.GetText("t")
+	host.Transact(func(txn *Transaction) {
+		hostMap.Set(txn, "n", NewMapPrelim())
+		hostText.Insert(txn, 0, "document ", nil)
+	})
+
+	first := New(WithClientID(5))
+	require.NoError(t, ApplyUpdateV1(first, enc(host), nil))
+	text := first.GetText("t")
+	first.Transact(func(txn *Transaction) { text.Insert(txn, text.Len(), "ab", nil) })
+
+	second := New(WithClientID(5))
+	require.NoError(t, ApplyUpdateV1(second, enc(host), nil))
+	m := target(second)
+	for i := range 4 {
+		second.Transact(func(txn *Transaction) { m.Set(txn, "k", i) })
+	}
+
+	third := New(WithClientID(7))
+	require.NoError(t, ApplyUpdateV1(third, enc(first), nil))
+	text = third.GetText("t")
+	third.Transact(func(txn *Transaction) { text.Insert(txn, text.Len(), "hello", nil) })
+
+	return [][]byte{enc(host), enc(first), enc(second), enc(third)}
+}
+
+func nestedMapN(d *Doc) *YMap {
+	v, _ := d.GetMap("m").Get("n")
+	return v.(*YMap)
+}
+
+func TestUnit_Item_DeletingAMapKeepsTextOfAReusedClientID(t *testing.T) {
+	updates := reusedClientUpdates(t, nestedMapN)
+	for name, gc := range map[string]bool{"gc": true, "no gc": false} {
+		t.Run(name, func(t *testing.T) {
+			doc := New(WithClientID(9), WithGC(gc))
+			m, text := doc.GetMap("m"), doc.GetText("t")
+			for _, u := range updates {
+				require.NoError(t, ApplyUpdateV1(doc, u, nil))
+			}
+			doc.Transact(func(txn *Transaction) { m.Delete(txn, "n") })
+			require.Equal(t, "document hello", text.ToString())
+			require.Len(t, text.ToString(), text.Len())
+
+			peer := New(WithClientID(10))
+			require.NoError(t, ApplyUpdateV1(peer, EncodeStateAsUpdateV1(doc, nil), nil))
+			require.Equal(t, "document hello", peer.GetText("t").ToString())
+		})
+	}
+}
+
+func TestUnit_Item_UpgradingAMapKeepsTextOfAReusedClientID(t *testing.T) {
+	doc := New(WithClientID(9))
+	for _, u := range reusedClientUpdates(t, func(d *Doc) *YMap { return d.GetMap("m") }) {
+		require.NoError(t, ApplyUpdateV1(doc, u, nil))
+	}
+	require.Equal(t, "document hello", doc.GetText("t").ToString())
+	want, ok := doc.GetMap("m").Get("k")
+	require.True(t, ok)
+
+	peer := New(WithClientID(10))
+	require.NoError(t, ApplyUpdateV1(peer, EncodeStateAsUpdateV1(doc, nil), nil))
+	require.Equal(t, "document hello", peer.GetText("t").ToString())
+	got, _ := peer.GetMap("m").Get("k")
+	require.Equal(t, want, got)
+}
+
+// The suffix of an insert whose first clock another session used for a map key
+// stays in the text, where the whole insert was typed.
+func TestUnit_Item_SplitInsertKeepsItsPlaceWithAReusedClientID(t *testing.T) {
+	enc := func(d *Doc) []byte { return EncodeStateAsUpdateV1(d, nil) }
+
+	host := New(WithClientID(8))
+	text := host.GetText("t")
+	host.Transact(func(txn *Transaction) { text.Insert(txn, 0, "document", nil) })
+
+	first := New(WithClientID(5))
+	require.NoError(t, ApplyUpdateV1(first, enc(host), nil))
+	text = first.GetText("t")
+	first.Transact(func(txn *Transaction) { text.Insert(txn, 3, "ab", nil) })
+
+	second := New(WithClientID(5))
+	m := second.GetMap("m")
+	second.Transact(func(txn *Transaction) { m.Set(txn, "k", 1) })
+
+	doc := New(WithClientID(9))
+	for _, u := range [][]byte{enc(host), enc(second), enc(first)} {
+		require.NoError(t, ApplyUpdateV1(doc, u, nil))
+	}
+	require.Equal(t, "docbument", doc.GetText("t").ToString())
+
+	peer := New(WithClientID(10))
+	require.NoError(t, ApplyUpdateV1(peer, enc(doc), nil))
+	require.Equal(t, "docbument", peer.GetText("t").ToString())
+}
