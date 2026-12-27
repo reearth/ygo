@@ -171,7 +171,8 @@ func TestUnit_PassesHeld(t *testing.T) {
 	}
 }
 
-// A wait that closes just as the writer looks at it still wakes the writer.
+// A wait that closes just as the writer looks at it still wakes the writer. This
+// is a stress test: a lost wakeup is likely to show, not certain.
 func TestUnit_NextFrame_WaitClosingAsTheWriterLooks(t *testing.T) {
 	for i := range 30000 {
 		wait := make(chan struct{})

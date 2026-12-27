@@ -206,9 +206,8 @@ func splitAtDeletes(item *Item, base ItemView, ranges []DeleteRange, ri int) ([]
 	return out, ri
 }
 
-// splitStringAt cuts s at each clock in cuts, whose first and last are its start
-// and end, in UTF-16 units. A cut inside a surrogate pair puts U+FFFD on both
-// sides, as splitUTF16 does, but copies only that piece, never the rest of s.
+// splitStringAt cuts s at the UTF-16 clocks in cuts, which include its start and
+// end, as splitUTF16 would, but never copies more than one piece.
 func splitStringAt(s string, cuts []uint64) []string {
 	out := make([]string, 0, len(cuts)-1)
 	next, from, prefix := 1, 0, ""

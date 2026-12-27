@@ -103,8 +103,8 @@ func (s *Server) acksClock() ackClock {
 	return realAckClock{}
 }
 
-// storedAck reports whether answers wait for the store. Only Hocuspocus framing
-// has answers.
+// storedAck reports whether answers, which only Hocuspocus framing has, wait for
+// the store.
 func (s *Server) storedAck() bool {
 	return s.StoredAck && s.HocuspocusFraming && s.persistence != nil
 }

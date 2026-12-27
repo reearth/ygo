@@ -93,19 +93,24 @@ type PeerSendInfo struct {
 // queues the message: a peer's read loop, the caller of Server.Apply,
 // Server.BroadcastUpdate or Server.Inject, a room's persistence worker. It must
 // return at once and must not call into the server: a send to the same peer
-// deadlocks. Locks it takes must never be held across a call into the server. A hook that panics is
-// recovered and logged, and the peer is closed with 4205 "Reset Connection",
-// as for a refused peer update: the message and every held one are dropped,
-// so a faulty hook never lets a message past it.
+// deadlocks. Locks it takes must never be held across a call into the server. A
+// hook that panics is recovered and logged, and the peer is closed with 4205
+// "Reset Connection", as for a refused peer update: the message and every held
+// one are dropped, so a faulty hook never lets a message past it.
 //
-// To hold document content until it is stored, return a wait and, on another
-// goroutine, read info.Doc.CommitSeq, which covers whatever the message
-// carries, then close the wait once every commit up to that number is stored.
-// The last number OnCommit reported is not enough: a message can carry a commit
-// whose observers have not run yet. Bound that wait, since a stalled store closes
-// every peer whose queue fills, and set PeerWriteQueueBytes, since a held message
-// can be a room's full state. A close reason sent as a message (an Auth denial) is
-// dropped if held.
+// To hold integrated document content until it is stored, return a wait and, on
+// another goroutine, read info.Doc.CommitSeq, then close the wait once every
+// commit up to that number is stored. The last number OnCommit reported is not
+// enough: a message can carry a commit whose observers have not run yet.
+//
+// No commit number covers parked content, structs and deletions that wait for
+// ones the document lacks. The server relays and answers with it too, but it is
+// stored only once it integrates, and the hook cannot tell that a message
+// carries some, so this recipe can release parked content that is not stored.
+//
+// Bound the wait, since a stalled store closes every peer whose queue fills, and
+// set PeerWriteQueueBytes, since a held message can be a room's full state. A
+// close reason sent as a message (an Auth denial) is dropped if held.
 //
 // With StoredAck a SyncStatus is offered only once it is due, and counts as
 // sent (AckReleased) from then on, so return nil for PeerSendSyncStatus.

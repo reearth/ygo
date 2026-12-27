@@ -375,13 +375,15 @@ func TestUnit_ItemsFromUpdateV1_SurrogateCutsStaySmall(t *testing.T) {
 		cuts = append(cuts, DeleteRange{Clock: 2*i + 1, Len: 1})
 	}
 	u := rawUpdate([]rg{{1, 0, []rs{{root: "t", str: strings.Repeat("😀", n)}}}}, map[ClientID][]DeleteRange{1: cuts})
+	var err error
 	res := testing.Benchmark(func(b *testing.B) {
 		d := New()
 		for range b.N {
-			if _, _, err := d.ItemsFromUpdateV1(u); err != nil {
+			if _, _, err = d.ItemsFromUpdateV1(u); err != nil {
 				b.Fatal(err)
 			}
 		}
 	})
+	require.NoError(t, err) // b.Fatal does not fail t
 	assert.Less(t, res.AllocedBytesPerOp(), int64(16<<20))
 }
