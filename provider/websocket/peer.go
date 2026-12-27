@@ -39,7 +39,8 @@ type peer struct {
 	dequeued      uint64
 	handshakeFrom uint64
 	handshakeTo   uint64
-	writeBudget   int64 // Server.PeerWriteQueueBytes when the peer connected
+	writeBudget   int64         // Server.PeerWriteQueueBytes when the peer connected
+	joinDone      chan struct{} // closed when OnPeerJoin returns; nil if no join hook ran
 	// needsResync is set (under wmu) when a broadcast is dropped because writeCh
 	// was full under SlowPeerResync. runWriter clears it and sends a full-state
 	// resync once the queue drains, so the peer converges without a reconnect.
@@ -57,8 +58,8 @@ type peer struct {
 	// Server.MaxIntegrateScan until the peer's next SyncStep2.
 	askedForRest atomic.Bool
 	// ctx is the request context ServeHTTP served this connection on, which
-	// Server.OnTokenAuthContext receives; closeConn and ServeHTTP's return
-	// cancel it.
+	// Server.OnTokenAuthContext and Server.OnPeerJoin receive; closeConn and
+	// handleDisconnect cancel it.
 	ctx       context.Context
 	cancelCtx context.CancelFunc
 
@@ -618,8 +619,13 @@ func awarenessFanout(aw *awareness.Awareness, frame []byte, res awareness.ApplyR
 // disconnectOnce ensures the full teardown body runs at most once even when
 // multiple callers race — e.g. broadcast()'s closeConn() waking the read loop
 // while the ctx-cancel goroutine concurrently reaches this point.
-func (p *peer) handleDisconnect() {
+func (p *peer) handleDisconnect(ctx context.Context) {
 	p.disconnectOnce.Do(func() {
+		// Before the waits below, so a join hook waiting on it returns now.
+		if p.cancelCtx != nil {
+			p.cancelCtx()
+		}
+
 		// H2: mark closed so concurrent broadcast writes skip this peer.
 		// Close writeCh after marking closed so runWriter can drain and exit.
 		// Both operations are done under wmu so broadcast() sees a consistent
@@ -655,6 +661,15 @@ func (p *peer) handleDisconnect() {
 		p.server.rmu.Unlock()
 		if p.left != nil {
 			close(p.left)
+		}
+
+		// After close(p.left): a join hook may be inside a CloseRoom that waits
+		// for this peer to leave.
+		if p.joinDone != nil {
+			<-p.joinDone
+		}
+		if hook := p.server.OnPeerLeave; hook != nil {
+			p.server.safeHook("OnPeerLeave", func() { hook(ctx, p.roomName) })
 		}
 
 		// Release semaphore slots now that the peer has left. These run

@@ -493,8 +493,8 @@ func encodeBroadcastWire(update []byte) []byte {
 //     has not handled, and waits for its read loop to exit, then deletes the
 //     room. A peer that joins while CloseRoom runs is closed the same way
 //     before the CloseRoom call that deletes the room returns. A closed
-//     peer's disconnect handler, and so OnLastPeer, can still be running when
-//     CloseRoom returns.
+//     peer's disconnect handler, and so OnPeerLeave and OnLastPeer, can still
+//     be running when CloseRoom returns.
 //
 // Without force, a join, Apply callback or relay Inject inside the room also
 // returns ErrRoomHasPeers. With force, an Apply callback or relay Inject inside

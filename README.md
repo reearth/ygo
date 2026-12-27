@@ -670,6 +670,15 @@ server.OnPeerUpdate = func(info ygws.PeerUpdateInfo, apply func() error) error {
 
 Two more limits worth knowing. `OnPeerUpdate` fires only for peers connected to this node: updates relayed in from other cluster nodes, and `Server.Apply`, bypass the hook and carry no identity, so what a single node records is not the whole document's history. And an in-band token accepted by `Server.OnTokenAuth` (or `Server.OnTokenAuthContext`) replaces the connection's `ConnectionConfig` whole — its `Identity`, and also its `ReadOnly` and `AwarenessWhileReadOnly`, which revert to false unless the hook sets them.
 
+### Peer lifecycle hooks
+
+- `Server.OnFirstPeer` — runs when a room goes from zero peers to one.
+- `Server.OnPeerJoin` (v1.67.0) — runs once per peer after it joins the room, on a goroutine of its own, at the same time as the connection's sync handshake and read loop. For the first peer, it starts after `OnFirstPeer` returns. `OnPeerLeave` waits for it to return. The hook may call `CloseRoom(room, true)` for its own room.
+- `Server.OnPeerLeave` (v1.67.0) — runs once per peer right after it leaves the room, including on shutdown or forced room close, so never before that peer's `OnPeerJoin` returns. It runs before any last-peer flush and `OnLastPeer` in the connection's teardown.
+- `Server.OnLastPeer` — runs when a room goes from one peer to zero.
+
+`OnPeerJoin` and `OnPeerLeave` are nil by default. Both receive the room name and a context: `OnPeerLeave` the WebSocket request context, `OnPeerJoin` one derived from it that is also cancelled once the peer's connection ends, so the hook may wait on it. With `OnTokenAuth` they also run for a peer whose token is rejected, since a peer joins before it sends one. They run without the room locks, and neither runs for a request that never joins a room.
+
 ### Graceful shutdown
 
 `Server.Shutdown(ctx)` drains pending writes and closes peers. Adapters that implement `PersistenceAdapterContext` (v1.7.0) receive a context derived from the shutdown signal so they can abort in-flight DB calls instead of waiting for the driver's timeout.

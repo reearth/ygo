@@ -1134,6 +1134,36 @@ type Server struct {
 	// must be idempotent against repeated transitions.
 	OnFirstPeer func(ctx context.Context, room string)
 
+	// OnPeerJoin, if non-nil, fires once for each peer the server adds to a
+	// room, with no server lock held. It does not fire for a request refused
+	// before that. A peer is added on connect, before any in-band token, so
+	// with OnTokenAuth it also fires for a peer whose token is then rejected.
+	//
+	// The hook runs on its own goroutine, after OnFirstPeer returns if this
+	// connection triggered it, and beside the connection's handshake and read
+	// loop. The peer may exchange messages, and leave the room, before the hook
+	// returns. OnPeerLeave and the rest of the connection's teardown wait for
+	// it, and so does Shutdown.
+	//
+	// ctx derives from the request context and is also cancelled once the
+	// connection ends, so the hook may wait on it. A hook that ends its own
+	// connection thereby cancels ctx: it may call CloseRoom(room, true), but
+	// should pass CloseRoomContext a context.WithoutCancel(ctx).
+	OnPeerJoin func(ctx context.Context, room string)
+
+	// OnPeerLeave, if non-nil, fires once for each peer OnPeerJoin describes,
+	// after the server has removed it from the room and its OnPeerJoin has
+	// returned, with no server lock held. It fires however the connection
+	// ends, a forced CloseRoom and Shutdown included.
+	//
+	// ctx is the request context, which the end of the connection does not
+	// cancel but the embedder may have. Blocking here delays the release of the
+	// connection's MaxConnections and MaxPeersPerRoom slots, the last-peer
+	// flush and this connection's OnLastPeer. Hooks of different connections
+	// run concurrently, so OnLastPeer, OnUnloadDocument or a new OnFirstPeer
+	// for the room can run before another peer's OnPeerLeave.
+	OnPeerLeave func(ctx context.Context, room string)
+
 	// OnLastPeer, if non-nil, fires when a room transitions from 1 to 0
 	// peers — i.e. the last peer just disconnected. Useful for cool-down
 	// tasks (releasing caches, closing downstream connections, scheduling
@@ -1630,10 +1660,10 @@ func NewServer() *Server {
 //
 // It waits for every ServeHTTP call in progress to return, so no hook that
 // ServeHTTP calls (Authorize or AuthFunc, OnLoadDocument, OnFirstPeer,
-// OnTokenAuth, OnPeerUpdate, OnStateless, OnLastPeer, OnUnloadDocument) is
-// still running when it returns nil. A ServeHTTP call that begins after that
-// wait is not covered, so stop accepting connections first. A hook that never
-// returns holds Shutdown until ctx expires, and Shutdown then returns
+// OnPeerJoin, OnTokenAuth, OnPeerUpdate, OnStateless, OnPeerLeave, OnLastPeer,
+// OnUnloadDocument) is still running when it returns nil. A ServeHTTP call that
+// begins after that wait is not covered, so stop accepting connections first. A
+// hook that never returns holds Shutdown until ctx expires, and Shutdown then returns
 // ctx.Err(). So does a relay RoomActivated or RoomDeactivated call that a
 // connection started before Shutdown began and that waits on the relay
 // context, which Shutdown cancels only after this wait. A hook that calls
@@ -2477,6 +2507,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rm.mu.Unlock()
 	s.rmu.RUnlock()
 
+	ctx := r.Context()
+
 	// #60 — OnFirstPeer fires after all server locks are released so the
 	// hook is free to do blocking work (warm caches, open connections,
 	// emit metrics) without holding up other peers from joining. A panic
@@ -2484,26 +2516,35 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// continues regardless.
 	if firstPeer {
 		if hook := s.OnFirstPeer; hook != nil {
-			s.safeHook("OnFirstPeer", func() { hook(r.Context(), name) })
+			s.safeHook("OnFirstPeer", func() { hook(ctx, name) })
 		}
 	}
 
 	// Start the per-peer writer ONLY after the peer is registered with the
-	// room. From this point handleDisconnect (registered next) owns the
+	// room. From this point handleDisconnect (deferred below) owns the
 	// runWriter teardown via close(writeCh) + <-writerDone. Before this
 	// point, a TOCTOU loss returned without cleanup, leaking runWriter (#33).
 	go p.runWriter()
 
+	// On its own goroutine, so a hook that closes this connection and waits for
+	// its read loop, as CloseRoom(name, true) does, can return.
+	if hook := s.OnPeerJoin; hook != nil {
+		p.joinDone = make(chan struct{})
+		go func() {
+			defer close(p.joinDone)
+			s.safeHook("OnPeerJoin", func() { hook(p.ctx, name) })
+		}()
+	}
+
 	defer func() {
 		close(p.done) // H1: unblock the context-watcher goroutine
-		p.handleDisconnect()
+		p.handleDisconnect(ctx)
 		_ = ws.Close() // close errors during teardown are expected; not logged
 	}()
 
 	// Close the WebSocket when the embedder cancels the request context, or on
 	// Shutdown (shutdownCh). This unblocks the read loop below. net/http does
 	// not cancel the context of a hijacked connection before ServeHTTP returns.
-	ctx := r.Context()
 	go func() {
 		select {
 		case <-ctx.Done():

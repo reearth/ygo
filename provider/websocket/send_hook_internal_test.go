@@ -86,7 +86,7 @@ func TestUnit_Peer_EveryCloseDropsHeldMessages(t *testing.T) {
 			defer p.wmu.Unlock()
 			p.closeQueueLocked()
 		}},
-		{"handleDisconnect", func(p *peer) { p.handleDisconnect() }},
+		{"handleDisconnect", func(p *peer) { p.handleDisconnect(context.Background()) }},
 	}
 	for _, c := range closes {
 		t.Run(c.name, func(t *testing.T) {
