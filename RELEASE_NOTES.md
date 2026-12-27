@@ -1,3 +1,17 @@
+## v1.67.1
+
+**Who is affected:** anyone who applies updates from untrusted peers, including
+every `provider/websocket` server that accepts edits.
+
+No API or wire format change.
+
+**A small update can no longer make a document keep a large amount of memory.**
+An edit at a position inside an emoji splits it into two U+FFFD characters, as in
+Yjs, and copies the rest of the text run. A crafted update could make many such
+cuts in one run and leave a small piece holding on to each copy. A 27 KB update to
+a run of 8,192 emoji retained 180 MB, and twice the emoji retained four times as
+much. It now retains under 3 MB, in proportion to the text.
+
 ## v1.66.0
 
 **Who is affected:**

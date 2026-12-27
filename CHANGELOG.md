@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.67.1] — 2026-12-27
+
+### Security
+
+- **`crdt`: a small update can no longer make a document keep a large amount of
+  memory by cutting many emoji in half.** Each cut inside a surrogate pair copies
+  the rest of the run, and the next small piece kept that whole copy alive. A
+  27 KB update to a run of 8,192 emoji retained 180 MB, growing with the square
+  of the run's length. It now retains under 3 MB. The document and its encoded
+  updates are unchanged.
+
 ## [1.66.0] — 2026-12-27
 
 ### Added

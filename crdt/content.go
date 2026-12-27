@@ -104,11 +104,22 @@ func (c *ContentDeleted) Splice(offset int) Content {
 type ContentString struct {
 	Str      string
 	utf16Len int
+	// buf is nil unless Str lies in memory that needs tracking.
+	buf *stringBuf
+}
+
+// stringBuf describes the memory a ContentString's Str lies in.
+type stringBuf struct {
 	// grow holds Str's bytes with room to append, so a run that merges one
 	// transaction at a time costs amortised linear time. It is used only while
 	// its contents are exactly Str.
-	grow *strings.Builder
+	grow strings.Builder
+	// copied is the size of the copy a cut inside a surrogate pair made, else 0.
+	copied int
 }
+
+// maxUntrackedCopy is the largest copy a piece may keep alive whatever its size.
+const maxUntrackedCopy = 64
 
 func NewContentString(s string) *ContentString {
 	return &ContentString{Str: s, utf16Len: utf16Len(s)}
@@ -120,25 +131,53 @@ func NewContentString(s string) *ContentString {
 func (c *ContentString) Len() int          { return c.utf16Len }
 func (c *ContentString) IsCountable() bool { return true }
 func (c *ContentString) Copy() Content {
-	return &ContentString{Str: c.Str, utf16Len: c.utf16Len}
+	r := &ContentString{Str: c.Str, utf16Len: c.utf16Len}
+	if c.buf != nil {
+		r.track(c.buf.copied)
+	}
+	return r
 }
 func (c *ContentString) Splice(offset int) Content {
 	left, right := splitUTF16(c.Str, offset)
-	rightLen := c.utf16Len - offset
-	c.Str = left
-	c.utf16Len = offset
-	return &ContentString{Str: right, utf16Len: rightLen}
+	r := &ContentString{Str: right, utf16Len: c.utf16Len - offset}
+	leftCopy, rightCopy := 0, 0
+	if len(left)+len(right) != len(c.Str) { // the cut replaced a surrogate pair
+		leftCopy, rightCopy = len(left), len(right)
+	} else if c.buf != nil {
+		leftCopy, rightCopy = c.buf.copied, c.buf.copied
+	}
+	c.Str, c.utf16Len = left, offset
+	c.track(leftCopy)
+	r.track(rightCopy)
+	return r
+}
+
+// track records that Str lies in a copy of the given size, and gives Str its
+// own memory once it fills less than half of it. Otherwise n cuts inside
+// surrogate pairs could each leave a small piece holding a copy of the whole
+// rest of the run. Other pieces of a run stay shared, since they all lie in one
+// string.
+func (c *ContentString) track(copied int) {
+	c.buf = nil
+	switch {
+	case copied <= maxUntrackedCopy:
+	case 2*len(c.Str) < copied:
+		c.Str = strings.Clone(c.Str)
+	default:
+		c.buf = &stringBuf{copied: copied}
+	}
 }
 
 // append adds r's text to the end of c.
 func (c *ContentString) append(r *ContentString) {
-	if c.grow == nil || c.grow.String() != c.Str {
-		c.grow = &strings.Builder{}
-		c.grow.Grow(len(c.Str) + len(r.Str))
-		c.grow.WriteString(c.Str)
+	if c.buf == nil || c.buf.grow.String() != c.Str {
+		c.buf = &stringBuf{}
+		c.buf.grow.Grow(len(c.Str) + len(r.Str))
+		c.buf.grow.WriteString(c.Str)
 	}
-	c.grow.WriteString(r.Str)
-	c.Str = c.grow.String()
+	c.buf.grow.WriteString(r.Str)
+	c.Str = c.buf.grow.String()
+	c.buf.copied = 0
 	c.utf16Len += r.utf16Len
 }
 
