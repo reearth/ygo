@@ -211,6 +211,18 @@ func (p *peer) drainAcksLocked() (blocked bool) {
 	storedSeq := p.room.storedSeq.Load()
 	now := s.acksClock().now()
 	sent := 0
+	// trim drops the sent answers from the queue. It also runs by defer, so a
+	// panic on a later head leaves no sent answer for dropAcksLocked to count
+	// a second time.
+	trim := func() {
+		clear(p.acks[:sent]) // the array outlives them
+		p.acks = p.acks[sent:]
+		if len(p.acks) == 0 {
+			p.acks = nil
+		}
+		sent = 0
+	}
+	defer trim()
 	for sent < len(p.acks) {
 		h := &p.acks[sent]
 		if h.flag {
@@ -237,11 +249,7 @@ func (p *peer) drainAcksLocked() (blocked bool) {
 		}
 		sent++
 	}
-	clear(p.acks[:sent]) // the array outlives them
-	p.acks = p.acks[sent:]
-	if len(p.acks) == 0 {
-		p.acks = nil
-	}
+	trim()
 	if blocked {
 		p.stopAckTimerLocked()
 	} else {
