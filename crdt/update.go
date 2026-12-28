@@ -134,6 +134,77 @@ func ApplyUpdateV1With(doc *Doc, update []byte, origin any, opts ApplyOptions) (
 	return landed, held, err
 }
 
+// AppliedUpdate is what ApplyUpdateV1Seq reports about one apply.
+type AppliedUpdate struct {
+	// Landed is what a failed apply left in the document, as
+	// ApplyUpdateV1Landed reports it; nil when the apply succeeded.
+	Landed []byte
+	// Held is true when the document already held all of the update, so the
+	// apply changed and parked nothing.
+	Held bool
+	// Parked is true when, after the apply, the document does not hold all of
+	// the update: some of its structs or deletions wait for a missing
+	// predecessor (see PendingStats).
+	Parked bool
+	// Seq is the sequence number (see OnCommit) of the apply's commit when it
+	// changed the document, and otherwise of the document's last commit. Once
+	// every commit numbered up to Seq has been stored, the stored updates hold
+	// everything of the update the document integrated, including content an
+	// earlier commit brought whose observers have not run yet.
+	Seq uint64
+}
+
+// ApplyUpdateV1Seq is ApplyUpdateV1With that also reports whether anything of
+// update is left parked and which commit number covers what it integrated, all
+// decided under the lock the apply holds, so a concurrent apply cannot change
+// the answer. A persistence layer that stores a document's updates in commit
+// order can tell from Seq when an update is stored. Parked costs nothing when
+// the document holds nothing parked; otherwise update is decoded once more.
+func ApplyUpdateV1Seq(doc *Doc, update []byte, origin any, opts ApplyOptions) (res AppliedUpdate, err error) {
+	var failed *[]byte
+	doc.Transact(func(txn *Transaction) {
+		txn.Local = false
+		txn.boundScans(opts.MaxIntegrateScan)
+		txn.seqOut = &res.Seq
+		if err = applyV1Txn(txn, update); err != nil {
+			failed = new([]byte)
+			txn.landed = failed
+			return
+		}
+		store := txn.doc.store
+		changed := txn.changesDoc()
+		if changed && store.pending == nil && len(store.pendingDs.clients) == 0 {
+			return // nothing is parked in the document, so nothing of update is
+		}
+		structs, ds, decodeErr := decodeStructsV1(newScratchDoc(), update)
+		if decodeErr != nil {
+			// update applied, so it decodes; should it not, it is not shown held.
+			res.Parked = true
+			return
+		}
+		contains := storeContains(store, structs, ds)
+		res.Held = !changed && contains
+		res.Parked = !contains
+	}, origin)
+	if failed != nil {
+		res.Landed = *failed
+	}
+	return res, err
+}
+
+// DocContainsUpdateV1Seq is DocContainsUpdateV1 that also returns the sequence
+// number of the document's last commit (see OnCommit), read under the same
+// lock: when held is true, the commits numbered up to seq hold the update.
+func DocContainsUpdateV1Seq(doc *Doc, update []byte) (held bool, seq uint64, err error) {
+	structs, ds, err := decodeStructsV1(newScratchDoc(), update)
+	if err != nil {
+		return false, 0, err
+	}
+	doc.mu.RLock()
+	defer doc.mu.RUnlock()
+	return storeContains(doc.store, structs, ds), doc.commitSeq, nil
+}
+
 // encodeTxnV1Locked encodes the structs txn has added to the store so far, the
 // deletions it has made and the structs and deletions it parked, or returns nil
 // when there are none. Each client's new structs are found by binary search
