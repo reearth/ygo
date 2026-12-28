@@ -620,63 +620,22 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	// deadlock the loader's failure-path delete (which needs s.rmu). After the
 	// wait we re-look-up: the load may have failed and removed the placeholder, or
 	// the room may have been evicted/replaced.
-	s.rmu.Lock()
-	var rm *room
+	var adm closeAdmission
 	for {
-		if err := ctx.Err(); err != nil {
-			s.rmu.Unlock()
-			return err
+		adm = s.admitClose(ctx, name, force, within, only)
+		if adm.err != nil {
+			return adm.err
 		}
-		r, ok := s.rooms[name]
-		if !ok {
-			s.rmu.Unlock()
-			return ErrRoomNotFound
+		if adm.loading == nil {
+			break
 		}
 		select {
-		case <-r.ready:
-			rm = r
-		default:
-			s.rmu.Unlock()
-			select {
-			case <-r.ready:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-			s.rmu.Lock()
-			continue
+		case <-adm.loading:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		break
 	}
-
-	rm.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		rm.mu.Unlock()
-		s.rmu.Unlock()
-		return err
-	}
-	if (within != nil && rm.doc != within) || (only != nil && rm != only) {
-		// The name holds another room instance than the one the caller means.
-		rm.mu.Unlock()
-		s.rmu.Unlock()
-		return ErrRoomNotFound
-	}
-	// Refuse before closing any peer; the delete below checks again because
-	// both locks are released in between.
-	if err := rm.closeInUseErr(within, force); err != nil {
-		rm.mu.Unlock()
-		s.rmu.Unlock()
-		return err
-	}
-	if len(rm.peers) > 0 && !force {
-		rm.mu.Unlock()
-		s.rmu.Unlock()
-		return ErrRoomHasPeers
-	}
-
-	// Collect peers and done channels for force-close.
-	peers, dones := peerHandles(rm)
-	rm.mu.Unlock()
-	s.rmu.Unlock()
+	rm, peers, dones := adm.rm, adm.peers, adm.dones
 
 	// Close each connection outside the locks. handleDisconnect reacquires
 	// s.rmu and rm.mu, so we MUST have released both before entering this
@@ -694,9 +653,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	if err := waitClosePeers(waitCtx, dones); err != nil {
 		return err
 	}
-	rm.mu.Lock()
-	epoch := rm.epoch // after the leaves of the peers closed above
-	rm.mu.Unlock()
+	epoch := rm.currentEpoch() // after the leaves of the peers closed above
 
 	// FLUSH-BEFORE-EVICT (#175 follow-up). Make the pending coalesced batch
 	// durable while rm is still in s.rooms — before re-acquiring s.rmu to
@@ -717,6 +674,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	// A caller that left during a flush may have committed after it, so the
 	// close flushes again while the epoch moves.
 	var flushFailed bool
+	var deleted closePassResult
 	applyWaits := 0
 	for pass := 1; ; {
 		flushFailed = false
@@ -739,112 +697,44 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 			}
 		}
 
-		// Re-acquire locks to delete the room. Compare pointer identity so we
-		// don't delete a REPLACEMENT room that was created at the same key:
-		//   - handleDisconnect may have already deleted the original.
-		//   - A subsequent Apply or peer upgrade may have inserted a new room.
-		// In either case our work is done — return nil.
-		s.rmu.Lock()
-		if s.rooms[name] != rm {
-			s.rmu.Unlock()
+		res := s.closePass(waitCtx, rm, name, within, force, epoch, applyWaits < maxCloseApplyWaits, flushFailed)
+		switch res.step {
+		case closeGone:
 			// The close that removed this room owns its cleanup.
 			return waitCloseSignal(waitCtx, rm.persistDone)
-		}
-		// A peer or caller may have entered during the wait or flush, since rm
-		// stayed in s.rooms. Without force, a peer keeps the room; with force, rm
-		// leaves s.rooms under s.rmu, so these are the last peers. A caller keeps
-		// the room either way, as evictIdleRoom does.
-		rm.mu.Lock()
-		if err := waitCtx.Err(); err != nil {
-			rm.mu.Unlock()
-			s.rmu.Unlock()
-			return err
-		}
-		if err := rm.closeInUseErr(within, force); err != nil {
-			rm.mu.Unlock()
-			s.rmu.Unlock()
-			return err
-		}
-		if !force && len(rm.peers) > 0 {
-			rm.mu.Unlock()
-			s.rmu.Unlock()
-			return ErrRoomHasPeers
-		}
-		// An update still being applied may miss the flush, so close the peers
-		// (only they apply) and wait for them to leave with the room resident,
-		// where an observer of the apply can still Apply it; joins bring these,
-		// so the flushes they cost are not passes.
-		if rm.applying > 0 && applyWaits < maxCloseApplyWaits {
+		case closeRefused:
+			return res.err
+		case closeApplyWait:
+			// Joins bring these waits, so the flushes they cost are not passes.
 			applyWaits++
-			stop, _ := peerHandles(rm)
-			rm.mu.Unlock()
-			s.rmu.Unlock()
-			for _, p := range stop {
+			for _, p := range res.peers {
 				p.closeConn()
 			}
-			for _, p := range stop {
+			for _, p := range res.peers {
 				if err := waitCloseSignal(waitCtx, p.left); err != nil {
 					return err
 				}
 			}
-			rm.mu.Lock()
-			epoch = rm.epoch
-			rm.mu.Unlock()
+			epoch = rm.currentEpoch()
+			continue
+		case closeEpochMoved:
+			epoch = res.epoch
+			pass++
+			if pass > maxEvictFlushes {
+				if s.RoomIdleTimeout <= 0 {
+					s.deferEagerReap(name, rm)
+				}
+				if force {
+					return ErrRoomInUse
+				}
+				return ErrRoomHasPeers
+			}
 			continue
 		}
-		if rm.epoch == epoch && rm.applying == 0 {
-			break // both locks stay held for the delete below
-		}
-		epoch = rm.epoch
-		rm.mu.Unlock()
-		s.rmu.Unlock()
-		pass++
-		if pass > maxEvictFlushes {
-			if s.RoomIdleTimeout <= 0 {
-				s.deferEagerReap(name, rm)
-			}
-			if force {
-				return ErrRoomInUse
-			}
-			return ErrRoomHasPeers
-		}
+		deleted = res // closeDeleted
+		break
 	}
-	if s.CancelRoomCloseWaits && s.shuttingDown() {
-		rm.mu.Unlock()
-		s.rmu.Unlock()
-		return ErrServerShutdown
-	}
-	latePeers, lateDones := peerHandles(rm)
-	if err := waitCtx.Err(); err != nil {
-		rm.mu.Unlock()
-		s.rmu.Unlock()
-		return err
-	}
-	delete(s.rooms, name)
-	rm.closed = true
-	var finalized chan struct{}
-	if s.CancelRoomCloseWaits {
-		finalized = make(chan struct{})
-		if s.roomCloseDones == nil {
-			s.roomCloseDones = make(map[*room]chan struct{})
-		}
-		s.roomCloseDones[rm] = finalized
-	}
-	// The late peers' updates and a failed flush's batch reach the store only
-	// in the worker's exit flush, so a reload waits for the worker.
-	if len(latePeers) > 0 || flushFailed {
-		s.retireLocked(name, rm)
-	}
-	if rm.persistStop != nil {
-		select {
-		case <-rm.persistStop:
-			// already closed by handleDisconnect
-		default:
-			close(rm.persistStop)
-		}
-	}
-	rm.mu.Unlock()
-	s.rmu.Unlock()
+	latePeers, lateDones, finalized := deleted.peers, deleted.dones, deleted.finalized
 
 	if waitCtx.Done() == nil {
 		s.finalizeRoomClose(rm, name, latePeers, lateDones, finalized)
@@ -881,6 +771,154 @@ func (s *Server) finalizeRoomClose(rm *room, name string, peers []*peer, dones [
 			hook(context.Background(), name)
 		})
 	}
+}
+
+// closeAdmission is admitClose's verdict: the room and its peers to close, a
+// load to wait for before trying again, or the error the close returns.
+type closeAdmission struct {
+	rm      *room
+	peers   []*peer
+	dones   []chan struct{}
+	loading <-chan struct{}
+	err     error
+}
+
+// admitClose looks up the room a close means and admits the close, holding
+// s.rmu and the room's lock, which it releases by defer, so a panic under them
+// leaves the server usable. A room still loading is returned as loading, to be
+// waited for without the locks.
+func (s *Server) admitClose(ctx context.Context, name string, force bool, within *crdt.Doc, only *room) closeAdmission {
+	s.rmu.Lock()
+	defer s.rmu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return closeAdmission{err: err}
+	}
+	rm, ok := s.rooms[name]
+	if !ok {
+		return closeAdmission{err: ErrRoomNotFound}
+	}
+	select {
+	case <-rm.ready:
+	default:
+		return closeAdmission{loading: rm.ready}
+	}
+
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return closeAdmission{err: err}
+	}
+	if (within != nil && rm.doc != within) || (only != nil && rm != only) {
+		// The name holds another room instance than the one the caller means.
+		return closeAdmission{err: ErrRoomNotFound}
+	}
+	// Refuse before closing any peer; closePass checks again because both
+	// locks are released in between.
+	if err := rm.closeInUseErr(within, force); err != nil {
+		return closeAdmission{err: err}
+	}
+	if len(rm.peers) > 0 && !force {
+		return closeAdmission{err: ErrRoomHasPeers}
+	}
+	peers, dones := peerHandles(rm)
+	return closeAdmission{rm: rm, peers: peers, dones: dones}
+}
+
+// currentEpoch is rm.epoch, read under rm.mu.
+func (rm *room) currentEpoch() uint64 {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	return rm.epoch
+}
+
+// closeStep is what one pass of a close decided.
+type closeStep int
+
+const (
+	closeDeleted    closeStep = iota // the room left s.rooms; peers are the late ones
+	closeGone                        // name no longer holds rm
+	closeRefused                     // the close returns err
+	closeApplyWait                   // close peers, wait for them to leave, and pass again
+	closeEpochMoved                  // a commit landed since the flush; epoch is the new one
+)
+
+// closePassResult is closePass's decision and what it carries.
+type closePassResult struct {
+	step      closeStep
+	err       error
+	epoch     uint64
+	peers     []*peer
+	dones     []chan struct{}
+	finalized chan struct{}
+}
+
+// closePass decides, after a flush, whether the close deletes rm: it holds
+// s.rmu and rm.mu, released by defer, so a panic under them leaves the server
+// usable. Pointer identity guards against deleting a REPLACEMENT room created
+// at the same key: handleDisconnect may have deleted the original, or a later
+// Apply or peer upgrade inserted a new one; the close's work is then done.
+func (s *Server) closePass(waitCtx context.Context, rm *room, name string, within *crdt.Doc, force bool, epoch uint64, mayWaitApply, flushFailed bool) closePassResult {
+	s.rmu.Lock()
+	defer s.rmu.Unlock()
+	if s.rooms[name] != rm {
+		return closePassResult{step: closeGone}
+	}
+	// A peer or caller may have entered during the wait or flush, since rm
+	// stayed in s.rooms. Without force, a peer keeps the room; with force, rm
+	// leaves s.rooms under s.rmu, so these are the last peers. A caller keeps
+	// the room either way, as evictIdleRoom does.
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	if err := waitCtx.Err(); err != nil {
+		return closePassResult{step: closeRefused, err: err}
+	}
+	if err := rm.closeInUseErr(within, force); err != nil {
+		return closePassResult{step: closeRefused, err: err}
+	}
+	if !force && len(rm.peers) > 0 {
+		return closePassResult{step: closeRefused, err: ErrRoomHasPeers}
+	}
+	// An update still being applied may miss the flush, so close the peers
+	// (only they apply) and wait for them to leave with the room resident,
+	// where an observer of the apply can still Apply it.
+	if rm.applying > 0 && mayWaitApply {
+		stop, _ := peerHandles(rm)
+		return closePassResult{step: closeApplyWait, peers: stop}
+	}
+	if rm.epoch != epoch || rm.applying != 0 {
+		return closePassResult{step: closeEpochMoved, epoch: rm.epoch}
+	}
+	if s.CancelRoomCloseWaits && s.shuttingDown() {
+		return closePassResult{step: closeRefused, err: ErrServerShutdown}
+	}
+	latePeers, lateDones := peerHandles(rm)
+	if err := waitCtx.Err(); err != nil {
+		return closePassResult{step: closeRefused, err: err}
+	}
+	delete(s.rooms, name)
+	rm.closed = true
+	var finalized chan struct{}
+	if s.CancelRoomCloseWaits {
+		finalized = make(chan struct{})
+		if s.roomCloseDones == nil {
+			s.roomCloseDones = make(map[*room]chan struct{})
+		}
+		s.roomCloseDones[rm] = finalized
+	}
+	// The late peers' updates and a failed flush's batch reach the store only
+	// in the worker's exit flush, so a reload waits for the worker.
+	if len(latePeers) > 0 || flushFailed {
+		s.retireLocked(name, rm)
+	}
+	if rm.persistStop != nil {
+		select {
+		case <-rm.persistStop:
+			// already closed by handleDisconnect
+		default:
+			close(rm.persistStop)
+		}
+	}
+	return closePassResult{step: closeDeleted, peers: latePeers, dones: lateDones, finalized: finalized}
 }
 
 // peerHandles returns each peer in rm and its done channel; rm.mu must be held.
