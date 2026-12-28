@@ -82,6 +82,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   presence it had published.** The peer could no longer update or remove it, so it
   stayed frozen until the peer disconnected.
 
+### Security
+
+- **`crdt`: a small update can no longer make a document keep a large amount of
+  memory by cutting many emoji in half.** Each cut inside a surrogate pair copies
+  the rest of the run, and the next small piece kept that whole copy alive. A
+  27 KB update to a run of 8,192 emoji retained 180 MB, growing with the square
+  of the run's length. It now retains under 3 MB. The document and its encoded
+  updates are unchanged.
+
 ## [1.66.0] — 2026-12-27
 
 ### Added
