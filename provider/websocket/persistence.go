@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -207,6 +208,12 @@ func (s *Server) persistStranded(r *room, name string, extra *persistItem) {
 // state. An error wrapping ErrStorePermanent drops the batch and closes the room
 // (failPermanently).
 //
+// A merge that panics is a failed merge: the batch is stored update by update.
+// Any other panic in the worker ends that room instance as ErrStorePermanent
+// does, with 4205 "Reset Connection" for its peers, and answers an on-demand
+// flush it was serving; the process and the other rooms go on. Both panics are
+// logged with their stacks.
+//
 // Under StoredAck the worker also keeps the room's stored prefix: the highest
 // commit number at or below which every commit is stored (room.storedSeq), and
 // after each stored flush sends the SyncStatus answers it now covers
@@ -316,6 +323,28 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			}
 		}
 
+		// pendingAck is the on-demand flush being served, answered by the
+		// backstop below if the worker panics before it answers.
+		var pendingAck chan bool
+		// A panic anywhere else in this worker ends this room instance as a
+		// permanent store failure does (failPermanently): its unstored batch is
+		// dropped unanswered, nothing more of it is stored, and its peers are
+		// closed, so their clients resend what was not answered. The process
+		// and every other room go on. It runs before retire(), so a commit that
+		// meets the retired worker finds the instance failed and is dropped.
+		defer func() {
+			rv := recover()
+			if rv == nil {
+				return
+			}
+			log.Printf("ygo/websocket: PersistenceWorker panic for room %q: %v\n%s", name, rv, debug.Stack())
+			setRetained(false)
+			s.failPermanently(r, name, fmt.Errorf("persistence worker panicked: %v: %w", rv, ErrStorePermanent))
+			if pendingAck != nil {
+				pendingAck <- true // a dropped batch reports success, as flushDropped does
+			}
+		}()
+
 		// maybeVersion asks the adapter for a labelled version, but only when the
 		// room actually changed since the last one (dirtySinceVersion) and either
 		// the interval has elapsed or force is set (room unload). That pairing is
@@ -402,9 +431,9 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			return nil
 		}
 
-		// flush merges batch into one update and stores it. On merge failure it
-		// stores each update individually so a bad merge never drops data. Only
-		// flushStored makes the batch safe to discard; flushFailed (e.g. ctx
+		// flush merges batch into one update and stores it. On merge failure or
+		// panic it stores each update individually so a bad merge never drops
+		// data. Only flushStored makes the batch safe to discard; flushFailed (e.g. ctx
 		// cancelled at shutdown, or a transient store error) means the caller
 		// must RETAIN the batch so it can be re-flushed — otherwise a batch could
 		// be lost if a timer flush races with shutdown cancelling the worker ctx.
@@ -425,7 +454,7 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			case 1:
 				err = store(ctx, updates[0])
 			default:
-				merged, mergeErr := mergeFn(updates...)
+				merged, mergeErr := mergeUpdates(mergeFn, name, updates)
 				if mergeErr != nil {
 					log.Printf("ygo/websocket: merge of %d updates for room %q failed (%v); storing individually", len(updates), name, mergeErr)
 					for _, u := range updates {
@@ -644,7 +673,10 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 					retryT = nil
 					settleQueue(storeQueued(ctx))
 				case ack := <-r.flushReq:
-					ack <- drain(ctx)
+					pendingAck = ack
+					ok := drain(ctx)
+					pendingAck = nil
+					ack <- ok
 				case <-r.persistStop:
 					exit(false)
 					return
@@ -760,9 +792,11 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			case ack := <-r.flushReq:
 				// The just-arrived edit may still be in persistCh, not yet in
 				// batch — drain first so an on-demand flush never misses it.
+				pendingAck = ack
 				drainBuffered()
 				out := flush(context.Background(), batch)
 				settle(out)
+				pendingAck = nil
 				// Report success so teardown can gate eviction on real durability.
 				// On failure the batch is retained (not niled) for a later retry;
 				// a dropped batch reports success, as nothing is left to keep.
@@ -777,6 +811,19 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			}
 		}
 	}()
+}
+
+// mergeUpdates is mergeFn(updates...), with a panic returned as an error, so
+// that a merge that panics falls back, as a failed one does, to storing each
+// update by itself. The panic is logged with its stack.
+func mergeUpdates(mergeFn func(...[]byte) ([]byte, error), name string, updates [][]byte) (merged []byte, err error) {
+	defer func() {
+		if rv := recover(); rv != nil {
+			log.Printf("ygo/websocket: MergeUpdates panic for room %q: %v\n%s", name, rv, debug.Stack())
+			merged, err = nil, fmt.Errorf("merge panicked: %v", rv)
+		}
+	}()
+	return mergeFn(updates...)
 }
 
 // idleAfterRecovery makes a room without peers idle once its retained batch is
