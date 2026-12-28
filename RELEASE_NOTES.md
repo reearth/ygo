@@ -1,4 +1,4 @@
-## v1.67.1
+## v1.67.0
 
 **Who is affected:** anyone who applies updates from untrusted peers, including
 every `provider/websocket` server that accepts edits.
