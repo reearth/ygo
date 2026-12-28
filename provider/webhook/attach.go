@@ -7,15 +7,15 @@ import (
 	ygws "github.com/reearth/ygo/provider/websocket"
 )
 
-// AttachTo wires every relevant Server lifecycle hook to wh so the
-// webhook receives one Event per significant happening on every room
-// the server hosts:
+// AttachTo wires the room-level Server lifecycle hooks to wh:
 //
 //   - OnLoadDocument   → EventLoad (and registers OnUpdate → EventUpdate
 //     for that room's doc, so subsequent updates also flow)
 //   - OnUnloadDocument → EventUnload
 //   - OnFirstPeer      → EventConnect (first peer in this active session)
 //   - OnLastPeer       → EventDisconnect (last peer in this active session)
+//
+// The per-peer OnPeerJoin and OnPeerLeave hooks are not wired by AttachTo.
 //
 // AttachTo returns an idempotent detach function that unwires the four
 // hooks. It does NOT unsubscribe per-doc OnUpdate listeners — those

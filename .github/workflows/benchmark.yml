@@ -56,7 +56,7 @@ jobs:
       skip: ${{ steps.check.outputs.skip }}
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@v2.24.1
         with:
           egress-policy: audit
       - name: Look for a nightly that passed on this commit
@@ -83,7 +83,7 @@ jobs:
     timeout-minutes: ${{ (github.event_name == 'pull_request' || inputs.base != '') && 30 || 180 }}
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@v2.24.1
         with:
           egress-policy: audit
       - uses: actions/checkout@v7.0.1

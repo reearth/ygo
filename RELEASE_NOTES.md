@@ -1,3 +1,90 @@
+## v1.67.0
+
+**Who is affected:**
+
+- `provider/websocket` servers that want an edit acknowledged only once it is
+  stored, per-peer join and leave events, viewers' cursors, or control over when a
+  peer receives a message.
+- Servers that check an update against a user's permissions before applying it.
+- Servers with a cluster relay, or that change a connection to read-only with an
+  in-band token: stale presence is now removed.
+
+No wire format change. Every new feature is off by default.
+
+### An acknowledgement that means "stored"
+
+By @jpease (#479).
+
+`@hocuspocus/provider` keeps an edit until the server answers it with SyncStatus
+1. ygo sends that once the room has applied the edit, so an edit still waiting to be
+stored is lost if the process is killed. With `Server.StoredAck = true` the 1 is
+sent only once your persistence adapter has stored the edit.
+
+- A failed store is retried on its own timer (`RetainedRetryFirst`,
+  `RetainedRetryMax`), and `Shutdown` retries the final store until its context
+  ends, so give it a deadline.
+- An adapter error wrapping `ErrStorePermanent` closes the room, for a document
+  that can never be stored again.
+- `MaxPendingAcks`, `MaxAckDelay` and `MaxParkedAckBytes` bound what may wait.
+  They are off by default. `OnAckEvent`, `PendingAcks` and `OnRetainedBatch`
+  report what is waiting.
+- `OnLoadDocument` must not change the document under `StoredAck`: such a load
+  fails.
+- `PersistLocalOnly` is ignored under `StoredAck`, so with a relay every server
+  stores the edits it receives.
+
+An adapter that implements the optional `ResidentAdapter` is told which instance
+of a room each load, store and compaction belongs to.
+
+`crdt.ApplyUpdateV1Seq`, `crdt.DocContainsUpdateV1Seq` and `Doc.CommitSeq` give
+the commit number that covers an update.
+
+### Holding messages for a peer
+
+By @sjawhar (#461).
+
+`Server.OnPeerSend` is asked about each message for a peer and can hold it until a
+channel you return is closed. Messages keep their order. The hook must return at
+once, and must not call the server or read the document. Bound how long you hold:
+held messages fill the peer's write queue, and a full queue closes the peer.
+
+### Join and leave events for each peer
+
+By @sjawhar (#437).
+
+`Server.OnPeerJoin` and `Server.OnPeerLeave` run once for each connection, with
+its room and `Identity`. A leave never runs before its own join has returned. With
+`OnTokenAuth`, both also run for a peer whose token is then rejected.
+
+### Viewers' cursors
+
+By @sjawhar (#464).
+
+Set `ConnectionConfig.AwarenessWhileReadOnly` with `ReadOnly` to show a read-only
+peer's cursor to the others. Like a read-write peer, it can then also change the
+presence of other clients.
+
+### Inspecting an update before applying it
+
+By @4nd3r5on (#431).
+
+`Doc.ItemsFromUpdateV1` lists what an update would insert and into which type,
+`Doc.Item` returns a stored item with its neighbours, and `Doc.IndexOf` returns an
+item's position. If you use them to accept or refuse updates, read the
+`ItemsFromUpdateV1` documentation first: refuse an update that has an item with
+`ParentKnown` false, and let nothing change the document between the check and the
+apply.
+
+### Presence fixes
+
+**A user who left could stay visible on other servers of a cluster.** With
+`RoomIdleTimeout` 0, when the last peer of a room on one server left, the others
+were not told. They now are. A peer's presence is now removed before the last-peer
+flush and `OnLastPeer`, so that hook no longer sees it.
+
+**A connection made read-only by a token left its cursor behind.** Its presence is
+now removed, unless the token's config sets `AwarenessWhileReadOnly`.
+
 ## v1.66.0
 
 **Who is affected:**

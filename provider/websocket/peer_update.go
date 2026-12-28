@@ -100,16 +100,16 @@ func (c *PeerClose) Error() string {
 // to be closed, the close's sendable code and reason (see PeerUpdateHook). A
 // hook that panics is recovered and logged; the update stands applied only if
 // the hook's apply applied it.
-func (p *peer) applyPeerUpdate(update []byte) (applied, held bool, closeWith *PeerClose) {
+func (p *peer) applyPeerUpdate(update []byte) (applied bool, res crdt.AppliedUpdate, closeWith *PeerClose) {
 	hook := p.server.OnPeerUpdate
 	if hook == nil {
-		roomHeld, err := p.applyToRoom(update)
+		roomRes, err := p.applyToRoom(update)
 		if err != nil {
 			p.server.log().Debug("discarded unappliable sync message",
 				"room", p.roomName, "err", err)
-			return false, false, nil
+			return false, crdt.AppliedUpdate{}, nil
 		}
-		return true, roomHeld, nil
+		return true, roomRes, nil
 	}
 	// mu orders apply's start against the hook's return: a call that started
 	// first counts, and one after the return applies nothing. It is not held
@@ -119,7 +119,8 @@ func (p *peer) applyPeerUpdate(update []byte) (applied, held bool, closeWith *Pe
 		mu               sync.Mutex
 		called, returned bool
 		applyErr         error
-		applyHeld        bool
+		applyRes         crdt.AppliedUpdate
+		completed        bool // false after apply ran only if an observer panicked
 		applyDone        = make(chan struct{})
 	)
 	apply := func() error {
@@ -135,7 +136,8 @@ func (p *peer) applyPeerUpdate(update []byte) (applied, held bool, closeWith *Pe
 		called = true
 		mu.Unlock()
 		defer close(applyDone)
-		applyHeld, applyErr = p.applyToRoom(update)
+		applyRes, applyErr = p.applyToRoom(update)
+		completed = true
 		return applyErr
 	}
 	var hookErr error
@@ -150,18 +152,23 @@ func (p *peer) applyPeerUpdate(update []byte) (applied, held bool, closeWith *Pe
 		<-applyDone // an apply that started before the return finishes first
 	}
 	if ranApply && applyErr == nil {
-		return true, applyHeld, nil
+		if !completed && p.server.storedAck() {
+			// The panic lost the commit number the answer must wait for.
+			held, seq := p.roomHoldsSeq(update)
+			applyRes = crdt.AppliedUpdate{Seq: seq, Parked: !held}
+		}
+		return true, applyRes, nil
 	}
 	p.server.log().Debug("peer update refused", "room", p.roomName,
 		"hookErr", hookErr, "applyErr", applyErr)
 	var refusal *PeerClose
 	if errors.As(hookErr, &refusal) && refusal != nil {
 		if code, reason, ok := sendableClose(refusal.Code, refusal.Reason); ok {
-			return false, false, &PeerClose{Code: code, Reason: reason}
+			return false, crdt.AppliedUpdate{}, &PeerClose{Code: code, Reason: reason}
 		}
 	} else if ranApply {
 		// The room did not take the update: answered as without a hook.
-		return false, false, nil
+		return false, crdt.AppliedUpdate{}, nil
 	}
-	return false, false, &PeerClose{Code: wsCodeResetConnection, Reason: wsReasonResetConnection}
+	return false, crdt.AppliedUpdate{}, &PeerClose{Code: wsCodeResetConnection, Reason: wsReasonResetConnection}
 }
