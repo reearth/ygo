@@ -30,6 +30,9 @@ type persistItem struct {
 // sendable, else with 4205 "Reset Connection". Any other store error is taken
 // as transient: the batch is kept and stored again (RetainedRetryFirst). An
 // answer 1 sent before a permanent error from Compact is not taken back.
+//
+// A panic in a room's persistence worker outside the merge ends that room
+// instance in the same way, with no adapter error (see startPersistenceWorker).
 var ErrStorePermanent = errors.New("ygo/websocket: store failed permanently")
 
 // flushOutcome is what one flush did with its batch.
@@ -208,11 +211,15 @@ func (s *Server) persistStranded(r *room, name string, extra *persistItem) {
 // state. An error wrapping ErrStorePermanent drops the batch and closes the room
 // (failPermanently).
 //
-// A merge that panics is a failed merge: the batch is stored update by update.
-// Any other panic in the worker ends that room instance as ErrStorePermanent
-// does, with 4205 "Reset Connection" for its peers, and answers an on-demand
-// flush it was serving; the process and the other rooms go on. Both panics are
-// logged with their stacks.
+// A merge that panics is a failed merge: the batch is stored update by update,
+// and the first such panic of a residency is logged with its stack. The rows
+// it stores are the updates themselves, so an adapter that merges them with
+// the same function on the next load may fail that load (a load that panics
+// is a load error) until the merge is fixed. Any other panic in the worker ends
+// that room instance as ErrStorePermanent does, with 4205 "Reset Connection"
+// for its peers, and answers an on-demand flush it was serving; the process
+// and the other rooms go on. It is logged with its stack. A panic in that
+// ending is logged too, and leaves the instance failed.
 //
 // Under StoredAck the worker also keeps the room's stored prefix: the highest
 // commit number at or below which every commit is stored (room.storedSeq), and
@@ -332,17 +339,24 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 		// closed, so their clients resend what was not answered. The process
 		// and every other room go on. It runs before retire(), so a commit that
 		// meets the retired worker finds the instance failed and is dropped.
+		// The instance is marked failed and a waiting flush answered first; the
+		// report and OnRetainedBatch run after, under a recover of their own, so
+		// a second panic there is logged and the instance stays failed. A
+		// standard logger whose writer panics still ends the process.
 		defer func() {
 			rv := recover()
 			if rv == nil {
 				return
 			}
-			log.Printf("ygo/websocket: PersistenceWorker panic for room %q: %v\n%s", name, rv, debug.Stack())
-			setRetained(false)
+			stack := debug.Stack()
 			s.failPermanently(r, name, fmt.Errorf("persistence worker panicked: %v: %w", rv, ErrStorePermanent))
 			if pendingAck != nil {
 				pendingAck <- true // a dropped batch reports success, as flushDropped does
 			}
+			recoverLogged("PersistenceWorkerCleanup", name, func() {
+				log.Printf("ygo/websocket: PersistenceWorker panic for room %q: %v\n%s", name, rv, stack)
+				setRetained(false)
+			})
 		}()
 
 		// maybeVersion asks the adapter for a labelled version, but only when the
@@ -431,6 +445,11 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			return nil
 		}
 
+		// mergePanicked is set once a merge of this residency panicked: the
+		// panic's stack is logged the first time only, as a merge that panics
+		// on a batch usually panics on every later batch that holds it.
+		mergePanicked := false
+
 		// flush merges batch into one update and stores it. On merge failure or
 		// panic it stores each update individually so a bad merge never drops
 		// data. Only flushStored makes the batch safe to discard; flushFailed (e.g. ctx
@@ -454,7 +473,7 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			case 1:
 				err = store(ctx, updates[0])
 			default:
-				merged, mergeErr := mergeUpdates(mergeFn, name, updates)
+				merged, mergeErr := mergeUpdates(mergeFn, name, updates, &mergePanicked)
 				if mergeErr != nil {
 					log.Printf("ygo/websocket: merge of %d updates for room %q failed (%v); storing individually", len(updates), name, mergeErr)
 					for _, u := range updates {
@@ -815,15 +834,30 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 
 // mergeUpdates is mergeFn(updates...), with a panic returned as an error, so
 // that a merge that panics falls back, as a failed one does, to storing each
-// update by itself. The panic is logged with its stack.
-func mergeUpdates(mergeFn func(...[]byte) ([]byte, error), name string, updates [][]byte) (merged []byte, err error) {
+// update by itself. The first panic of a residency (*panicked false) is logged
+// with its stack; every one is reported by the fallback's own line.
+func mergeUpdates(mergeFn func(...[]byte) ([]byte, error), name string, updates [][]byte, panicked *bool) (merged []byte, err error) {
 	defer func() {
 		if rv := recover(); rv != nil {
-			log.Printf("ygo/websocket: MergeUpdates panic for room %q: %v\n%s", name, rv, debug.Stack())
+			if !*panicked {
+				*panicked = true
+				log.Printf("ygo/websocket: MergeUpdates panic for room %q: %v\n%s", name, rv, debug.Stack())
+			}
 			merged, err = nil, fmt.Errorf("merge panicked: %v", rv)
 		}
 	}()
 	return mergeFn(updates...)
+}
+
+// recoverLogged runs fn, logging a panic in it as op's for room name instead
+// of letting it end the process.
+func recoverLogged(op, name string, fn func()) {
+	defer func() {
+		if rv := recover(); rv != nil {
+			log.Printf("ygo/websocket: %s panic for room %q: %v\n%s", op, name, rv, debug.Stack())
+		}
+	}()
+	fn()
 }
 
 // idleAfterRecovery makes a room without peers idle once its retained batch is
@@ -871,6 +905,14 @@ func (s *Server) failPermanently(r *room, name string, err error) {
 // identity so a later instance of the name survives. A caller inside the room
 // refuses the close, so it is retried until r is gone or the server shuts down.
 func (s *Server) dropRoomPermanent(r *room, name string) {
+	// It runs on its own goroutine: a panic in the close is logged, and the
+	// instance stays failed (r.permanent), so a peer that joins it is still
+	// closed (closeIfPermanent) and nothing more of it is stored.
+	defer func() {
+		if rv := recover(); rv != nil {
+			log.Printf("ygo/websocket: ClosePermanent panic for room %q: %v\n%s", name, rv, debug.Stack())
+		}
+	}()
 	r.mu.Lock()
 	peers := make([]*peer, 0, len(r.peers))
 	for p := range r.peers {

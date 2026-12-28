@@ -1,8 +1,13 @@
 package websocket
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,6 +49,35 @@ func (a *failRoomAdapter) StoreUpdateContext(ctx context.Context, name string, u
 	return a.recordAdapter.StoreUpdateContext(ctx, name, u)
 }
 
+// logBuffer is a bytes.Buffer safe for the standard logger's writes from
+// several goroutines.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) count(s string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.Count(b.buf.String(), s)
+}
+
+// captureLog routes the standard logger to a buffer until t ends.
+func captureLog(t *testing.T) *logBuffer {
+	t.Helper()
+	b := &logBuffer{}
+	prev := log.Writer()
+	log.SetOutput(b)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return b
+}
+
 // resident reports whether name holds instance r.
 func resident(s *Server, name string, r *room) bool {
 	s.rmu.Lock()
@@ -54,6 +88,7 @@ func resident(s *Server, name string, r *room) bool {
 // A merge that panics falls back to storing each update by itself, as a merge
 // error does: nothing is lost, and the room stays open.
 func TestPersistCoalesce_MergePanicFallsBack(t *testing.T) {
+	logs := captureLog(t)
 	a := &recordAdapter{}
 	fc := newFakeClock()
 	s := newCoalesceServer(a, fc, 50*time.Millisecond, 500*time.Millisecond)
@@ -62,17 +97,20 @@ func TestPersistCoalesce_MergePanicFallsBack(t *testing.T) {
 	require.NoError(t, err)
 
 	const n = 3
-	for range n {
-		applyEdit(r, "q", 0)
+	for batch := 1; batch <= 2; batch++ {
+		for range n {
+			applyEdit(r, "q", 0)
+		}
+		var last *fakeTimer
+		for range n {
+			last = fc.nextTimerOfDur(t, 50*time.Millisecond)
+		}
+		last.fire()
+		assert.Eventually(t, func() bool { return a.count() == batch*n }, time.Second, 5*time.Millisecond,
+			"a merge panic should fall back to individual stores")
 	}
-	var last *fakeTimer
-	for range n {
-		last = fc.nextTimerOfDur(t, 50*time.Millisecond)
-	}
-	last.fire()
-
-	assert.Eventually(t, func() bool { return a.count() == n }, time.Second, 5*time.Millisecond,
-		"a merge panic should fall back to individual stores")
+	assert.Equal(t, 1, logs.count("MergeUpdates panic for room"), "a merge that keeps panicking logs its stack once")
+	assert.Equal(t, 2, logs.count("storing individually"), "each fallback is reported")
 	assert.False(t, r.permanent.Load(), "a merge panic must not end the room")
 	assert.True(t, resident(s, "doc1", r), "a merge panic must not close the room")
 	require.NoError(t, s.Shutdown(context.Background()))
@@ -120,4 +158,48 @@ func TestPersistCoalesce_WorkerPanicEndsOnlyItsRoom(t *testing.T) {
 	assert.True(t, resident(s, "doc2", other))
 	require.NoError(t, s.Shutdown(context.Background()))
 	assert.Equal(t, 1, a.count(), "nothing of the ended room reached the store")
+}
+
+// On the strict path (no coalescing), a panic while the worker serves an
+// on-demand flush answers that flush and ends the room.
+func TestPersistStrict_WorkerPanicAnswersTheFlush(t *testing.T) {
+	const retry = 7 * time.Millisecond
+	a := &failRoomAdapter{room: "doc1"}
+	fc := newFakeClock()
+	s := newCoalesceServer(a, fc, -1, 0)
+	s.clock = panickingClock{fakeClock: fc, at: 2 * retry} // the retry's first backoff panics
+	s.RetainedRetryFirst, s.RetainedRetryMax = retry, time.Second
+	r, _, err := s.getOrCreateRoom(context.Background(), "doc1")
+	require.NoError(t, err)
+	s.releaseInflight(r)
+
+	applyEdit(r, "x", 0)
+	fc.nextTimerOfDur(t, retry) // the store failed and its retry is armed
+	ack := make(chan bool, 1)
+	r.flushReq <- ack // the store fails again, and arming the doubled wait panics
+	select {
+	case ok := <-ack:
+		assert.True(t, ok)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the flush waiting on the panicked worker was never answered")
+	}
+	assert.Eventually(t, func() bool { return !resident(s, "doc1", r) }, 2*time.Second, 5*time.Millisecond)
+	assert.True(t, r.permanent.Load())
+}
+
+// A panic while a failed room is being closed, on that close's own goroutine,
+// is logged; the instance stays failed and the process goes on.
+func TestUnit_DropRoomPermanent_PanicIsContained(t *testing.T) {
+	logs := captureLog(t)
+	s := NewServer()
+	r, _, err := s.getOrCreateRoom(context.Background(), "r")
+	require.NoError(t, err)
+	s.releaseInflight(r)
+	r.mu.Lock()
+	r.peers[nil] = struct{}{} // closing it panics
+	r.mu.Unlock()
+
+	s.failPermanently(r, "r", fmt.Errorf("gone: %w", ErrStorePermanent))
+	assert.Eventually(t, func() bool { return logs.count("ClosePermanent panic for room") == 1 }, 2*time.Second, 5*time.Millisecond)
+	assert.True(t, r.permanent.Load(), "the instance stays failed")
 }
