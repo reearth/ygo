@@ -56,6 +56,10 @@ var applyForms = []struct {
 		_, _, err := ApplyUpdateV1With(doc, update, origin, optsFor(doc, origin))
 		return err
 	}},
+	{"V1Seq", func(doc *Doc, update []byte, origin any) error {
+		_, err := ApplyUpdateV1Seq(doc, update, origin, optsFor(doc, origin))
+		return err
+	}},
 	{"V2", func(doc *Doc, update []byte, origin any) error {
 		v2, err := UpdateV1ToV2(update)
 		if err != nil {

@@ -39,7 +39,8 @@ type peer struct {
 	dequeued      uint64
 	handshakeFrom uint64
 	handshakeTo   uint64
-	writeBudget   int64 // Server.PeerWriteQueueBytes when the peer connected
+	writeBudget   int64         // Server.PeerWriteQueueBytes when the peer connected
+	joinDone      chan struct{} // closed when OnPeerJoin returns; nil if no join hook ran
 	// needsResync is set (under wmu) when a broadcast is dropped because writeCh
 	// was full under SlowPeerResync. runWriter clears it and sends a full-state
 	// resync once the queue drains, so the peer converges without a reconnect.
@@ -48,7 +49,8 @@ type peer struct {
 	closeCode         int           // #104: WS close code queued via enqueueClose (0 = none)
 	closeReason       string        // #104: WS close reason accompanying closeCode
 	limiter           *rate.Limiter // per-peer inbound-message rate limiter; nil = unlimited (#51)
-	readOnly          bool          // sync updates and awareness do not change the room; awareness gets an empty response
+	readOnly          bool          // sync updates do not change the room; nor does awareness, which gets an empty response, unless awarenessWhileRO
+	awarenessWhileRO  bool          // ConnectionConfig.AwarenessWhileReadOnly: while readOnly, awareness is applied and relayed as a read-write peer's; set with readOnly and read on the read loop
 	identity          any           // ConnectionConfig.Identity, handed to OnPeerUpdate; set and read on the read loop
 	hocuspocusFraming bool          // #104: docName-prefixed framing for this connection
 	inputClosed       atomic.Bool   // set before the server closes, or starts to close, the connection while the read loop runs; the read loop drops input from then on
@@ -56,14 +58,31 @@ type peer struct {
 	// Server.MaxIntegrateScan until the peer's next SyncStep2.
 	askedForRest atomic.Bool
 	// ctx is the request context ServeHTTP served this connection on, which
-	// Server.OnTokenAuthContext receives; closeConn and ServeHTTP's return
-	// cancel it.
+	// Server.OnTokenAuthContext and Server.OnPeerJoin receive; closeConn and
+	// handleDisconnect cancel it.
 	ctx       context.Context
 	cancelCtx context.CancelFunc
 
 	// disconnectOnce runs handleDisconnect's teardown once when callers race,
 	// such as closeConn() waking the read loop during a ctx-cancel teardown.
 	disconnectOnce sync.Once
+
+	// held is the messages OnPeerSend held, in order; heldClosed is set once the
+	// peer is closing and holds no more. Both are under wmu. heldKick wakes
+	// runWriter when held gains a first message.
+	held       []heldMessage
+	heldClosed bool
+	heldKick   chan struct{}
+
+	// The SyncStatus answers waiting under StoredAck (ack.go), guarded by
+	// ackMu: the queue, the stop function of the MaxAckDelay timer for its
+	// head, and ackDone, set once the queue is dropped for good.
+	ackMu        sync.Mutex
+	acks         []ackEntry
+	ackTimerStop func() bool
+	ackDone      bool
+	// acksBlocked is set while due answers wait for room in writeCh; under wmu.
+	acksBlocked bool
 }
 
 // readOnlyAwarenessResponse is an awareness update with no entries, sent so a
@@ -126,8 +145,10 @@ func (p *peer) handleMessage(data []byte) {
 				"room", p.roomName, "err", err)
 			return
 		}
-		if p.readOnly {
-			// A viewer cannot change shared awareness, but its provider needs a reply to stay connected.
+		if p.readOnly && !p.awarenessWhileRO {
+			// A viewer cannot change shared awareness unless its connection keeps
+			// it (ConnectionConfig.AwarenessWhileReadOnly), but its provider needs
+			// a reply to stay connected.
 			p.write(readOnlyAwarenessResponse[:])
 			return
 		}
@@ -276,45 +297,66 @@ func (p *peer) handleMessage(data []byte) {
 // decode is answered 0, where @hocuspocus/server closes with 4403, which would
 // stop @hocuspocus/provider from reconnecting. A sync message whose own framing
 // does not decode never reaches here: see discardMalformedSync.
+//
+// Under StoredAck an answer 1 waits until what it answers is stored (see
+// Server.StoredAck and peer.answer); answers keep their order either way.
 func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 	if p.readOnly {
 		if p.hocuspocusFraming {
-			p.sendSyncStatus(subType == ygsync.MsgSyncStep2 && p.roomHolds(update))
+			if subType != ygsync.MsgSyncStep2 {
+				p.answer(false, 0, nil)
+				return
+			}
+			held, seq := p.roomHoldsSeq(update)
+			p.answer(held, seq, nil)
 		}
 		return
 	}
 	if subType == ygsync.MsgSyncStep2 {
 		p.askedForRest.Store(false)
 	}
-	applied, held, closeWith := p.applyPeerUpdate(update)
+	applied, res, closeWith := p.applyPeerUpdate(update)
 	if !applied {
-		p.sendSyncStatus(false)
+		p.answer(false, 0, nil)
 		if closeWith != nil {
 			p.enqueueClose(closeWith.Code, closeWith.Reason)
 		}
 		return
 	}
-	if !held {
+	if !res.Held {
 		p.broadcastSync(payload)
 	}
-	p.sendSyncStatus(true)
+	if res.Parked && subType == ygsync.MsgUpdate {
+		// An Update is one local transaction of its sender, which waits on
+		// content the room lacks: answered once the room holds all of it.
+		p.answer(true, 0, update)
+		return
+	}
+	if res.Parked && p.server.storedAck() {
+		// A SyncStep2 carries the sender's own pending structs, which may never
+		// complete; its own edits integrated, so it is answered for them.
+		p.server.ackEvent(p.roomName, AckStep2ParkedRemainder, 0)
+	}
+	p.answer(true, res.Seq, nil)
 }
 
 // errRoomClosed refuses an update to a room CloseRoom has removed.
 var errRoomClosed = errors.New("ygo/websocket: room closed")
 
 // applyToRoom applies update to the room's document and reports whether the
-// room already held all of it. An update that fails partway can leave part of
-// itself in the room, integrated or parked; applyToRoom then broadcasts that
-// part, and only that part, to the room's other peers. When the bound stopped it and that part is not empty,
-// it also sends the peer a SyncStep1 so its client answers with the rest; it
-// asks again only once the peer has sent a SyncStep2.
-func (p *peer) applyToRoom(update []byte) (bool, error) {
+// room already held all of it and, under StoredAck, whether any of it is left
+// parked and which commit number covers it (crdt.ApplyUpdateV1Seq). An update
+// that fails partway can leave part of itself in the room, integrated or
+// parked; applyToRoom then broadcasts that part, and only that part, to the
+// room's other peers. When the bound stopped it and that part is not empty, it
+// also sends the peer a SyncStep1 so its client answers with the rest; it asks
+// again only once the peer has sent a SyncStep2.
+func (p *peer) applyToRoom(update []byte) (crdt.AppliedUpdate, error) {
 	rm := p.room
 	rm.mu.Lock()
 	if rm.closed {
 		rm.mu.Unlock()
-		return false, errRoomClosed
+		return crdt.AppliedUpdate{}, errRoomClosed
 	}
 	rm.applying++
 	rm.mu.Unlock()
@@ -324,26 +366,33 @@ func (p *peer) applyToRoom(update []byte) (bool, error) {
 		rm.mu.Unlock()
 	}()
 	opts := crdt.ApplyOptions{MaxIntegrateScan: p.server.MaxIntegrateScan}
-	landed, held, err := crdt.ApplyUpdateV1With(p.room.doc, update, p, opts)
-	if err != nil && landed != nil {
-		p.broadcastSync(ygsync.EncodeUpdate(landed))
+	var res crdt.AppliedUpdate
+	var err error
+	if p.server.storedAck() {
+		res, err = crdt.ApplyUpdateV1Seq(p.room.doc, update, p, opts)
+	} else {
+		res.Landed, res.Held, err = crdt.ApplyUpdateV1With(p.room.doc, update, p, opts)
+	}
+	if err != nil && res.Landed != nil {
+		p.broadcastSync(ygsync.EncodeUpdate(res.Landed))
 		if errors.Is(err, crdt.ErrIntegrateScanBudget) && p.askedForRest.CompareAndSwap(false, true) {
 			p.sendSync(ygsync.EncodeSyncStep1(rm.doc))
 		}
 	}
-	return held, err
+	return res, err
 }
 
-// roomHolds reports whether the room's document already holds everything the
-// V1 update carries. An update that does not decode is not held.
-func (p *peer) roomHolds(update []byte) bool {
-	held, err := crdt.DocContainsUpdateV1(p.room.doc, update)
+// roomHoldsSeq reports whether the room's document already holds everything
+// the V1 update carries, with the commit number read under the same lock (see
+// crdt.DocContainsUpdateV1Seq). An update that does not decode is not held.
+func (p *peer) roomHoldsSeq(update []byte) (bool, uint64) {
+	held, seq, err := crdt.DocContainsUpdateV1Seq(p.room.doc, update)
 	if err != nil {
 		p.server.log().Debug("read-only sync message does not decode",
 			"room", p.roomName, "err", err)
-		return false
+		return false, 0
 	}
-	return held
+	return held, seq
 }
 
 // sendSyncStatus writes a SyncStatus (tag 8) frame carrying 1 when applied is
@@ -414,8 +463,11 @@ func (p *peer) handleAuth(dec *encoding.Decoder) {
 		return
 	}
 
-	// safe: both are only read on this read-loop goroutine
-	p.readOnly, p.identity = cfg.ReadOnly, cfg.Identity
+	// safe: all three are only read on this read-loop goroutine
+	p.readOnly, p.awarenessWhileRO, p.identity = cfg.ReadOnly, cfg.AwarenessWhileReadOnly, cfg.Identity
+	if p.readOnly && !p.awarenessWhileRO {
+		p.removeOwnAwareness() // the peer can no longer update or remove it
+	}
 	scope := "read-write"
 	if cfg.ReadOnly {
 		scope = "readonly"
@@ -485,6 +537,7 @@ func (p *peer) enqueueClose(code int, reason string) {
 	}
 	p.closeCode = code
 	p.closeReason = reason
+	p.closeHeldLocked()
 	p.wmu.Unlock()
 
 	func() {
@@ -605,14 +658,24 @@ func awarenessFanout(aw *awareness.Awareness, frame []byte, res awareness.ApplyR
 // disconnectOnce ensures the full teardown body runs at most once even when
 // multiple callers race — e.g. broadcast()'s closeConn() waking the read loop
 // while the ctx-cancel goroutine concurrently reaches this point.
-func (p *peer) handleDisconnect() {
+func (p *peer) handleDisconnect(ctx context.Context) {
 	p.disconnectOnce.Do(func() {
+		// Before the waits below, so a join hook waiting on it returns now.
+		if p.cancelCtx != nil {
+			p.cancelCtx()
+		}
+
+		p.ackMu.Lock()
+		p.dropAcksLocked()
+		p.ackMu.Unlock()
+
 		// H2: mark closed so concurrent broadcast writes skip this peer.
 		// Close writeCh after marking closed so runWriter can drain and exit.
 		// Both operations are done under wmu so broadcast() sees a consistent
 		// state (closed=true is visible before writeCh is closed).
 		p.wmu.Lock()
 		p.closed = true
+		p.closeHeldLocked()
 		close(p.writeCh)
 		p.wmu.Unlock()
 
@@ -641,6 +704,19 @@ func (p *peer) handleDisconnect() {
 		p.server.rmu.Unlock()
 		if p.left != nil {
 			close(p.left)
+		}
+
+		// Before any eviction below stops the relay lane, and guarded so that an
+		// embedder's panicking observer cannot end the teardown.
+		p.server.safeHook("awareness observer", p.removeOwnAwareness)
+
+		// After close(p.left): a join hook may be inside a CloseRoom that waits
+		// for this peer to leave.
+		if p.joinDone != nil {
+			<-p.joinDone
+		}
+		if hook := p.server.OnPeerLeave; hook != nil {
+			p.server.safeHook("OnPeerLeave", func() { hook(ctx, p.info()) })
 		}
 
 		// Release semaphore slots now that the peer has left. These run
@@ -786,27 +862,37 @@ func (p *peer) handleDisconnect() {
 				})
 			}
 		}
-
-		p.cidMu.Lock()
-		clientIDs := make([]uint64, 0, len(p.clientIDs))
-		for id := range p.clientIDs {
-			clientIDs = append(clientIDs, id)
-		}
-		p.cidMu.Unlock()
-
-		if len(clientIDs) == 0 {
-			return
-		}
-
-		removalBytes := encodeAwarenessRemoval(p.room.awareness, clientIDs)
-		if removalBytes == nil {
-			return
-		}
-		if err := p.room.awareness.ApplyUpdate(removalBytes, nil); err != nil {
-			p.server.log().Warn("apply removal awareness failed", "room", p.roomName, "err", err)
-		}
-		p.broadcastAwareness(removalBytes)
 	})
+}
+
+// removeOwnAwareness removes the presence of this peer's clients and tells the
+// room, keeping any whose removal lost to a newer update for a later call.
+func (p *peer) removeOwnAwareness() {
+	p.cidMu.Lock()
+	clientIDs := make([]uint64, 0, len(p.clientIDs))
+	for id := range p.clientIDs {
+		clientIDs = append(clientIDs, id)
+	}
+	p.cidMu.Unlock()
+	if len(clientIDs) == 0 {
+		return
+	}
+	removalBytes := encodeAwarenessRemoval(p.room.awareness, clientIDs)
+	if removalBytes == nil {
+		return
+	}
+	if err := p.room.awareness.ApplyUpdate(removalBytes, nil); err != nil {
+		p.server.log().Warn("apply removal awareness failed", "room", p.roomName, "err", err)
+	}
+	live := p.room.awareness.GetStates()
+	p.cidMu.Lock()
+	for _, id := range clientIDs {
+		if _, ok := live[id]; !ok {
+			delete(p.clientIDs, id)
+		}
+	}
+	p.cidMu.Unlock()
+	p.broadcastAwareness(removalBytes)
 }
 
 // encodeAwarenessRemoval builds a raw awareness update that marks the given
@@ -1010,11 +1096,14 @@ func (p *peer) closeConn() {
 // and marks it so that the overflow is logged once.
 func (p *peer) closeQueueLocked() {
 	p.queueClosed = true
+	p.closeHeldLocked()
 	p.closeConn()
 }
 
 // runWriter is the dedicated per-peer broadcast writer, serialising writeCh
-// to the connection until writeCh closes or a write fails.
+// to the connection until writeCh closes or a write fails. With
+// Server.OnPeerSend set it also moves the messages the hook held into
+// writeCh as their waits close (nextFrame).
 //
 // This pattern mirrors Rust yrs-warp's per-peer sink task. It replaces
 // the previous "spawn one goroutine per peer per broadcast" model, which
@@ -1022,7 +1111,11 @@ func (p *peer) closeQueueLocked() {
 // and had no backpressure mechanism.
 func (p *peer) runWriter() {
 	defer close(p.writerDone)
-	for data := range p.writeCh {
+	for {
+		data, ok := p.nextFrame()
+		if !ok {
+			return
+		}
 		if data == nil {
 			// close-directive sentinel (#104 G1): flush is done; emit the WS
 			// close control frame on this goroutine, then stop.
@@ -1037,6 +1130,7 @@ func (p *peer) runWriter() {
 		if !p.writeToConn(data) {
 			return
 		}
+		p.resumeAcks()
 
 		// SlowPeerResync: if a broadcast was dropped while this peer was behind,
 		// resync it now that the backlog has drained. Gated on the policy so the

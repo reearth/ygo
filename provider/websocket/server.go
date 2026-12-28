@@ -235,6 +235,9 @@ const defaultPeerWriteQueueSize = 512
 // By default the server coalesces bursts of updates and calls StoreUpdate once
 // per debounced batch (a single merged V1 update) rather than once per
 // transaction; see Server.PersistCoalesceWindow.
+//
+// Its methods name a room, not one of the instances a room can have over time;
+// an adapter that must tell those apart also implements ResidentAdapter.
 type PersistenceAdapter interface {
 	// LoadDoc returns the full binary V1 update representing stored state for
 	// the room, or (nil, nil) if no state exists yet.
@@ -689,15 +692,15 @@ type room struct {
 	peerSem *semaphore.Weighted
 
 	// Persistence write queue. nil when no PersistenceAdapter is configured.
-	persistCh   chan []byte   // buffered channel for serialised writes
-	persistStop chan struct{} // closed to signal goroutine to drain and exit
-	persistDone chan struct{} // closed when persistence goroutine exits
+	persistCh   chan persistItem // buffered channel for serialised writes
+	persistStop chan struct{}    // closed to signal goroutine to drain and exit
+	persistDone chan struct{}    // closed when persistence goroutine exits
 
 	// persistRetire is closed by the persistence worker ITSELF as the first act
 	// of every exit path — before its final drain of persistCh, whatever
 	// triggered the exit (persistStop, or the server-wide shutdownCh). That
 	// ordering is the whole point, and it is what makes the handoff in
-	// loadRoom's doc.OnUpdate observer race-free (#229):
+	// loadRoom's persistence observer race-free (#229):
 	//
 	//	if a producer's send into persistCh completed while persistRetire was
 	//	still open, the worker's final drain — which strictly follows
@@ -712,7 +715,7 @@ type room struct {
 	persistRetire chan struct{}
 
 	// persistFallbackMu serialises the post-retirement direct writes performed
-	// by persistStranded. doc.OnUpdate observers fire OUTSIDE the doc lock
+	// by persistStranded. Document observers fire OUTSIDE the doc lock
 	// (crdt.buildPhase2), so two committing goroutines can be inside the
 	// observer at once; the adapter contract only promises serialised calls per
 	// room, so the fallback must provide that serialisation itself.
@@ -723,6 +726,23 @@ type room struct {
 	// The acknowledgement channel must have a buffer of one so the worker can
 	// reply even if the caller stops waiting. Nil without a persistence adapter.
 	flushReq chan chan bool
+
+	// persistBase is the document's commit number (crdt.Doc.CommitSeq) when
+	// persistence attached: everything up to it was loaded from the store.
+	// storedSeq is the stored prefix under StoredAck: every commit numbered at
+	// or below it is stored. Set before ready closes; storedSeq is then written
+	// by the persistence worker only.
+	persistBase uint64
+	storedSeq   atomic.Uint64
+	// parkedBytes counts the bytes of parked Update frames the answer queues of
+	// the room's peers keep (Server.MaxParkedAckBytes).
+	parkedBytes atomic.Int64
+	// permanent is set once a store of this room instance failed permanently
+	// (ErrStorePermanent): nothing more of it is stored or acknowledged.
+	// permanentClose, set before permanent, is the close its peers get,
+	// including peers that join it afterwards.
+	permanent      atomic.Bool
+	permanentClose PeerClose
 
 	// relayUnsub holds the doc.OnUpdate / awareness.OnChange unsubscribe
 	// functions registered when a Relay is attached. nil when no relay. Called
@@ -833,10 +853,24 @@ func (s *Server) markIdleIfEmpty(r *room) {
 // Server.Authorize (issue #59). Additional per-connection settings can be added
 // here in a backward-compatible way.
 type ConnectionConfig struct {
-	// ReadOnly makes the peer receive broadcasts while its sync and awareness
-	// updates neither change the room nor reach other peers, and each awareness
-	// update it sends gets an empty response.
+	// ReadOnly makes the peer receive broadcasts while its sync updates
+	// neither change the room nor reach other peers. Unless
+	// AwarenessWhileReadOnly is set, its awareness updates do not either, and
+	// each awareness update it sends gets an empty response.
 	ReadOnly bool
+
+	// AwarenessWhileReadOnly applies only while ReadOnly is set. It applies
+	// and relays the peer's awareness updates as a read-write peer's are,
+	// under the same caps, and removes the peer's clients when it leaves, so
+	// a viewer's presence and cursor reach the room while its sync updates are
+	// still dropped and answered as ReadOnly says. Like a read-write peer, the
+	// viewer can then also update or remove the awareness state of another
+	// connection's clients. @hocuspocus/server shares a read-only
+	// connection's awareness the same way. The zero value keeps ReadOnly's
+	// behaviour. The ConnectionConfig that OnTokenAuth or OnTokenAuthContext
+	// returns replaces the connection's, so a token answer without it turns it
+	// off.
+	AwarenessWhileReadOnly bool
 
 	// Identity is whatever the embedder uses to name who opened the
 	// connection: a user ID, a session, a claims struct. ygo never reads it;
@@ -909,9 +943,18 @@ type Server struct {
 
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{} // closed by Shutdown
+	// shutdownCtx is Shutdown's ctx, stored before shutdownCh closes: a
+	// persistence worker's final flush retries a failed store until it ends.
+	shutdownCtx atomic.Pointer[context.Context]
+
+	// pendingAcks counts the answers waiting under StoredAck in every peer's
+	// queue (PendingAcks); parkedRechecks counts the re-checks of parked
+	// answers, which decode their update (tests).
+	pendingAcks    atomic.Int64
+	parkedRechecks atomic.Uint64
 
 	// stranded counts committing goroutines that are anywhere inside
-	// loadRoom's doc.OnUpdate observer — EVERY commit, not only the ones that
+	// loadRoom's persistence observer — EVERY commit, not only the ones that
 	// end up on the retirement branch and perform the adapter write themselves
 	// (#229). Shutdown waits for it to reach zero so it does not return while
 	// such a write is still on its way to the adapter; without that wait the fix
@@ -1034,6 +1077,12 @@ type Server struct {
 	// PeerUpdateHook.
 	OnPeerUpdate PeerUpdateHook
 
+	// OnPeerSend, if non-nil, is asked about each message about to be queued for
+	// one peer, the connect frames excepted, and may hold it until a wait it
+	// returns closes. A server that sets it refuses SlowPeerResync. See
+	// PeerSendHook.
+	OnPeerSend PeerSendHook
+
 	// OnTokenAuth, if non-nil, validates the token from a Hocuspocus in-band
 	// Auth message (tag 2). A nil error accepts the connection and replies
 	// Authenticated (scope from the returned ConnectionConfig.ReadOnly); a
@@ -1041,10 +1090,12 @@ type Server struct {
 	// When OnTokenAuth and OnTokenAuthContext are both nil, tag-2 frames are
 	// silently ignored (unchanged legacy behavior).
 	// An accepted token replaces the connection's ConnectionConfig whole, as
-	// Authorize set it: its ReadOnly and its Identity, a nil Identity included,
-	// so the hook returns the identity the token names. A hook that returns
-	// only an Identity therefore clears ReadOnly, making a read-only
-	// connection read-write; return both.
+	// Authorize set it: its ReadOnly, its AwarenessWhileReadOnly and its
+	// Identity, a nil Identity included, so the hook returns the identity the
+	// token names. A hook that returns only an Identity therefore clears
+	// ReadOnly, making a read-only connection read-write; return both. One
+	// that returns ReadOnly without AwarenessWhileReadOnly turns
+	// AwarenessWhileReadOnly off.
 	//
 	// OnTokenAuth complements the HTTP-boundary AuthFunc/Authorize; it does not
 	// replace them. IMPORTANT: it is NOT a document-confidentiality gate — a
@@ -1106,6 +1157,36 @@ type Server struct {
 	// must be idempotent against repeated transitions.
 	OnFirstPeer func(ctx context.Context, room string)
 
+	// OnPeerJoin, if non-nil, fires once for each peer the server adds to a
+	// room, with no server lock held. It does not fire for a request refused
+	// before that. A peer is added on connect, before any in-band token, so
+	// with OnTokenAuth it also fires for a peer whose token is then rejected.
+	//
+	// The hook runs on its own goroutine, after OnFirstPeer returns if this
+	// connection triggered it, and beside the connection's handshake and read
+	// loop. The peer may exchange messages, and leave the room, before the hook
+	// returns. OnPeerLeave and the rest of the connection's teardown wait for
+	// it, and so does Shutdown.
+	//
+	// ctx derives from the request context and is also cancelled once the
+	// connection ends, so the hook may wait on it. A hook that ends its own
+	// connection thereby cancels ctx: it may call CloseRoom(room, true), but
+	// should pass CloseRoomContext a context.WithoutCancel(ctx).
+	OnPeerJoin func(ctx context.Context, info PeerInfo)
+
+	// OnPeerLeave, if non-nil, fires once for each peer OnPeerJoin describes,
+	// after the server has removed it from the room and its OnPeerJoin has
+	// returned, with no server lock held. It fires however the connection
+	// ends, a forced CloseRoom and Shutdown included.
+	//
+	// ctx is the request context, which the end of the connection does not
+	// cancel but the embedder may have. Blocking here delays the release of the
+	// connection's MaxConnections and MaxPeersPerRoom slots, the last-peer
+	// flush and this connection's OnLastPeer. Hooks of different connections
+	// run concurrently, so OnLastPeer, OnUnloadDocument or a new OnFirstPeer
+	// for the room can run before another peer's OnPeerLeave.
+	OnPeerLeave func(ctx context.Context, info PeerInfo)
+
 	// OnLastPeer, if non-nil, fires when a room transitions from 1 to 0
 	// peers — i.e. the last peer just disconnected. Useful for cool-down
 	// tasks (releasing caches, closing downstream connections, scheduling
@@ -1166,13 +1247,14 @@ type Server struct {
 	// CRDT's pending-structs machinery. Matches yrs-warp's bounded-broadcast
 	// pattern.
 	//
-	// Zero (the default) uses 512, sized for typical sync workloads.
+	// Zero (the default) uses 512, sized for typical sync workloads. Messages
+	// OnPeerSend holds for the peer count against it.
 	PeerWriteQueueSize int
 
 	// PeerWriteQueueBytes bounds the bytes queued for one peer beyond its
 	// handshake, closing the peer when reached, because PeerWriteQueueSize
 	// alone lets one peer pin many full-state frames; zero or negative
-	// disables it.
+	// disables it. Messages OnPeerSend holds for the peer count against it.
 	PeerWriteQueueBytes int64
 
 	// SlowPeerPolicy selects the reaction when a peer's broadcast write queue
@@ -1283,8 +1365,9 @@ type Server struct {
 	// whichever comes first, so a steady stream of edits holds the earliest for
 	// up to PersistCoalesceMaxWait. Those two schedule the flush, not the write:
 	// a slow store takes as long as it takes, and a batch whose flush failed has
-	// no retry timer of its own, waiting for the next update, an on-demand flush
-	// such as the last peer leaving, or the room stopping. A write lost in that
+	// no retry timer of its own unless RetainedRetryFirst is set, waiting for the
+	// next update, an on-demand flush such as the last peer leaving, or the room
+	// stopping. A write lost in that
 	// window costs more than the edits in it: the log is incremental,
 	// so every later edit that depends on them is unreadable when the room is
 	// next loaded. Shorten the schedule with PersistCoalesceMaxWait, or set
@@ -1293,18 +1376,96 @@ type Server struct {
 	//
 	// Telling a relayed commit from one that drained local content costs a
 	// decode of the relayed update and one of the commit. Read when a room
-	// loads; ignored without persistence or a relay.
+	// loads; ignored without persistence or a relay, and under StoredAck, whose
+	// answers may rest only on what this server stored itself.
 	PersistLocalOnly bool
 
 	// CompactEvery, when > 0, asks a CompactableAdapter to Compact a room after
 	// every N successful (non-empty) persistence flushes, bounding version
 	// growth for long-lived, always-connected documents. 0 (default) compacts
-	// only on room unload. Ignored when the adapter does not implement
-	// CompactableAdapter, and on the disabled (PersistCoalesceWindow < 0) path
+	// only on room unload. Ignored when the adapter implements neither
+	// CompactableAdapter nor ResidentAdapter (whose CompactResident is called
+	// instead), and on the disabled (PersistCoalesceWindow < 0) path
 	// (which has no flush cycle — those deployments get on-unload compaction
 	// only). Like the other config fields, set it before serving; it is read
 	// without synchronisation.
 	CompactEvery int
+
+	// StoredAck makes SyncStatus mean "stored" instead of "applied". With it,
+	// the SyncStatus 1 answering a peer's SyncStep2 or Update is sent only once
+	// the persistence adapter has stored everything of that update the sender
+	// could lose; a client that keeps an edit until it is answered 1 then holds
+	// every edit no store holds yet. Answers to one peer keep the order of its
+	// frames, so an answer 0 waits behind the answers 1 queued before it.
+	//
+	// The number an answer waits for is taken under the document's lock (see
+	// crdt.ApplyUpdateV1Seq), and the persistence worker tracks the longest
+	// prefix of the room's commits that is stored. An Update that leaves
+	// anything parked on a missing predecessor is answered once the room holds
+	// all of it and that is stored. A SyncStep2's parked remainder does not hold
+	// its answer: a client's SyncStep2 carries its own pending structs, which
+	// nobody may ever complete, while every edit it made integrates (see
+	// AckStep2ParkedRemainder). A read-only peer's SyncStep2 that the room holds
+	// is answered 1 once the room's state holding it is stored.
+	//
+	// StoredAck needs a PersistenceAdapter and applies to connections using
+	// HocuspocusFraming; it is ignored otherwise. Under it OnLoadDocument must not
+	// change the document: nothing stores what that hook writes, so a load whose
+	// hook changed it fails. MaxPendingAcks, MaxAckDelay and MaxParkedAckBytes
+	// bound what a peer may have waiting. Set before serving.
+	StoredAck bool
+
+	// MaxPendingAcks, when > 0, closes a peer with AckLimitClose once it has more
+	// than this many answers waiting under StoredAck. Due answers use at most
+	// half the peer's write queue at a time, so a large backlog is released as
+	// the peer reads.
+	MaxPendingAcks int
+
+	// MaxAckDelay, when > 0, closes a peer with AckLimitClose once its oldest
+	// answer waiting under StoredAck has waited this long. An answer's wait
+	// starts when it is queued, after the update applied. The client resends
+	// whatever was not answered 1 when it reconnects.
+	MaxAckDelay time.Duration
+
+	// MaxParkedAckBytes, when > 0, bounds per room the bytes of parked Update
+	// frames kept so that their answers can be released once the room holds
+	// them; an Update that would pass it closes its peer with AckLimitClose.
+	// Each release re-checks the kept frames at the head of their peers' queues,
+	// so this also bounds what one release decodes.
+	MaxParkedAckBytes int
+
+	// AckLimitClose is the close MaxPendingAcks, MaxAckDelay and
+	// MaxParkedAckBytes send. Its code must be 1000 or 3000-4999; otherwise, and
+	// when it is unset, the peer is closed with 4205 "Reset Connection".
+	AckLimitClose PeerClose
+
+	// RetainedRetryFirst and RetainedRetryMax set the backoff of a retained
+	// batch: a batch whose store failed (other than with ErrStorePermanent) is
+	// kept and stored again RetainedRetryFirst later, then after doubling waits
+	// up to RetainedRetryMax, until a store succeeds. While a retry is pending,
+	// new updates join the batch without arming the coalescing timers, so an
+	// outage costs one store per room per wait, and Shutdown's final flush is
+	// retried the same way until Shutdown's ctx ends. The timer is on when
+	// StoredAck is set or RetainedRetryFirst > 0; a zero RetainedRetryFirst then
+	// means 500 ms and a zero RetainedRetryMax 30 s. When it is off, a retained
+	// batch is re-flushed by the room's next update, a last-peer flush or the
+	// worker's exit, and a strict-path update whose store failed is not stored
+	// again unless its store was cancelled.
+	RetainedRetryFirst time.Duration
+	RetainedRetryMax   time.Duration
+
+	// OnRetainedBatch, when set, is told on the room's persistence goroutine
+	// when a room starts (true) or stops (false) holding a batch whose store
+	// failed. doc identifies the room's residency: a room reloaded under the
+	// same name has another. Every residency that was told true is told false
+	// when its worker exits, whether its batch was stored or dropped.
+	OnRetainedBatch func(room string, doc *crdt.Doc, retained bool)
+
+	// OnAckEvent, when set, is told about answers under StoredAck (see
+	// AckKind). It runs synchronously on the goroutine that caused the event,
+	// with locks of the peer held, so it must be fast and must not call back
+	// into the Server.
+	OnAckEvent func(AckEvent)
 
 	// AutoVersionEvery, when > 0, asks a VersionableAdapter to capture a labelled
 	// version of a room at most this often, and only when the room changed since
@@ -1326,6 +1487,8 @@ type Server struct {
 	// clock creates timers for the persistence worker. nil in production
 	// (resolves to realClock). Tests inject a fake for deterministic debounce.
 	clock wsClock
+	// ackClock is the answer queues' time source (ack.go); nil means real time.
+	ackClock ackClock
 
 	// mergeFn merges a batch of V1 updates. nil in production (resolves to
 	// crdt.MergeUpdatesV1). Tests inject a failing merge to exercise fallback.
@@ -1601,10 +1764,10 @@ func NewServer() *Server {
 //
 // It waits for every ServeHTTP call in progress to return, so no hook that
 // ServeHTTP calls (Authorize or AuthFunc, OnLoadDocument, OnFirstPeer,
-// OnTokenAuth, OnPeerUpdate, OnStateless, OnLastPeer, OnUnloadDocument) is
-// still running when it returns nil. A ServeHTTP call that begins after that
-// wait is not covered, so stop accepting connections first. A hook that never
-// returns holds Shutdown until ctx expires, and Shutdown then returns
+// OnPeerJoin, OnTokenAuth, OnPeerUpdate, OnStateless, OnPeerLeave, OnLastPeer,
+// OnUnloadDocument) is still running when it returns nil. A ServeHTTP call that
+// begins after that wait is not covered, so stop accepting connections first. A
+// hook that never returns holds Shutdown until ctx expires, and Shutdown then returns
 // ctx.Err(). So does a relay RoomActivated or RoomDeactivated call that a
 // connection started before Shutdown began and that waits on the relay
 // context, which Shutdown cancels only after this wait. A hook that calls
@@ -1614,8 +1777,16 @@ func NewServer() *Server {
 // removed by explicit closes, including an unload hook or a RoomDeactivated
 // call already in progress. An unload hook that calls Shutdown waits for
 // itself, so it must pass a context that expires.
+//
+// With StoredAck set or RetainedRetryFirst > 0, each room's final store is
+// retried, with the retained-batch backoff, until it succeeds or ctx ends, so
+// a store that keeps failing holds Shutdown until ctx expires: pass a ctx with
+// a deadline. Without them the final store is attempted once.
 func (s *Server) Shutdown(ctx context.Context) error {
-	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
+	s.shutdownOnce.Do(func() {
+		s.shutdownCtx.Store(&ctx)
+		close(s.shutdownCh)
+	})
 
 	// Join the idle-room sweeper (#183, G4) before doing anything else. Closing
 	// shutdownCh above only asks idleSweepLoop to exit on its next select; a
@@ -2128,7 +2299,8 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 	if r.after != nil {
 		<-r.after // the old worker's exit; no peer's apply is in flight by then
 	}
-	loadErr := s.loadRoomDoc(r, name)
+	loadErr := s.loadRoomDoc(ctx, r, name)
+	loadedSeq := r.doc.CommitSeq()
 	// #60 — fire OnLoadDocument AFTER persistence bootstrap but BEFORE the
 	// persistence worker starts, so a hook returning an error fails room creation
 	// cleanly. Runs off-lock now (#182), so a slow hook no longer stalls other
@@ -2142,6 +2314,10 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 			})
 			if hookErr != nil {
 				loadErr = fmt.Errorf("OnLoadDocument for room %q: %w", name, hookErr)
+			} else if s.storedAck() && r.doc.CommitSeq() != loadedSeq {
+				// Nothing stores what the hook writes, yet persistBase would count
+				// it as stored and a SyncStatus 1 could rest on it.
+				loadErr = fmt.Errorf("OnLoadDocument for room %q changed the document, which StoredAck does not allow", name)
 			}
 		}
 	}
@@ -2159,17 +2335,22 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 		// slow storage backend does not block the Transact caller (N-H7) and
 		// writes arrive in order. Registered AFTER the bootstrap decode so the
 		// loaded state is not re-persisted.
-		r.persistCh = make(chan []byte, 256)
+		r.persistCh = make(chan persistItem, 256)
 		r.persistStop = make(chan struct{})
 		r.persistDone = make(chan struct{})
 		r.persistRetire = make(chan struct{})
 		r.flushReq = make(chan chan bool)
-		s.startPersistenceWorker(r, name)
-		r.persistLocalOnly = s.PersistLocalOnly
-		r.doc.OnUpdate(func(update []byte, origin any) {
-			if r.persistLocalOnly && r.onlyRelayed(update, origin) {
-				return // the server the content arrived on stores it
-			}
+		// persistBase counts every commit up to it as stored, so it is the
+		// number the load ended at. A goroutine an OnLoadDocument hook left
+		// behind could commit since; under StoredAck the check after the
+		// registration then fails the load.
+		r.persistBase = loadedSeq
+		r.storedSeq.Store(r.persistBase)
+		storedAck := s.storedAck()
+		// Another server's store cannot be waited for, so under StoredAck this
+		// one stores relayed content too.
+		r.persistLocalOnly = s.PersistLocalOnly && !storedAck
+		persist := func(update persistItem) {
 			// #229 — handing the update to persistCh is only safe while the
 			// worker is still reading it. The worker publishes its retirement
 			// by closing persistRetire BEFORE its final drain, which gives this
@@ -2209,9 +2390,31 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 				default:
 				}
 			case <-r.persistRetire:
-				s.persistStranded(r, name, update)
+				s.persistStranded(r, name, &update)
 			}
-		})
+		}
+		// StoredAck needs commit numbers, which only OnCommit gives. Otherwise
+		// persistence stays an OnUpdate observer, ahead of those added after the
+		// load, so a slow one of theirs cannot hide a commit from Shutdown.
+		var unsubscribe func()
+		if storedAck {
+			unsubscribe = r.doc.OnCommit(func(c crdt.CommittedUpdate) {
+				persist(persistItem{seq: c.Seq, update: c.Update})
+			})
+		} else {
+			unsubscribe = r.doc.OnUpdate(func(update []byte, origin any) {
+				if r.persistLocalOnly && r.onlyRelayed(update, origin) {
+					return // the server the content arrived on stores it
+				}
+				persist(persistItem{update: update})
+			})
+		}
+		if storedAck && r.doc.CommitSeq() != r.persistBase {
+			unsubscribe()
+			s.failRoomLoad(r, name, fmt.Errorf("room %q changed while its persistence attached, which StoredAck does not allow", name))
+			return
+		}
+		s.startPersistenceWorker(r, name)
 	}
 	// Wire relay observers (doc.OnUpdate + awareness.OnUpdate) so local changes
 	// are published to other nodes. Registered AFTER the bootstrap decode (so the
@@ -2233,19 +2436,28 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 // (the goroutine that published the placeholder into s.rooms) has to reach
 // failRoomLoad/close(r.ready) so waiters wake with an error instead of
 // parking on r.ready forever (#182 follow-up).
-func (s *Server) loadRoomDoc(r *room, name string) (loadErr error) {
+func (s *Server) loadRoomDoc(ctx context.Context, r *room, name string) (loadErr error) {
 	if s.persistence == nil {
 		return nil
 	}
 	defer func() {
 		if rv := recover(); rv != nil {
-			loadErr = fmt.Errorf("LoadDoc panic for room %q: %v", name, rv)
+			method := "LoadDoc"
+			if _, ok := s.persistence.(ResidentAdapter); ok {
+				method = "LoadResident"
+			}
+			loadErr = fmt.Errorf("%s panic for room %q: %v", method, name, rv)
 		}
 	}()
-	data, err := s.persistence.LoadDoc(name)
+	data, err := s.loadStored(ctx, name, r.doc)
 	switch {
 	case err != nil:
 		return fmt.Errorf("loading room %q: %w", name, err)
+	case s.storedAck() && r.doc.CommitSeq() != 0:
+		// Only a ResidentAdapter holds the document here. As with
+		// OnLoadDocument, nothing stores what it writes, yet persistBase would
+		// count it as stored.
+		return fmt.Errorf("LoadResident for room %q changed the document, which StoredAck does not allow", name)
 	case len(data) > 0:
 		if err := crdt.ApplyUpdateV1(r.doc, data, nil); err != nil {
 			return fmt.Errorf("bootstrapping room %q: %w", name, err)
@@ -2289,12 +2501,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.serving.enter() // Shutdown joins every connection, its teardown included
 	defer s.serving.leave()
 
+	// SlowPeerResync writes the room's whole state to a slow peer past its
+	// write queue, so past OnPeerSend: a server that sets both serves no one.
+	if s.OnPeerSend != nil && s.SlowPeerPolicy == SlowPeerResync {
+		s.log().Error("OnPeerSend is set with SlowPeerResync, which writes past it; refusing the connection")
+		http.Error(w, "server misconfigured", http.StatusInternalServerError)
+		return
+	}
+
 	// Authorize (issue #59) takes precedence over AuthFunc when both are set: it
 	// both accepts/rejects and reports per-connection config (read-only). AuthFunc
 	// grants read-write. Rejecting either way is a 401 before the upgrade.
 	var (
-		readOnly bool
-		identity any
+		readOnly         bool
+		awarenessWhileRO bool
+		identity         any
 	)
 	switch {
 	case s.Authorize != nil:
@@ -2303,7 +2524,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		readOnly, identity = cfg.ReadOnly, cfg.Identity
+		readOnly, awarenessWhileRO, identity = cfg.ReadOnly, cfg.AwarenessWhileReadOnly, cfg.Identity
 	case s.AuthFunc != nil:
 		if !s.AuthFunc(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -2390,10 +2611,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeBudget:       s.PeerWriteQueueBytes,
 		limiter:           s.newPeerLimiter(),
 		readOnly:          readOnly,
+		awarenessWhileRO:  awarenessWhileRO,
 		identity:          identity,
 		hocuspocusFraming: s.HocuspocusFraming,
 		ctx:               connCtx,
 		cancelCtx:         cancelConn,
+	}
+	if s.OnPeerSend != nil {
+		p.heldKick = make(chan struct{}, 1)
 	}
 
 	// Verify the room is still in the server map before adding the peer.
@@ -2435,6 +2660,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rm.mu.Unlock()
 	s.rmu.RUnlock()
 
+	ctx := r.Context()
+
 	// #60 — OnFirstPeer fires after all server locks are released so the
 	// hook is free to do blocking work (warm caches, open connections,
 	// emit metrics) without holding up other peers from joining. A panic
@@ -2442,26 +2669,43 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// continues regardless.
 	if firstPeer {
 		if hook := s.OnFirstPeer; hook != nil {
-			s.safeHook("OnFirstPeer", func() { hook(r.Context(), name) })
+			s.safeHook("OnFirstPeer", func() { hook(ctx, name) })
 		}
 	}
 
 	// Start the per-peer writer ONLY after the peer is registered with the
-	// room. From this point handleDisconnect (registered next) owns the
+	// room. From this point handleDisconnect (deferred below) owns the
 	// runWriter teardown via close(writeCh) + <-writerDone. Before this
 	// point, a TOCTOU loss returned without cleanup, leaking runWriter (#33).
 	go p.runWriter()
 
+	// On its own goroutine, so a hook that closes this connection and waits for
+	// its read loop, as CloseRoom(name, true) does, can return.
+	if hook := s.OnPeerJoin; hook != nil {
+		p.joinDone = make(chan struct{})
+		info := p.info() // copied before the read loop, which may replace the identity
+		go func() {
+			defer close(p.joinDone)
+			s.safeHook("OnPeerJoin", func() { hook(p.ctx, info) })
+		}()
+	}
+
 	defer func() {
 		close(p.done) // H1: unblock the context-watcher goroutine
-		p.handleDisconnect()
+		p.handleDisconnect(ctx)
 		_ = ws.Close() // close errors during teardown are expected; not logged
 	}()
+
+	// A room whose store failed permanently stays registered until its close
+	// gets through (dropRoomPermanent); a peer joining it meanwhile gets the
+	// same close as the peers it had.
+	if p.closeIfPermanent() {
+		return
+	}
 
 	// Close the WebSocket when the embedder cancels the request context, or on
 	// Shutdown (shutdownCh). This unblocks the read loop below. net/http does
 	// not cancel the context of a hijacked connection before ServeHTTP returns.
-	ctx := r.Context()
 	go func() {
 		select {
 		case <-ctx.Done():

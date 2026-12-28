@@ -445,7 +445,35 @@ By default (v1.36.0) these writes are coalesced: the worker debounces bursts of 
 
 A room's pending coalesced batch is flushed durably before the room unloads (v1.37.0), so a peer that reconnects during a quick refresh reuses the live document instead of racing a stale reload from the backing store. Adapters that also want to bound stored-version growth can implement `CompactableAdapter` (`Compact(ctx, room) error`); the server invokes it on room unload and, when `Server.CompactEvery > 0`, after every N persistence flushes. `persistence.LegacyAdapter` implements this via its `KeepVersions` field.
 
+A room name can have two in-memory instances at once: the older one may still be storing or compacting when a reconnect has already loaded a new one. An adapter that must tell them apart, for instance to refuse a write of an instance whose ownership it has lost, can implement `ResidentAdapter`:
+
+```go
+type ResidentAdapter interface {
+    LoadResident(ctx context.Context, room string, doc *crdt.Doc) ([]byte, error)
+    StoreResident(ctx context.Context, room string, doc *crdt.Doc, update []byte) error
+    CompactResident(ctx context.Context, room string, doc *crdt.Doc) error
+}
+```
+
+The server then calls these instead of `LoadDoc`, `StoreUpdate`/`StoreUpdateContext` and `Compact` on every path, the final flush and late commits included. `doc` is the instance's document, the same pointer `OnLoadDocument` and `OnRetainedBatch` receive. Use it as an identity and do not change it: a change made in `LoadResident` fails the load under `StoredAck`, and without it is accepted but never stored. No hook marks the end of an instance, so key state weakly by `doc`; see [docs/PERSISTENCE.md](docs/PERSISTENCE.md#adapters-that-name-the-room-instance-residentadapter). An adapter without the interface is called as before.
+
 `Server.RoomIdleTimeout` (v1.39.0) goes a step further: instead of unloading a room the instant its last peer disconnects, it keeps the room resident — the durable flush above still runs immediately, but the worker and in-memory doc stay warm — so a peer that reconnects within the timeout reuses the live doc with no `LoadDoc` at all. `Server.MaxResidentRooms` puts an LRU bound on how many idle rooms stay warm at once. Both default to zero, which is the original eager-evict-on-last-peer behaviour; see [Resource limits](#resource-limits) below for the field details.
+
+### Acknowledging only what is stored: `Server.StoredAck`
+
+On a connection using Hocuspocus framing every SyncStep2 or Update is answered with a SyncStatus, by default once the room *applied* it. A client such as `@hocuspocus/provider` keeps an edit until it is answered 1, so an edit answered but still in the coalescing window is lost if the process is killed and the tab is closed. With `Server.StoredAck = true`, an answer 1 is sent only once the adapter has stored what it answers:
+
+- The number an answer waits for is taken under the document's lock (`crdt.ApplyUpdateV1Seq`), and the room's persistence worker tracks the longest prefix of the room's commits that is stored; each stored flush sends the answers that prefix now covers. Answers to one peer keep the order of its frames.
+- An Update that parks on a missing predecessor is answered once the room holds all of it and that is stored. A SyncStep2 is answered for what the room integrated: its parked remainder is the client's own pending state, which may never complete.
+- A read-only peer's SyncStep2 that the room holds is answered once that state is stored.
+- An answer 0 (an update the room did not fully apply: refused at `MaxPendingItems`, stopped at `MaxIntegrateScan`, or not decoding; a read-only peer's Update, or its SyncStep2 the room does not hold) waits only for the answers queued ahead of it.
+- A failed store is retried on its own backoff (`RetainedRetryFirst`, `RetainedRetryMax`), not only on the next update, and `Shutdown` retries the final store until its context ends. `OnRetainedBatch` reports which room instances hold an unstored batch.
+- An adapter error wrapping `ErrStorePermanent` drops the batch, answers nothing and closes the room, with the `*PeerClose` the error wraps.
+- `MaxPendingAcks`, `MaxAckDelay` and `MaxParkedAckBytes` bound what may wait, the first two per peer and the last per room; a peer past one is closed with `AckLimitClose`, and its client resends what was not answered. `OnAckEvent` and `PendingAcks` expose the queues for metrics.
+
+`StoredAck` overrides `PersistLocalOnly`: an answer may rest only on what this server stored itself, so it stores relayed content too. While a store is down, unstored updates are kept in memory without a bound.
+
+Under `StoredAck`, `OnLoadDocument` must not change the document: nothing stores what that hook writes, so such a load fails. Without `StoredAck` nothing above changes, except that `ErrStorePermanent` and `OnRetainedBatch` work the same, and the retry timer runs when `RetainedRetryFirst` is set.
 
 For a ready-made durable backend, [`persistence/sqlite`](persistence/sqlite/) provides a pure-Go (CGO-free, `modernc.org/sqlite`) `VersionedPersistence` store with WAL mode, full versioned history, and a crash-safe two-phase prune. Open it with `sqlite.Open("data.db")`.
 
@@ -640,6 +668,12 @@ server.Authorize = func(r *http.Request) (ygws.ConnectionConfig, bool) {
 }
 ```
 
+To keep a read-only peer's presence, also set `ConnectionConfig.AwarenessWhileReadOnly` (v1.67.0). It applies only while `ReadOnly` is set: the peer's awareness updates are then applied and relayed as a read-write peer's are, under the same caps, so a viewer's cursor reaches the other peers, while its sync updates are still dropped and answered as [Hocuspocus sync status](#hocuspocus-sync-status) says for a read-only connection. A read-only connection to Hocuspocus shares awareness the same way. Like a read-write peer, such a viewer can also update or remove the presence of another connection's awareness clients. `OnTokenAuth` and `OnTokenAuthContext` can set it too: the `ConnectionConfig` they return replaces the one `Authorize` gave, so a token answer without it turns it off and removes the presence the connection had published.
+
+```go
+return ygws.ConnectionConfig{ReadOnly: !isEditor(r), AwarenessWhileReadOnly: true}, true
+```
+
 `ConnectionConfig.Identity` (v1.56.0) attaches whatever names the connection's user, a user ID or a session. ygo never reads it; `Server.OnPeerUpdate` receives it as `PeerUpdateInfo.Identity` with each update that connection sends, so the hook can tell which authenticated connection a frame arrived on:
 
 ```go
@@ -662,7 +696,16 @@ server.OnPeerUpdate = func(info ygws.PeerUpdateInfo, apply func() error) error {
 
 **`Identity` names the connection that transmitted the update, not the author of the items inside it.** A reconnecting client answers sync step-1 with a step-2 carrying everything it holds, including items other users authored, and that frame reaches the hook under the reconnecting connection's identity. Treat it as "this connection sent these bytes" — for per-item authorship, read the client IDs in `info.Update`, which are the CRDT's own and are not an authenticated identity either.
 
-Two more limits worth knowing. `OnPeerUpdate` fires only for peers connected to this node: updates relayed in from other cluster nodes, and `Server.Apply`, bypass the hook and carry no identity, so what a single node records is not the whole document's history. And an in-band token accepted by `Server.OnTokenAuth` (or `Server.OnTokenAuthContext`) replaces the connection's `ConnectionConfig` whole — its `Identity`, and also its `ReadOnly`, which reverts to false unless the hook sets it.
+Two more limits worth knowing. `OnPeerUpdate` fires only for peers connected to this node: updates relayed in from other cluster nodes, and `Server.Apply`, bypass the hook and carry no identity, so what a single node records is not the whole document's history. And an in-band token accepted by `Server.OnTokenAuth` (or `Server.OnTokenAuthContext`) replaces the connection's `ConnectionConfig` whole — its `Identity`, and also its `ReadOnly` and `AwarenessWhileReadOnly`, which revert to false unless the hook sets them.
+
+### Peer lifecycle hooks
+
+- `Server.OnFirstPeer` — runs when a room goes from zero peers to one.
+- `Server.OnPeerJoin` (v1.67.0) — runs once per peer after it joins the room, on a goroutine of its own, at the same time as the connection's sync handshake and read loop. For the first peer, it starts after `OnFirstPeer` returns. `OnPeerLeave` waits for it to return. The hook may call `CloseRoom(room, true)` for its own room.
+- `Server.OnPeerLeave` (v1.67.0) — runs once per peer right after it leaves the room, including on shutdown or forced room close, so never before that peer's `OnPeerJoin` returns. It runs before any last-peer flush and `OnLastPeer` in the connection's teardown.
+- `Server.OnLastPeer` — runs when a room goes from one peer to zero.
+
+`OnPeerJoin` and `OnPeerLeave` are nil by default. Both receive a context and a `PeerInfo` with the room name, the peer's `Origin` (as in `OnPeerUpdate`) and its `Identity`: `OnPeerJoin` the one `Authorize` gave, `OnPeerLeave` the one in force when the peer left. The context is, for `OnPeerLeave`, the WebSocket request context and, for `OnPeerJoin`, one derived from it that is also cancelled once the peer's connection ends, so the hook may wait on it. With `OnTokenAuth` they also run for a peer whose token is rejected, since a peer joins before it sends one. They run without the room locks, and neither runs for a request that never joins a room.
 
 ### Graceful shutdown
 
