@@ -174,13 +174,9 @@ func (f *YXmlFragment) Len() int {
 	if f.detached() {
 		return len(f.prelimChildren)
 	}
-	count := 0
-	for item := f.start; item != nil; item = item.Right {
-		if !item.Deleted && item.Content.IsCountable() {
-			count += item.Content.Len()
-		}
-	}
-	return count
+	// integrate and delete maintain the live sequence length, excluding
+	// attributes. Scanning here would make Insert(txn, f.Len(), ...) quadratic.
+	return f.length
 }
 
 // Insert inserts XML nodes at child position index (0 = prepend).
@@ -207,12 +203,21 @@ func (f *YXmlFragment) Insert(txn *Transaction, index int, nodes ...xmlNode) {
 		f.prelimChildren = buf
 		return
 	}
-	left, offset := leftChildAt(t, index)
-	if offset > 0 {
-		splitItem(txn, left, offset)
+	index = min(index, t.length)
+	var left *Item
+	if index < 0 {
+		// The attached XML walk historically anchored a negative index
+		// after the first live item. Keep that behavior for existing callers.
+		left, _ = t.findMarkerMut(1)
+	} else {
+		var offset int
+		left, offset = t.leftNeighbourAt(index)
+		if offset > 0 {
+			splitItem(txn, left, offset)
+		}
 	}
 
-	for _, node := range nodes {
+	for i, node := range nodes {
 		at := node.baseXMLType()
 		if at.doc == nil {
 			at.doc = txn.doc
@@ -228,6 +233,11 @@ func (f *YXmlFragment) Insert(txn *Transaction, index int, nodes ...xmlNode) {
 			Content:     NewContentType(at),
 		}
 		at.item = item
+		// Each XML child occupies one position. integrate consumes the
+		// hint once, so advance it for every child in a batch.
+		if index > 0 {
+			t.insertHint = index + i
+		}
 		item.integrate(txn, 0)
 		left = item
 	}
@@ -262,7 +272,7 @@ func (f *YXmlFragment) Delete(txn *Transaction, index, length int) {
 		f.prelimChildren = append(f.prelimChildren[:index], f.prelimChildren[end:]...)
 		return
 	}
-	deleteChildRange(&f.abstractType, txn, index, length)
+	deleteRange(&f.abstractType, txn, max(index, 0), length)
 }
 
 // claimXMLNodes enforces Insert's attach-once and cycle rules, validating
@@ -717,67 +727,6 @@ func readOwner(owner any) any {
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
-
-// leftChildAt is like abstractType.leftNeighbourAt, without search markers.
-func leftChildAt(t *abstractType, index int) (*Item, int) {
-	if index == 0 {
-		return nil, 0
-	}
-	counted := 0
-	var lastItem *Item
-	for item := t.start; item != nil; item = item.Right {
-		if !item.Deleted && item.Content.IsCountable() {
-			n := item.Content.Len()
-			if counted+n >= index {
-				offset := index - counted
-				if offset == n {
-					return item, 0
-				}
-				return item, offset
-			}
-			counted += n
-			lastItem = item
-		}
-	}
-	return lastItem, 0
-}
-
-// deleteChildRange deletes length child nodes starting at child position index.
-// Mirrors deleteRange from yarray.go.
-func deleteChildRange(t *abstractType, txn *Transaction, index, length int) {
-	if length <= 0 {
-		return
-	}
-	counted := 0
-	item := t.start
-	for item != nil && length > 0 {
-		if item.Deleted || !item.Content.IsCountable() {
-			item = item.Right
-			continue
-		}
-		n := item.Content.Len()
-		if counted+n <= index {
-			counted += n
-			item = item.Right
-			continue
-		}
-		if counted < index {
-			right := splitItem(txn, item, index-counted)
-			counted = index
-			item = right
-			n = right.Content.Len()
-		}
-		if n <= length {
-			item.delete(txn)
-			length -= n
-			item = item.Right
-		} else {
-			splitItem(txn, item, length)
-			item.delete(txn)
-			length = 0
-		}
-	}
-}
 
 // xmlAttrToString is a best-effort scalar rendering for display and the
 // string-typed attribute maps: strings unchanged, integral floats without a
