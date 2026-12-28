@@ -18,6 +18,16 @@ type searchMarker struct {
 	timestamp uint64
 }
 
+// A remote peer can use a YArray for a root we read as XML. Children and
+// ToXML still use physical order, so XML edits must ignore array moves too.
+func (t *abstractType) isXMLChildList() bool {
+	switch t.owner.(type) {
+	case *YXmlFragment, *YXmlElement:
+		return true
+	}
+	return false
+}
+
 // renderedStep reports how a single item contributes to rendered (visible)
 // position. This is THE single shared definition of position-contribution — the
 // marker walk (findMarkerRO/markPositionAt/walkColdFrom/walkLeftFrom) and every
@@ -54,7 +64,7 @@ func (t *abstractType) renderedStep(item *Item) (countable bool, n int, renderAt
 	if cm, ok := item.Content.(*ContentMove); ok {
 		// A ContentMove renders its target here only if this move won
 		// arbitration. Mirror yarray.go's resolution exactly.
-		if t.doc == nil || cm.Target == nil {
+		if t.doc == nil || cm.Target == nil || t.isXMLChildList() {
 			return false, 0, nil
 		}
 		target := t.doc.store.Find(*cm.Target)
@@ -66,7 +76,7 @@ func (t *abstractType) renderedStep(item *Item) (countable bool, n int, renderAt
 	if !item.Content.IsCountable() {
 		return false, 0, nil
 	}
-	if item.MovedBy != nil {
+	if item.MovedBy != nil && !t.isXMLChildList() {
 		// Moved away — rendered at its ContentMove's position, not here.
 		return false, 0, nil
 	}

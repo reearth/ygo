@@ -1,3 +1,10 @@
+## v1.66.1
+
+Importers that append XML children one at a time in a single transaction
+now reuse nearby positions in the child list. This applies to attached
+`YXmlFragment` and `YXmlElement` nodes, including calls that use `Len()`
+for each append. No API or wire format changes.
+
 ## v1.66.0
 
 **Who is affected:**

@@ -21,6 +21,18 @@ func BenchmarkTxnAppend(b *testing.B) {
 				})
 			}
 		})
+		b.Run(fmt.Sprintf("xml/n=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				doc := New(WithClientID(1))
+				frag := doc.GetXmlFragment("x")
+				doc.Transact(func(txn *Transaction) {
+					for j := 0; j < n; j++ {
+						frag.InsertElement(txn, frag.Len(), NewYXmlElement("p"))
+					}
+				})
+			}
+		})
 		b.Run(fmt.Sprintf("array/n=%d", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {

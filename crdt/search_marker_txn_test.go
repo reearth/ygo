@@ -76,6 +76,86 @@ func TestUnit_SearchMarker_TxnAppendKeepsMarkerNearEnd(t *testing.T) {
 	}
 }
 
+// XML children do not merge at commit. The last append should still leave a
+// nearby marker, and later edits must keep the surviving positions accurate.
+func TestUnit_SearchMarker_XMLChildEdits(t *testing.T) {
+	doc := New(WithClientID(1))
+	frag := doc.GetXmlFragment("x")
+	el := NewYXmlElement("section")
+	const n = 1000
+	doc.Transact(func(txn *Transaction) {
+		el.SetAttribute(txn, "id", "example")
+		frag.InsertElement(txn, 0, el)
+		for i := 0; i < n; i++ {
+			el.InsertElement(txn, el.Len(), NewYXmlElement("p"))
+		}
+		require.Equal(t, n, el.Len())
+		nearest := n
+		for _, m := range el.markers {
+			nearest = min(nearest, n-m.index)
+		}
+		require.LessOrEqual(t, nearest, n/maxSearchMarker+2)
+		checkMarkers(t, &el.abstractType, "append")
+
+		el.Delete(txn, 0, 3)
+		el.Delete(txn, 800, 20)
+		checkMarkers(t, &el.abstractType, "delete")
+		a, b := NewYXmlText(), NewYXmlElement("span")
+		el.Insert(txn, 800, a, b)
+		checkMarkers(t, &el.abstractType, "insert after a delete")
+		children := el.Children()
+		require.Len(t, children, n-21)
+		require.Same(t, a, children[800])
+		require.Same(t, b, children[801])
+	})
+	checkMarkers(t, &el.abstractType, "commit")
+}
+
+func TestUnit_SearchMarker_XMLChildBounds(t *testing.T) {
+	doc := New(WithClientID(1))
+	frag := doc.GetXmlFragment("x")
+	a, b, c := NewYXmlElement("a"), NewYXmlElement("b"), NewYXmlElement("c")
+	doc.Transact(func(txn *Transaction) {
+		frag.Insert(txn, 10, a, c)
+		// The original attached XML walk anchored negative indices after
+		// the first live item, even with tombstones at the head.
+		frag.InsertElement(txn, 0, NewYXmlElement("removed"))
+		frag.Delete(txn, -1, 1)
+		frag.InsertElement(txn, -1, b)
+		frag.Delete(txn, 10, 2)
+		require.Equal(t, 3, frag.Len())
+		children := frag.Children()
+		require.Len(t, children, 3)
+		require.Same(t, a, children[0])
+		require.Same(t, b, children[1])
+		require.Same(t, c, children[2])
+		checkMarkers(t, &frag.abstractType, "out of bounds")
+	})
+}
+
+func TestUnit_SearchMarker_XMLChildOrderWithRemoteArrayMove(t *testing.T) {
+	src := New(WithClientID(1))
+	arr := src.GetArray("x")
+	src.Transact(func(txn *Transaction) {
+		arr.PushType(txn, NewYXmlElement("a"))
+		arr.PushType(txn, NewYXmlElement("b"))
+		arr.Move(txn, 0, 1)
+	})
+
+	// Root types are local. XML presents the children in physical order
+	// even though the array peer renders b before a.
+	doc := New(WithClientID(2))
+	frag := doc.GetXmlFragment("x")
+	require.NoError(t, ApplyUpdateV1(doc, EncodeStateAsUpdateV1(src, nil), nil))
+	require.Equal(t, "<a></a><b></b>", frag.ToXML())
+	doc.Transact(func(txn *Transaction) {
+		frag.InsertElement(txn, 1, NewYXmlElement("c"))
+	})
+	require.Equal(t, "<a></a><c></c><b></b>", frag.ToXML())
+	doc.Transact(func(txn *Transaction) { frag.Delete(txn, 0, 1) })
+	require.Equal(t, "<c></c><b></b>", frag.ToXML())
+}
+
 // A lookup that lands before another client's tombstone marks the item that
 // renders there, because a lookup from a marker on a tombstone walks from the head.
 func TestUnit_SearchMarker_MarksItemThatRenders(t *testing.T) {
@@ -143,7 +223,19 @@ func TestUnit_SearchMarker_TxnEditsMatchCold(t *testing.T) {
 		}
 		check(&arr.abstractType)
 	}
-	for name, edit := range map[string]func(*rand.Rand, *Doc, *Transaction, func(*abstractType)){"text": text, "array": array} {
+	xml := func(rng *rand.Rand, doc *Doc, txn *Transaction, check func(*abstractType)) {
+		frag := txn.GetXmlFragment("x")
+		switch n := frag.Len(); {
+		case n > 3 && rng.Intn(3) == 0:
+			frag.Delete(txn, rng.Intn(n), 1+rng.Intn(4))
+		case rng.Intn(2) == 0:
+			frag.Insert(txn, rng.Intn(n+1), NewYXmlElement("p"), NewYXmlText())
+		default:
+			frag.InsertElement(txn, n, NewYXmlElement("br"))
+		}
+		check(&frag.abstractType)
+	}
+	for name, edit := range map[string]func(*rand.Rand, *Doc, *Transaction, func(*abstractType)){"text": text, "array": array, "xml": xml} {
 		t.Run(name, func(t *testing.T) {
 			for seed := int64(0); seed < 60; seed++ {
 				run := func(cold bool) []byte {
@@ -152,6 +244,7 @@ func TestUnit_SearchMarker_TxnEditsMatchCold(t *testing.T) {
 					for _, d := range docs {
 						d.GetText("t").disableMarkers = cold
 						d.GetArray("a").disableMarkers = cold
+						d.GetXmlFragment("x").disableMarkers = cold
 					}
 					for step := 0; step < 12; step++ {
 						d := docs[rng.Intn(2)]
@@ -163,6 +256,7 @@ func TestUnit_SearchMarker_TxnEditsMatchCold(t *testing.T) {
 						})
 						checkMarkers(t, &d.GetText("t").abstractType, at+" committed")
 						checkMarkers(t, &d.GetArray("a").abstractType, at+" committed")
+						checkMarkers(t, &d.GetXmlFragment("x").abstractType, at+" committed")
 						if rng.Intn(3) == 0 {
 							from, to := docs[0], docs[1]
 							require.NoError(t, ApplyUpdateV1(to, EncodeStateAsUpdateV1(from, to.StateVector()), nil))
