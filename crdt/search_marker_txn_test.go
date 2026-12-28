@@ -76,8 +76,8 @@ func TestUnit_SearchMarker_TxnAppendKeepsMarkerNearEnd(t *testing.T) {
 	}
 }
 
-// XML children do not merge at commit. The last append should still leave a
-// nearby marker, and later edits must keep the surviving positions accurate.
+// Since XML children never merge at commit, appends should leave a
+// nearby marker that stays accurate through subsequent edits.
 func TestUnit_SearchMarker_XMLChildEdits(t *testing.T) {
 	doc := New(WithClientID(1))
 	frag := doc.GetXmlFragment("x")
@@ -142,8 +142,8 @@ func TestUnit_SearchMarker_XMLChildOrderWithRemoteArrayMove(t *testing.T) {
 		arr.Move(txn, 0, 1)
 	})
 
-	// Root types are local. XML presents the children in physical order
-	// even though the array peer renders b before a.
+	// Even when the array peer renders b before a, the XML peer reads
+	// and edits the children in physical order.
 	doc := New(WithClientID(2))
 	frag := doc.GetXmlFragment("x")
 	require.NoError(t, ApplyUpdateV1(doc, EncodeStateAsUpdateV1(src, nil), nil))

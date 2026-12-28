@@ -174,8 +174,8 @@ func (f *YXmlFragment) Len() int {
 	if f.detached() {
 		return len(f.prelimChildren)
 	}
-	// integrate and delete maintain the live sequence length, excluding
-	// attributes. Scanning here would make Insert(txn, f.Len(), ...) quadratic.
+	// The length maintained by integrate and delete excludes attributes,
+	// so appending at f.Len() needs no extra walk over the children.
 	return f.length
 }
 
@@ -233,8 +233,8 @@ func (f *YXmlFragment) Insert(txn *Transaction, index int, nodes ...xmlNode) {
 			Content:     NewContentType(at),
 		}
 		at.item = item
-		// Each XML child occupies one position. integrate consumes the
-		// hint once, so advance it for every child in a batch.
+		// Since integrate consumes its hint, advance it by one position
+		// for each child in the batch.
 		if index > 0 {
 			t.insertHint = index + i
 		}

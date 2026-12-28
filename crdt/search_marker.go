@@ -18,8 +18,8 @@ type searchMarker struct {
 	timestamp uint64
 }
 
-// A remote peer can use a YArray for a root we read as XML. Children and
-// ToXML still use physical order, so XML edits must ignore array moves too.
+// XML edits must follow the physical order used by Children and ToXML
+// even if a peer moved items in a YArray with the same root name.
 func (t *abstractType) isXMLChildList() bool {
 	switch t.owner.(type) {
 	case *YXmlFragment, *YXmlElement:
