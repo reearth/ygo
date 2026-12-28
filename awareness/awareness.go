@@ -610,6 +610,19 @@ func (a *Awareness) ApplyUpdateWith(update []byte, origin any, opts ApplyOptions
 	return res, err
 }
 
+// updateEntry is one decoded entry of an awareness update.
+type updateEntry struct {
+	clientID uint64
+	clock    uint64
+	// jsonBytes aliases the decoder's underlying buffer (zero-copy).
+	// Stable for the duration of ApplyUpdate; callers must not mutate
+	// the input slice while ApplyUpdate is running. Replacing string
+	// with []byte here eliminates two copies per entry: one in
+	// ReadVarString's []byte→string conversion and one in
+	// json.Unmarshal's string→[]byte conversion downstream.
+	jsonBytes []byte
+}
+
 func (a *Awareness) applyUpdate(update []byte, origin any, opts ApplyOptions, res *ApplyResult) error {
 	dec := encoding.NewDecoder(update)
 
@@ -621,18 +634,7 @@ func (a *Awareness) applyUpdate(update []byte, origin any, opts ApplyOptions, re
 		return ErrTooManyClients
 	}
 
-	type entry struct {
-		clientID uint64
-		clock    uint64
-		// jsonBytes aliases the decoder's underlying buffer (zero-copy).
-		// Stable for the duration of ApplyUpdate; callers must not mutate
-		// the input slice while ApplyUpdate is running. Replacing string
-		// with []byte here eliminates two copies per entry: one in
-		// ReadVarString's []byte→string conversion and one in
-		// json.Unmarshal's string→[]byte conversion downstream.
-		jsonBytes []byte
-	}
-	entries := make([]entry, 0, numClients)
+	entries := make([]updateEntry, 0, numClients)
 	for i := uint64(0); i < numClients; i++ {
 		clientID, err := dec.ReadVarUint()
 		if err != nil {
@@ -649,12 +651,36 @@ func (a *Awareness) applyUpdate(update []byte, origin any, opts ApplyOptions, re
 		if len(jsonBytes) > maxAwarenessStateBytes {
 			return ErrStateTooLarge
 		}
-		entries = append(entries, entry{clientID, clock, jsonBytes})
+		entries = append(entries, updateEntry{clientID, clock, jsonBytes})
 	}
 
+	added, updated, changedUpdated, removed, refused, altered, obs, updObs := a.applyEntries(entries, opts)
+
+	if res != nil {
+		res.Refused, res.Altered = refused, altered
+		if n := len(added) + len(updated) + len(removed); n > 0 {
+			res.Applied = make([]uint64, 0, n)
+			res.Applied = append(append(append(res.Applied, added...), updated...), removed...)
+		}
+	}
+
+	if len(added) > 0 || len(changedUpdated) > 0 || len(removed) > 0 {
+		fireObservers(obs, ChangeEvent{Added: added, Updated: changedUpdated, Removed: removed, Origin: origin})
+	}
+	if len(added) > 0 || len(updated) > 0 || len(removed) > 0 {
+		fireUpdateObservers(updObs, UpdateEvent{Added: added, Updated: updated, Removed: removed, Origin: origin})
+	}
+
+	return nil
+}
+
+// applyEntries applies entries under the Awareness lock and returns what
+// changed and the observers to tell, which the caller fires once the lock is
+// released. The lock is released by defer, so a panic under it (in opts.Admit,
+// say) leaves the Awareness usable.
+func (a *Awareness) applyEntries(entries []updateEntry, opts ApplyOptions) (added, updated, changedUpdated, removed []uint64, refused, altered bool, obs []func(ChangeEvent), updObs []func(UpdateEvent)) {
 	a.mu.Lock()
-	var added, updated, changedUpdated, removed []uint64
-	refused, altered := false, false
+	defer a.mu.Unlock()
 	isLive := func(id uint64) bool {
 		cs, ok := a.states[id]
 		return ok && cs.State != nil
@@ -858,26 +884,7 @@ func (a *Awareness) applyUpdate(update []byte, origin any, opts ApplyOptions, re
 		}
 	}
 
-	obs := a.copyObservers()
-	updObs := a.copyUpdateObservers()
-	a.mu.Unlock()
-
-	if res != nil {
-		res.Refused, res.Altered = refused, altered
-		if n := len(added) + len(updated) + len(removed); n > 0 {
-			res.Applied = make([]uint64, 0, n)
-			res.Applied = append(append(append(res.Applied, added...), updated...), removed...)
-		}
-	}
-
-	if len(added) > 0 || len(changedUpdated) > 0 || len(removed) > 0 {
-		fireObservers(obs, ChangeEvent{Added: added, Updated: changedUpdated, Removed: removed, Origin: origin})
-	}
-	if len(added) > 0 || len(updated) > 0 || len(removed) > 0 {
-		fireUpdateObservers(updObs, UpdateEvent{Added: added, Updated: updated, Removed: removed, Origin: origin})
-	}
-
-	return nil
+	return added, updated, changedUpdated, removed, refused, altered, a.copyObservers(), a.copyUpdateObservers()
 }
 
 // markTombstone records that remote client id became a tombstone at at.
