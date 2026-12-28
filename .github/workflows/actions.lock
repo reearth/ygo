@@ -24,7 +24,7 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v7.1.0'
         - 'actions/setup-node@v7.2.0'
-        - 'softprops/action-gh-release@v3.1.0'
+        - 'softprops/action-gh-release@v3.1.1'
         - 'step-security/harden-runner@v2.24.1'
 dependencies:
     'actions/checkout@v7.0.1':
@@ -64,9 +64,9 @@ dependencies:
         commit: 'sha1-7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6'
         owner_id: 35628013
         repo_id: 232539879
-    'softprops/action-gh-release@v3.1.0':
-        ref: 'v3.1.0'
-        commit: 'sha1-b8fc24e13ab96efed5a0dd7ec0e96411a26065e3'
+    'softprops/action-gh-release@v3.1.1':
+        ref: 'v3.1.1'
+        commit: 'sha1-4b16ca36ffa01f3b44351ceb81325d21f48602d5'
         owner_id: 2242
         repo_id: 204253808
     'step-security/harden-runner@v2.24.1':
