@@ -14,6 +14,8 @@ package websocket
 // lock and never take ackMu.
 
 import (
+	"log"
+	"runtime/debug"
 	"time"
 
 	gws "github.com/gorilla/websocket"
@@ -270,9 +272,21 @@ func (p *peer) armAckTimerLocked(now time.Time) {
 // ackDeadline runs when the head answer may have waited MaxAckDelay: it sends
 // what is due, re-checking a parked head, and closes the peer if the head
 // still waits.
+//
+// It runs on a timer goroutine, so it recovers a panic itself: the panic is
+// logged with its stack, the peer's answers are dropped and the peer is closed
+// with 4205, and its client resends what was not answered; the room and the
+// process go on.
 func (p *peer) ackDeadline() {
 	p.ackMu.Lock()
 	defer p.ackMu.Unlock()
+	defer func() {
+		if rv := recover(); rv != nil {
+			log.Printf("ygo/websocket: AckDeadline panic for room %q: %v\n%s", p.roomName, rv, debug.Stack())
+			p.dropAcksLocked()
+			go p.closeWith(wsCodeResetConnection, wsReasonResetConnection)
+		}
+	}()
 	if p.ackDone || len(p.acks) == 0 {
 		return
 	}
@@ -330,11 +344,18 @@ func (s *Server) releaseAcks(r *room) {
 	}
 	r.mu.Unlock()
 	for _, p := range peers {
-		p.ackMu.Lock()
-		if !p.ackDone {
-			p.drainAcksLocked()
-		}
-		p.ackMu.Unlock()
+		p.releaseDueAcks()
+	}
+}
+
+// releaseDueAcks sends p the answers that are due. ackMu is released by defer,
+// so a panic in the drain, which the persistence worker recovers, leaves the
+// peer able to disconnect.
+func (p *peer) releaseDueAcks() {
+	p.ackMu.Lock()
+	defer p.ackMu.Unlock()
+	if !p.ackDone {
+		p.drainAcksLocked()
 	}
 }
 

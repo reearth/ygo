@@ -1061,8 +1061,8 @@ func (p *peer) broadcast(data []byte, excludeSelf bool) {
 // A frame over Server.PeerWriteQueueBytes closes it too (see enqueueLocked).
 func (p *peer) write(data []byte) {
 	p.wmu.Lock()
+	defer p.wmu.Unlock()
 	p.writeLocked(data, false)
-	p.wmu.Unlock()
 }
 
 // writeLocked is write with wmu held, leaving handshake frames outside the
