@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.67.1] — 2026-12-28
+
+### Fixed
+
+- **`awareness`: a panic while applying an update releases the lock.**
+  `ApplyUpdate` and `ApplyUpdateWith` released the Awareness lock by hand, so a
+  panic under it (in an `Admit` callback, say) left it held, and every later
+  call on that Awareness, a room's teardown included, blocked for good.
+  Entries of the frame applied before the panic stay applied and are not
+  announced.
+- **`provider/websocket`: a panic in a room's persistence worker no longer
+  ends the process.** A merge of a batch that panics is a failed merge, so the
+  batch is stored update by update and the room stays open. Any other panic in
+  the worker ends that room instance as `ErrStorePermanent` does: its unstored
+  batch is dropped unanswered, its peers are closed with 4205, and an
+  on-demand flush it was serving is answered. Both are logged with their stacks,
+  a merge's once per room residency. A panic while such a room is being closed
+  is logged too and leaves the instance failed.
+- **`provider/websocket`: closing a room releases the server's locks by
+  `defer`.** `CloseRoom`, `CloseRoomWithin` and the closes the server decides
+  itself held the server-wide room lock and the room's lock across hand-written
+  unlocks; the work under them is now in helpers that unlock by `defer`, so a
+  panic there cannot leave every room of the server blocked.
+- **`provider/websocket`: a recovered panic leaves no peer lock held.** The
+  persistence worker's release of answers and a peer's direct write unlock by
+  `defer`, so a panic the worker recovers there no longer keeps that peer from
+  leaving. A panic at a peer's `MaxAckDelay` deadline, which runs on a timer
+  goroutine, is recovered too: that peer's answers are dropped and it is closed
+  with 4205, where it used to end the process.
+
 ## [1.67.0] — 2026-12-27
 
 ### Added
