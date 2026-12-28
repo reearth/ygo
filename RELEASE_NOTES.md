@@ -1,3 +1,23 @@
+## v1.67.1
+
+**Who is affected:** every `provider/websocket` server, and anyone who calls
+`awareness.ApplyUpdateWith` with an `Admit` callback. No API or wire format
+change.
+
+- **A panic in a room's persistence worker no longer ends the process.** A
+  merge of a batch that panics falls back to storing each update by itself, as a
+  failed merge does, and the room stays open. Any other panic in the worker ends
+  that room instance as a permanent store failure (`ErrStorePermanent`) does:
+  its peers are closed with 4205. Under `StoredAck` they resend every edit not
+  yet answered 1; without it, the dropped updates come back only through the
+  sync on reconnect, from a client that still holds the document.
+- **A panic at a peer's `MaxAckDelay` deadline no longer ends the process.**
+  That peer is closed with 4205 and its answers are dropped.
+- **A panic while applying an awareness update no longer leaves its lock held.**
+  Before, a panic in an `Admit` callback blocked every later call on that
+  Awareness. Closing a room and releasing a peer's answers now unlock by
+  `defer` too.
+
 ## v1.67.0
 
 **Who is affected:**
