@@ -20,8 +20,8 @@ func heapInUse() uint64 {
 	return m.HeapAlloc
 }
 
-// Every cut inside a surrogate pair copies the rest of the run. The piece cut
-// from that copy next must not keep it alive, or n cuts hold n copies.
+// A piece must not keep alive the copy of the run that a surrogate cut made, or n
+// cuts hold n copies.
 func TestUnit_SurrogateSplits_RetainLinearMemory(t *testing.T) {
 	const (
 		repeats = 8192
@@ -44,8 +44,8 @@ func TestUnit_SurrogateSplits_RetainLinearMemory(t *testing.T) {
 		deletes.WriteVarUint(1)
 	}
 
-	// Inserts inside each emoji and after each "a". The lower client keeps each
-	// insert next to its origin.
+	// Inserts inside each emoji and after each "a", from a lower client so that
+	// each stays next to its origin.
 	inserts := encoding.NewEncoder()
 	inserts.WriteVarUint(1)
 	inserts.WriteVarUint(2 * repeats)

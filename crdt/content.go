@@ -152,11 +152,8 @@ func (c *ContentString) Splice(offset int) Content {
 	return r
 }
 
-// track records that Str lies in a copy of the given size, and gives Str its
-// own memory once it fills less than half of it. Otherwise n cuts inside
-// surrogate pairs could each leave a small piece holding a copy of the whole
-// rest of the run. Other pieces of a run stay shared, since they all lie in one
-// string.
+// track records the size of the copy Str lies in, or detaches Str once it fills
+// less than half of it, so n surrogate cuts cannot keep n copies of a run alive.
 func (c *ContentString) track(copied int) {
 	c.buf = nil
 	switch {
