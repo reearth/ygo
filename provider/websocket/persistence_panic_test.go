@@ -1,0 +1,123 @@
+package websocket
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// panickingClock is a fakeClock whose timers of duration at panic as they are
+// created.
+type panickingClock struct {
+	*fakeClock
+	at time.Duration
+}
+
+func (c panickingClock) newTimer(d time.Duration) wsTimer {
+	if d == c.at {
+		panic("timer exploded")
+	}
+	return c.fakeClock.newTimer(d)
+}
+
+// failRoomAdapter is a recordAdapter whose stores for room fail transiently.
+type failRoomAdapter struct {
+	recordAdapter
+	room string
+}
+
+func (a *failRoomAdapter) StoreUpdate(name string, u []byte) error {
+	if name == a.room {
+		return errors.New("store unavailable")
+	}
+	return a.recordAdapter.StoreUpdate(name, u)
+}
+
+func (a *failRoomAdapter) StoreUpdateContext(ctx context.Context, name string, u []byte) error {
+	if name == a.room {
+		return errors.New("store unavailable")
+	}
+	return a.recordAdapter.StoreUpdateContext(ctx, name, u)
+}
+
+// resident reports whether name holds instance r.
+func resident(s *Server, name string, r *room) bool {
+	s.rmu.Lock()
+	defer s.rmu.Unlock()
+	return s.rooms[name] == r
+}
+
+// A merge that panics falls back to storing each update by itself, as a merge
+// error does: nothing is lost, and the room stays open.
+func TestPersistCoalesce_MergePanicFallsBack(t *testing.T) {
+	a := &recordAdapter{}
+	fc := newFakeClock()
+	s := newCoalesceServer(a, fc, 50*time.Millisecond, 500*time.Millisecond)
+	s.mergeFn = func(...[]byte) ([]byte, error) { panic("merge exploded") }
+	r, _, err := s.getOrCreateRoom(context.Background(), "doc1")
+	require.NoError(t, err)
+
+	const n = 3
+	for range n {
+		applyEdit(r, "q", 0)
+	}
+	var last *fakeTimer
+	for range n {
+		last = fc.nextTimerOfDur(t, 50*time.Millisecond)
+	}
+	last.fire()
+
+	assert.Eventually(t, func() bool { return a.count() == n }, time.Second, 5*time.Millisecond,
+		"a merge panic should fall back to individual stores")
+	assert.False(t, r.permanent.Load(), "a merge panic must not end the room")
+	assert.True(t, resident(s, "doc1", r), "a merge panic must not close the room")
+	require.NoError(t, s.Shutdown(context.Background()))
+}
+
+// Any other panic in a room's persistence worker ends that room instance as a
+// permanent store failure does, answers a flush waiting on the worker, and
+// leaves the process and every other room running.
+func TestPersistCoalesce_WorkerPanicEndsOnlyItsRoom(t *testing.T) {
+	const window, retry = 50 * time.Millisecond, 7 * time.Millisecond
+	a := &failRoomAdapter{room: "doc1"}
+	fc := newFakeClock()
+	s := newCoalesceServer(a, fc, window, 500*time.Millisecond)
+	s.clock = panickingClock{fakeClock: fc, at: retry} // arming the retry timer panics
+	s.RetainedRetryFirst = retry
+	r, _, err := s.getOrCreateRoom(context.Background(), "doc1")
+	require.NoError(t, err)
+	other, _, err := s.getOrCreateRoom(context.Background(), "doc2")
+	require.NoError(t, err)
+	s.releaseInflight(r) // no caller stays inside, so the room can be closed
+	s.releaseInflight(other)
+
+	applyEdit(r, "x", 0)
+	fc.nextTimerOfDur(t, window) // the edit is in the batch
+	ack := make(chan bool, 1)
+	r.flushReq <- ack // the store fails, and arming its retry panics
+	select {
+	case ok := <-ack:
+		assert.True(t, ok, "a dropped batch reports success, as a permanent failure's does")
+	case <-time.After(2 * time.Second):
+		t.Fatal("the flush waiting on the panicked worker was never answered")
+	}
+
+	assert.Eventually(t, func() bool { return !resident(s, "doc1", r) }, 2*time.Second, 5*time.Millisecond,
+		"the room whose worker panicked should be closed")
+	assert.True(t, r.permanent.Load())
+	assert.Equal(t, wsCodeResetConnection, r.permanentClose.Code, "its peers reconnect and resend")
+	<-r.persistDone
+
+	applyEdit(r, "y", 0) // a late commit to the ended instance is not stored
+	applyEdit(other, "z", 0)
+	fc.nextTimerOfDur(t, window).fire()
+	assert.Eventually(t, func() bool { return a.count() == 1 }, time.Second, 5*time.Millisecond,
+		"another room's edit should still be stored")
+	assert.True(t, resident(s, "doc2", other))
+	require.NoError(t, s.Shutdown(context.Background()))
+	assert.Equal(t, 1, a.count(), "nothing of the ended room reached the store")
+}
