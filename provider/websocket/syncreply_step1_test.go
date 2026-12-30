@@ -14,9 +14,9 @@ import (
 	ygsync "github.com/reearth/ygo/sync"
 )
 
-// A SyncStep1 under SyncReply (tag 4) is answered as @hocuspocus/server
-// answers it, with a SyncStep2 to its sender, and reaches no other peer: each
-// would answer it with its own document.
+// A SyncStep1 under SyncReply (tag 4) is answered with a SyncStep2 to its
+// sender, as by @hocuspocus/server, and reaches no other peer: each would
+// answer it with its own document.
 func TestInteg_Hocuspocus_SyncReply_Step1IsAnsweredToItsSenderAlone(t *testing.T) {
 	empty := ygsync.EncodeSyncStep1(crdt.New())
 	overlong := append([]byte{ygsync.MsgSyncStep1 | 0x80, 0x00}, empty[1:]...)

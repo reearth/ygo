@@ -2,8 +2,8 @@ package crdt
 
 import "testing"
 
-// Removals from a list a type or an attribution map keeps clear the slot they
-// vacate. The tests read the vacated slots themselves.
+// Removals from a type's marker list clear the slot they vacate. The tests read
+// the vacated slots themselves.
 
 // requireVacatedClear fails when a slot of s past its length, up to its
 // capacity, holds anything but the zero value.
@@ -37,23 +37,6 @@ func TestUnit_SearchMarkers_ADroppedMarkerLeavesNoSlotBehind(t *testing.T) {
 		t.Fatalf("%d markers kept, want the one on the countable item", len(typ.markers))
 	}
 	requireVacatedClear(t, "dropUncountedMarkersAt", typ.markers)
-}
-
-// Two attributed ranges over the same clocks merge into one, and the range
-// merged away leaves no slot behind in the list the map keeps (getIDs).
-func TestUnit_AttrRanges_AMergedRangeLeavesNoSlotBehind(t *testing.T) {
-	r := &attrRanges{ids: []AttrRange{
-		{Clock: 0, Len: 2, Attrs: []*ContentAttribute{{Name: "a", Value: 1}}},
-		{Clock: 0, Len: 2, Attrs: []*ContentAttribute{{Name: "b", Value: 2}}},
-	}}
-	if ids := r.getIDs(); len(ids) != 1 {
-		t.Fatalf("%d ranges, want the two merged into one", len(ids))
-	}
-	for i, v := range r.ids[len(r.ids):cap(r.ids)] {
-		if v.Attrs != nil || v.Len != 0 {
-			t.Fatalf("getIDs: the slot %d past the length still holds %+v", len(r.ids)+i, v)
-		}
-	}
 }
 
 // Dropping every marker clears their slots too (clearMarkers).

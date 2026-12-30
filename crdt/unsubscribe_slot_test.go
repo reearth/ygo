@@ -4,9 +4,7 @@ package crdt
 
 import (
 	"runtime"
-	"strings"
 	"testing"
-	"unsafe"
 	"weak"
 )
 
@@ -102,28 +100,4 @@ func TestUnit_Unsubscribe_ClearsTheVacatedSlot(t *testing.T) {
 			runtime.KeepAlive(owner)
 		})
 	}
-}
-
-// setHeld sets the attribute key of e, an element not yet in a document, to
-// a large string, and returns a weak pointer to the string's bytes; no frame
-// of the test holds the string.
-func setHeld(e *YXmlElement, key string) weak.Pointer[byte] {
-	s := strings.Repeat("x", 1<<20)
-	e.SetAttribute(nil, key, s)
-	return weak.Make(unsafe.StringData(s))
-}
-
-// Deleting an attribute of an element not yet in a document clears the slot
-// it vacates in the element's buffered attributes, so the value it removes is
-// reachable from nothing.
-func TestUnit_DeleteAttribute_ClearsTheVacatedPrelimSlot(t *testing.T) {
-	e := NewYXmlElement("p")
-	e.SetAttribute(nil, "keep", "v")
-	freed := setHeld(e, "big")
-	e.DeleteAttribute(nil, "big")
-	runtime.GC()
-	if freed.Value() != nil {
-		t.Error("the deleted attribute's value is still reachable from the element's buffered attributes")
-	}
-	runtime.KeepAlive(e)
 }

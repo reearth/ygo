@@ -10,9 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`provider/websocket`: a SyncReply (tag 4) that carries a SyncStep1 is now
-  answered.** The server sends the sender a SyncStep2, as Hocuspocus does, and
-  no SyncStep1 of its own. Read-only peers are answered too, as they are for
-  Sync (tag 0).
+  answered.** The server sends the sender a SyncStep2, as Hocuspocus does. Unlike
+  Hocuspocus, it sends no SyncStep1 back, as for Sync (tag 0). Read-only peers
+  are answered too, as they are for Sync.
 
 ### Fixed
 

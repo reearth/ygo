@@ -26,3 +26,25 @@ func TestTakeSync_ADrainedLaneHoldsNoPayload(t *testing.T) {
 		}
 	}
 }
+
+// An entry that leaves alone, because the backlog does not merge, frees its slot.
+func TestLane_AFailedMergeLeavesNoSlotBehind(t *testing.T) {
+	bad := []byte{0xff}
+	l := New(2)
+	for range 4 {
+		l.Push(cluster.KindSync, bad)
+	}
+	queued := l.syncQ
+	l.TakeSync()
+	if len(l.syncQ) != 3 || queued[0] != nil {
+		t.Errorf("TakeSync: %d queued, slot 0 holds %v; want 3 and nil", len(l.syncQ), queued[0])
+	}
+
+	l = New(2)
+	l.syncQ = [][]byte{bad, bad, bad, bad, bad}
+	queued = l.syncQ
+	l.collapseLocked()
+	if len(l.syncQ) != 4 || queued[0] != nil {
+		t.Errorf("collapse: %d queued, slot 0 holds %v; want 4 and nil", len(l.syncQ), queued[0])
+	}
+}

@@ -138,6 +138,7 @@ func (l *Lane) collapseLocked() {
 	merged, err := crdt.MergeUpdatesV1(l.syncQ...)
 	if err != nil {
 		if len(l.syncQ) > 2*l.cap {
+			l.syncQ[0] = nil // the array outlives it
 			l.syncQ = l.syncQ[1:]
 			l.hardDrops.Add(1)
 		}
@@ -170,6 +171,7 @@ func (l *Lane) TakeSync() ([]byte, bool) {
 		// Never lose the batch to a failed merge: fall back to delivering
 		// the oldest entry on its own and retry the rest next call.
 		b := l.syncQ[0]
+		l.syncQ[0] = nil
 		l.syncQ = l.syncQ[1:]
 		return b, true
 	}

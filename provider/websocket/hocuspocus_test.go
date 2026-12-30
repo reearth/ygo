@@ -47,9 +47,7 @@ func sendPing(t *testing.T, conn *gws.Conn) {
 
 // #55 — SyncReply (tag 4) must apply the payload locally and broadcast
 // any update to other peers, but must NOT echo a sync reply back to the
-// sender. (Plain Sync tag 0 sends a step-2 reply when the sender sends a
-// step-1; SyncReply exists specifically to break that loop on links that
-// would otherwise ping-pong forever.)
+// sender. Only a step 1 under it is answered, with a step 2.
 func TestInteg_Hocuspocus_SyncReply_AppliesAndBroadcastsNoEcho(t *testing.T) {
 	ts := httptest.NewServer(ygws.NewServer())
 	defer ts.Close()

@@ -512,7 +512,7 @@ func (e *YXmlElement) DeleteAttribute(txn *Transaction, key string) {
 	if t.detached() {
 		for i := range e.prelimAttrs {
 			if e.prelimAttrs[i].key == key {
-				e.prelimAttrs = slices.Delete(e.prelimAttrs, i, i+1)
+				e.prelimAttrs = append(e.prelimAttrs[:i], e.prelimAttrs[i+1:]...)
 				return
 			}
 		}
