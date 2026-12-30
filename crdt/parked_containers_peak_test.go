@@ -84,6 +84,7 @@ func TestUnit_PendingDeletes_TheMapOfClientsKeepsNoSlotsForItsPeak(t *testing.T)
 	for _, stuck := range []int{0, 1} {
 		doc := drainParkedClients(t, stuck, 2)
 		require.Equal(t, stuck, doc.PendingStats().DeleteRanges)
+		require.Equal(t, stuck, doc.store.pendingDsClientsPeak, "a stale peak copies the map on every retry")
 		kept := heldOver(doc, func() {
 			fresh := make(map[ClientID][]DeleteRange, stuck)
 			for client, ranges := range doc.store.pendingDs.clients {

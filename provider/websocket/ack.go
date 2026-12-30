@@ -14,8 +14,6 @@ package websocket
 // lock and never take ackMu.
 
 import (
-	"log"
-	"runtime/debug"
 	"time"
 
 	gws "github.com/gorilla/websocket"
@@ -144,10 +142,12 @@ func (p *peer) answer(flag bool, seq uint64, parked []byte) {
 			return
 		}
 		e.parked = append([]byte(nil), parked...)
-		s.ackEvent(p.roomName, AckParkedUpdate, 0)
 	}
 	p.acks = append(p.acks, e)
 	s.pendingAcks.Add(1)
+	if e.parked != nil {
+		s.ackEvent(p.roomName, AckParkedUpdate, 0) // queued first, so a panic here leaks no count
+	}
 	if s.MaxPendingAcks > 0 && len(p.acks) > s.MaxPendingAcks {
 		p.closeForAcksLocked("pending count")
 		return
@@ -203,9 +203,9 @@ func (p *peer) resumeAcks() {
 // answer drain panics on a goroutine with no other recover.
 func (p *peer) recoverAcksLocked(op string) {
 	if rv := recover(); rv != nil {
-		log.Printf("ygo/websocket: %s panic for room %q: %v\n%s", op, p.roomName, rv, debug.Stack())
 		p.dropAcksLocked()
 		go p.closeWith(wsCodeResetConnection, wsReasonResetConnection)
+		logPanic(op, p.roomName, rv)
 	}
 }
 

@@ -17,10 +17,11 @@ No wire format change, and nothing to change when upgrading.
 By @jpease (#488).
 
 - **Persistence worker.** If merging a batch panics, each update is stored by
-  itself and the room stays open. Any other panic closes that room, as
-  `ErrStorePermanent` does, and its peers receive 4205. Under `StoredAck` they
-  resend every edit not yet answered 1. Without it, the dropped updates come back
-  only when a client that still holds them reconnects.
+  itself and the room stays open. A panic in an adapter call counts as a failed
+  call, as before. Any other panic closes that room, as `ErrStorePermanent` does,
+  and its peers receive 4205. Under `StoredAck` they resend every edit not yet
+  answered 1. Without it, the dropped updates come back only when a client that
+  still holds them reconnects.
 - **Stored acknowledgements.** A panic while a peer's answers are sent closes
   only that peer, with 4205.
 - **Awareness.** A panic in an `Admit` callback no longer leaves the `Awareness`
@@ -45,14 +46,13 @@ updates now hold 22 KB.
 By @renbudeOVO (#485).
 
 Inserting, deleting and counting the children of an attached `YXmlFragment` or
-`YXmlElement` no longer walks the whole list. In one transaction on 8,000
-children:
+`YXmlElement` no longer walks the whole list. For 8,000 edits in one transaction:
 
 | Edit | Before | After |
 |---|---|---|
-| Append | 233 ms | 2.4 ms |
-| Insert at random positions | 669 ms | 6.0 ms |
-| Delete at random positions | 294 ms | 77 ms |
+| Append to an empty list | 233 ms | 2.4 ms |
+| Insert at random positions among 8,000 children | 669 ms | 6.0 ms |
+| Delete at random positions among 8,000 children | 294 ms | 77 ms |
 
 The encoded output is byte-for-byte the same as before.
 

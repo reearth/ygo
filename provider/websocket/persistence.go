@@ -31,8 +31,9 @@ type persistItem struct {
 // as transient: the batch is kept and stored again (RetainedRetryFirst). An
 // answer 1 sent before a permanent error from Compact is not taken back.
 //
-// A panic in a room's persistence worker outside the merge ends that room
-// instance in the same way, with no adapter error (see startPersistenceWorker).
+// A panic in a room's persistence worker ends that room instance in the same
+// way, unless it comes from the merge or an adapter call: those count as failed
+// calls.
 var ErrStorePermanent = errors.New("ygo/websocket: store failed permanently")
 
 // flushOutcome is what one flush did with its batch.
@@ -211,8 +212,8 @@ func (s *Server) persistStranded(r *room, name string, extra *persistItem) {
 // state. An error wrapping ErrStorePermanent drops the batch and closes the room
 // (failPermanently).
 //
-// A merge that panics counts as a failed merge; any other panic in the worker
-// ends that room instance as ErrStorePermanent does.
+// A merge or an adapter call that panics counts as a failed one; any other
+// panic in the worker ends that room instance as ErrStorePermanent does.
 //
 // Under StoredAck the worker also keeps the room's stored prefix: the highest
 // commit number at or below which every commit is stored (room.storedSeq), and
@@ -823,7 +824,7 @@ func mergeUpdates(mergeFn func(...[]byte) ([]byte, error), name string, updates 
 		if rv := recover(); rv != nil {
 			if !*panicked {
 				*panicked = true
-				log.Printf("ygo/websocket: MergeUpdates panic for room %q: %v\n%s", name, rv, debug.Stack())
+				logPanic("MergeUpdates", name, rv)
 			}
 			merged, err = nil, fmt.Errorf("merge panicked: %v", rv)
 		}
@@ -836,10 +837,17 @@ func mergeUpdates(mergeFn func(...[]byte) ([]byte, error), name string, updates 
 func recoverLogged(op, name string, fn func()) {
 	defer func() {
 		if rv := recover(); rv != nil {
-			log.Printf("ygo/websocket: %s panic for room %q: %v\n%s", op, name, rv, debug.Stack())
+			logPanic(op, name, rv)
 		}
 	}()
 	fn()
+}
+
+// logPanic logs a recovered panic with its stack, and drops a panic in the log
+// handler itself, which would undo the recovery.
+func logPanic(op, name string, rv any) {
+	defer func() { _ = recover() }()
+	log.Printf("ygo/websocket: %s panic for room %q: %v\n%s", op, name, rv, debug.Stack())
 }
 
 // idleAfterRecovery makes a room without peers idle once its retained batch is
@@ -890,7 +898,7 @@ func (s *Server) dropRoomPermanent(r *room, name string) {
 	// This is its own goroutine, and the instance stays failed whatever happens.
 	defer func() {
 		if rv := recover(); rv != nil {
-			log.Printf("ygo/websocket: ClosePermanent panic for room %q: %v\n%s", name, rv, debug.Stack())
+			logPanic("ClosePermanent", name, rv)
 		}
 	}()
 	r.mu.Lock()

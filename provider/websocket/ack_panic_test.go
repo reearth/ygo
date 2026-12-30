@@ -3,6 +3,7 @@ package websocket
 import (
 	"context"
 	"io"
+	"log"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -158,4 +159,17 @@ func TestUnit_StoredAck_HookAndLoggerPanicCountsAnAnswerOnce(t *testing.T) {
 	assert.Equal(t, wsCodeResetConnection, readClose(conn, 2*time.Second))
 	requirePeerUnlocked(t, p)
 	assert.Equal(t, 0, s.PendingAcks())
+}
+
+type panickingWriter struct{}
+
+func (panickingWriter) Write([]byte) (int, error) { panic("log writer exploded") }
+
+// A panic in the log handler must not undo the recovery it reports.
+func TestUnit_LogPanic_AHandlerPanicDoesNotEscape(t *testing.T) {
+	prev := log.Writer()
+	log.SetOutput(panickingWriter{})
+	t.Cleanup(func() { log.SetOutput(prev) })
+	assert.NotPanics(t, func() { logPanic("Test", "r", "boom") })
+	assert.NotPanics(t, func() { recoverLogged("Test", "r", func() { panic("boom") }) })
 }

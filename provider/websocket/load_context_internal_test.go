@@ -3,6 +3,7 @@ package websocket
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/reearth/ygo/crdt"
@@ -90,4 +91,17 @@ func TestUnit_LoadRoom_ACancelledLoadLeavesTheRoomLoadable(t *testing.T) {
 		t.Fatalf("the next call did not load the room again: %v", err)
 	}
 	s.releaseInflight(r)
+}
+
+type panickingLoader struct{ backgroundLoader }
+
+func (*panickingLoader) LoadDocContext(context.Context, string) ([]byte, error) { panic("boom") }
+
+func TestUnit_LoadRoom_ALoadDocContextPanicIsALoadError(t *testing.T) {
+	s := NewServerWithPersistence(&panickingLoader{})
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	_, _, err := s.getOrCreateRoom(context.Background(), "room")
+	if err == nil || !strings.Contains(err.Error(), "LoadDocContext panic") {
+		t.Fatalf("got %v, want a load error naming LoadDocContext", err)
+	}
 }

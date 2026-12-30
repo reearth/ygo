@@ -35,10 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`provider/websocket`: a panic in a room's persistence worker no longer
   ends the process.** A merge that panics counts as a failed merge: the batch is
-  stored update by update and the room stays open. Any other panic in the worker
-  ends that room instance as `ErrStorePermanent` does: its unstored batch is
-  dropped unanswered, its peers are closed with 4205, and an on-demand flush it
-  was serving is answered. By @jpease (#488), like the next two entries and the last.
+  stored update by update and the room stays open. Panics in adapter calls were
+  already treated as failed calls. Any other panic in the worker ends that room
+  instance as `ErrStorePermanent` does: its unstored batch is dropped unanswered,
+  its peers are closed with 4205, and an on-demand flush it was serving is
+  answered. By @jpease (#488), like the next two entries and the last.
 - **`provider/websocket`: a panic while a peer's answers are sent under
   `StoredAck` no longer ends the process.** At the peer's `MaxAckDelay` deadline,
   or as its writer resumes a blocked queue, only that peer is closed, with 4205,
