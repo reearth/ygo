@@ -1,3 +1,40 @@
+## v1.68.1
+
+**Who is affected:**
+
+- Servers and apps that subscribe to a long-lived `Awareness` or document and
+  unsubscribe again: the removed callbacks were kept in memory.
+- `provider/websocket` servers: one small message from a writable peer could make
+  every other peer in the room upload its whole document.
+
+No API or wire format change, and nothing to change when upgrading.
+
+### Memory that removals kept
+
+From @sjawhar's #422, extended.
+
+- **Awareness.** Unsubscribing from `OnChange` or `OnUpdate` left the callback in
+  the list for good, so memory grew with every subscription and each event took
+  longer. The callback is now removed.
+- **Other lists.** Removing an element left the last one in the list's backing
+  array. That could hold an unsubscribed callback, a deleted snapshot, or a
+  deleted run of an array: after 20,000 elements were deleted, about 2.7 MB
+  stayed in use, against 0.2 MB now.
+
+### A SyncReply that asks for state is answered
+
+Reported by @sjawhar in #423.
+
+A SyncReply (tag 4) carrying a SyncStep1 got no answer. The server relayed it to
+every other peer instead, and each sent its content to the server. With a 1 MB
+room and 10 peers, one 4-byte message caused 10 MB of uploads.
+
+The server now answers the sender with a SyncStep2, as Hocuspocus does, and
+relays nothing. This includes read-only peers, which were ignored before and can
+already request the same state with an ordinary Sync message. No released
+`@hocuspocus/provider` we checked sends this message, so stock clients see no
+difference.
+
 ## v1.68.0
 
 **Who is affected:**
