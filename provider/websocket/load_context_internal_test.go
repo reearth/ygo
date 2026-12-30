@@ -2,7 +2,10 @@ package websocket
 
 import (
 	"context"
+	"errors"
 	"testing"
+
+	"github.com/reearth/ygo/crdt"
 )
 
 // backgroundLoader is a PersistenceAdapterLoadContext that loads nothing and
@@ -32,4 +35,59 @@ func TestUnit_GetOrCreateRoom_ANilContextLoadsWithBackground(t *testing.T) {
 	if adapter.ctx != context.Background() {
 		t.Fatalf("LoadDocContext got context %v, want context.Background()", adapter.ctx)
 	}
+}
+
+// residentLoader implements both load extensions.
+type residentLoader struct {
+	backgroundLoader
+	resident int
+}
+
+func (a *residentLoader) LoadResident(context.Context, string, *crdt.Doc) ([]byte, error) {
+	a.resident++
+	return nil, nil
+}
+
+func (a *residentLoader) StoreResident(context.Context, string, *crdt.Doc, []byte) error { return nil }
+func (a *residentLoader) CompactResident(context.Context, string, *crdt.Doc) error       { return nil }
+
+func TestUnit_LoadRoom_ResidentAdapterTakesPrecedenceOverLoadDocContext(t *testing.T) {
+	adapter := &residentLoader{}
+	s := NewServerWithPersistence(adapter)
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+
+	r, _, err := s.getOrCreateRoom(context.Background(), "room")
+	if err != nil {
+		t.Fatalf("the room did not load: %v", err)
+	}
+	s.releaseInflight(r)
+	if adapter.resident != 1 || adapter.ctx != nil {
+		t.Fatalf("LoadResident ran %d times, LoadDocContext ctx %v; want 1 and nil", adapter.resident, adapter.ctx)
+	}
+}
+
+type cancelledLoader struct{ backgroundLoader }
+
+func (a *cancelledLoader) LoadDocContext(ctx context.Context, _ string) ([]byte, error) {
+	if a.ctx == nil {
+		a.ctx = ctx
+		return nil, ctx.Err()
+	}
+	return nil, nil
+}
+
+func TestUnit_LoadRoom_ACancelledLoadLeavesTheRoomLoadable(t *testing.T) {
+	s := NewServerWithPersistence(&cancelledLoader{})
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := s.getOrCreateRoom(ctx, "room"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a load ended by its context returned %v, want context.Canceled", err)
+	}
+	r, _, err := s.getOrCreateRoom(context.Background(), "room")
+	if err != nil {
+		t.Fatalf("the next call did not load the room again: %v", err)
+	}
+	s.releaseInflight(r)
 }
