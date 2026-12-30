@@ -160,6 +160,7 @@ func (l *Lane) TakeSync() ([]byte, bool) {
 		return nil, false
 	case 1:
 		b := l.syncQ[0]
+		l.syncQ[0] = nil // the array outlives it
 		l.syncQ = l.syncQ[:0]
 		return b, true
 	}
@@ -173,6 +174,7 @@ func (l *Lane) TakeSync() ([]byte, bool) {
 		return b, true
 	}
 	l.coalesced.Add(uint64(len(l.syncQ) - 1))
+	clear(l.syncQ) // the array outlives them
 	l.syncQ = l.syncQ[:0]
 	return merged, true
 }

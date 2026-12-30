@@ -1,5 +1,7 @@
 package crdt
 
+import "slices"
+
 // maxSearchMarker is the maximum number of search markers cached per
 // abstractType, matching the value used by the Yjs reference implementation
 // (ArraySearchMarker). A small fixed cap keeps the nearest-marker scan O(1)
@@ -313,7 +315,7 @@ func (t *abstractType) updateMarkerChanges(index, delta int) {
 	for i := len(t.markers) - 1; i >= 0; i-- {
 		m := &t.markers[i]
 		if m.item == nil || m.item.Deleted {
-			t.markers = append(t.markers[:i], t.markers[i+1:]...)
+			t.markers = slices.Delete(t.markers, i, i+1)
 			continue
 		}
 		if index <= m.index {
@@ -333,7 +335,7 @@ func (t *abstractType) updateMarkerChanges(index, delta int) {
 func (t *abstractType) dropUncountedMarkersAt(index int) {
 	for i := len(t.markers) - 1; i >= 0; i-- {
 		if m := t.markers[i]; m.index == index && m.item != nil && !m.item.Content.IsCountable() {
-			t.markers = append(t.markers[:i], t.markers[i+1:]...)
+			t.markers = slices.Delete(t.markers, i, i+1)
 		}
 	}
 }
@@ -343,6 +345,9 @@ func (t *abstractType) dropUncountedMarkersAt(index int) {
 // intentionally left monotonic across clears.
 func (t *abstractType) clearMarkers() {
 	if len(t.markers) > 0 {
+		// An item merged away since still links to the rest of its run, which a
+		// stale slot would keep alive.
+		clear(t.markers)
 		t.markers = t.markers[:0]
 	}
 }

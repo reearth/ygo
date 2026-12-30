@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -193,6 +194,7 @@ func (m *MemoryPersistence) AppendUpdate(ctx context.Context, room string, updat
 				kept = append(kept, rec)
 			}
 		}
+		clear(r.records[len(kept):]) // free the dropped updates
 		r.records = kept
 		r.nextVer = r.checkpoint + 1
 		r.checkpointSet = false
@@ -342,6 +344,7 @@ func (m *MemoryPersistence) PruneAfter(ctx context.Context, room string, target 
 			kept = append(kept, rec)
 		}
 	}
+	clear(r.records[len(kept):]) // free the dropped updates
 	r.records = kept
 
 	// Prune committed: the surviving records (<=target) now fully reconstruct the
@@ -491,7 +494,7 @@ func (m *MemoryPersistence) DeleteSnapshot(ctx context.Context, room string, id 
 	}
 	for i, s := range r.snapVersions {
 		if s.id == id {
-			r.snapVersions = append(r.snapVersions[:i], r.snapVersions[i+1:]...)
+			r.snapVersions = slices.Delete(r.snapVersions, i, i+1)
 			return nil
 		}
 	}
