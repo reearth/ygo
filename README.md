@@ -445,7 +445,7 @@ By default (v1.36.0) these writes are coalesced: the worker debounces bursts of 
 
 A room's pending coalesced batch is flushed durably before the room unloads (v1.37.0), so a peer that reconnects during a quick refresh reuses the live document instead of racing a stale reload from the backing store. Adapters that also want to bound stored-version growth can implement `CompactableAdapter` (`Compact(ctx, room) error`); the server invokes it on room unload and, when `Server.CompactEvery > 0`, after every N persistence flushes. `persistence.LegacyAdapter` implements this via its `KeepVersions` field.
 
-An adapter whose load should see the context of the call that opened the room (its deadline, cancellation and values) can implement `PersistenceAdapterLoadContext` (`LoadDocContext(ctx, room)`); the server then loads with it instead of `LoadDoc`.
+An adapter whose load should see the context of the call that opened the room (its deadline, cancellation and values) can implement `PersistenceAdapterLoadContext` (v1.68.0, `LoadDocContext(ctx, room)`); the server then loads with it instead of `LoadDoc`.
 
 A room name can have two in-memory instances at once: the older one may still be storing or compacting when a reconnect has already loaded a new one. An adapter that must tell them apart, for instance to refuse a write of an instance whose ownership it has lost, can implement `ResidentAdapter`:
 
