@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -116,17 +117,22 @@ type UpdateEvent struct {
 	Origin  any
 }
 
-// observer wraps a callback with an active flag so it can be unsubscribed
-// without shifting the slice.
+// observer wraps a callback so that its pointer identifies the subscription.
 type observer struct {
-	fn     func(ChangeEvent)
-	active bool
+	fn func(ChangeEvent)
 }
 
-// updateObserver wraps an OnUpdate callback with an active flag.
+// updateObserver is observer for an OnUpdate callback.
 type updateObserver struct {
-	fn     func(UpdateEvent)
-	active bool
+	fn func(UpdateEvent)
+}
+
+// removeObserver returns list without obs, clearing the slot it vacates.
+func removeObserver[T any](list []*T, obs *T) []*T {
+	if i := slices.Index(list, obs); i >= 0 {
+		return slices.Delete(list, i, i+1)
+	}
+	return list
 }
 
 // Awareness tracks ephemeral peer state.
@@ -426,26 +432,24 @@ func (a *Awareness) OnChange(fn func(ChangeEvent)) func() {
 	if fn == nil {
 		return func() {}
 	}
-	obs := &observer{fn: fn, active: true}
+	obs := &observer{fn: fn}
 	a.mu.Lock()
 	a.observers = append(a.observers, obs)
 	a.mu.Unlock()
 
 	return func() {
 		a.mu.Lock()
-		obs.active = false
+		a.observers = removeObserver(a.observers, obs)
 		a.mu.Unlock()
 	}
 }
 
-// copyObservers returns a snapshot of active observer functions.
+// copyObservers returns a snapshot of the observer functions.
 // Must be called while holding a.mu (read or write).
 func (a *Awareness) copyObservers() []func(ChangeEvent) {
 	fns := make([]func(ChangeEvent), 0, len(a.observers))
 	for _, o := range a.observers {
-		if o.active {
-			fns = append(fns, o.fn)
-		}
+		fns = append(fns, o.fn)
 	}
 	return fns
 }
@@ -464,26 +468,24 @@ func (a *Awareness) OnUpdate(fn func(UpdateEvent)) func() {
 	if fn == nil {
 		return func() {}
 	}
-	obs := &updateObserver{fn: fn, active: true}
+	obs := &updateObserver{fn: fn}
 	a.mu.Lock()
 	a.updateObservers = append(a.updateObservers, obs)
 	a.mu.Unlock()
 
 	return func() {
 		a.mu.Lock()
-		obs.active = false
+		a.updateObservers = removeObserver(a.updateObservers, obs)
 		a.mu.Unlock()
 	}
 }
 
-// copyUpdateObservers returns a snapshot of active OnUpdate callbacks.
+// copyUpdateObservers returns a snapshot of the OnUpdate callbacks.
 // Must be called while holding a.mu (read or write).
 func (a *Awareness) copyUpdateObservers() []func(UpdateEvent) {
 	fns := make([]func(UpdateEvent), 0, len(a.updateObservers))
 	for _, o := range a.updateObservers {
-		if o.active {
-			fns = append(fns, o.fn)
-		}
+		fns = append(fns, o.fn)
 	}
 	return fns
 }

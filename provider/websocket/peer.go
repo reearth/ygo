@@ -115,8 +115,10 @@ func (p *peer) handleMessage(data []byte) {
 	}
 
 	switch outerType {
-	case msgSync:
-		// Sync payload follows directly (no VarBytes wrapper).
+	case msgSync, msgSyncReply:
+		// Sync payload follows directly (no VarBytes wrapper). A SyncReply asks
+		// only that a SyncStep1 not be answered with another, and this server
+		// answers neither tag that way.
 		payload := dec.RemainingBytes()
 		subType, update, err := ygsync.ReadSyncMessage(payload)
 		if err != nil {
@@ -172,33 +174,6 @@ func (p *peer) handleMessage(data []byte) {
 
 	case msgQueryAwareness:
 		p.sendAwareness(p.room.awareness.EncodeUpdate(nil))
-
-	case msgSyncReply:
-		// Hocuspocus tag 4 (#55). Same payload shape as msgSync but the
-		// sender explicitly does NOT want a reply — used by the original
-		// requester to apply a SyncStep2 without bouncing another step-1
-		// back, which would cause an infinite ping-pong on noisy links.
-		// Apply locally and broadcast updates, but never reply with our
-		// own step-1.
-		payload := dec.RemainingBytes()
-		subType, update, err := ygsync.ReadSyncMessage(payload)
-		if err != nil {
-			p.discardMalformedSync(err)
-			return
-		}
-		if subType != ygsync.MsgSyncStep1 {
-			p.applySyncUpdate(subType, update, payload)
-			return
-		}
-		if p.readOnly {
-			return // #59: read-only peers' SyncReply frames are dropped.
-		}
-		if _, err := ygsync.ApplySyncMessage(p.room.doc, payload, p); err != nil {
-			p.server.log().Debug("discarded unappliable sync(reply) message",
-				"room", p.roomName, "err", err)
-			return
-		}
-		p.broadcastSync(payload)
 
 	case msgStateless:
 		// Hocuspocus tag 5 (#55). Arbitrary out-of-band signal addressed

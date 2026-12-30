@@ -108,7 +108,7 @@ const (
 	msgQueryAwareness = uint64(3)
 
 	// Hocuspocus extensions, accepted on the y-websocket framing.
-	msgSyncReply          = uint64(4)  // SyncStep2 / Update that must NOT trigger a SyncStep1 reply
+	msgSyncReply          = uint64(4)  // a sync message whose SyncStep1 asks for no SyncStep1 back
 	msgStateless          = uint64(5)  // arbitrary VarString payload, surfaced via Server.OnStateless
 	msgBroadcastStateless = uint64(6)  // VarString payload, fanned out to other peers as msgStateless
 	msgClose              = uint64(7)  // peer-requested graceful close (optional VarString reason)

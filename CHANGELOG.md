@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.68.1] — 2026-12-30
+
+### Changed
+
+- **`provider/websocket`: a SyncReply (tag 4) that carries a SyncStep1 is now
+  answered.** The server sends the sender a SyncStep2, as Hocuspocus does. Unlike
+  Hocuspocus, it sends no SyncStep1 back, as for Sync (tag 0). Read-only peers
+  are answered too, as they are for Sync.
+
+### Fixed
+
+- **`provider/websocket`: a SyncReply that carries a SyncStep1 is no longer
+  relayed.** It went to every other peer in the room, and each answered by
+  sending the server its content. Reported by @sjawhar (#423).
+- **`awareness`: unsubscribing from `OnChange` or `OnUpdate` now removes the
+  callback.** It was only marked inactive, so an `Awareness` that outlives its
+  subscribers kept every callback, with all it captured, and walked them all on
+  every event.
+- **Removing from a long-lived list now frees what it removed.** The list's
+  backing array still held the last element until something overwrote it. This
+  covers unsubscribed document, type and client status callbacks, search
+  markers (which could keep a deleted run of an array in memory), deleted
+  snapshots and rolled-back updates in `MemoryPersistence`, and updates a relay
+  lane has sent. By @sjawhar (#422).
+
 ## [1.68.0] — 2026-12-30
 
 ### Added
