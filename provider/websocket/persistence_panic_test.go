@@ -13,6 +13,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/reearth/ygo/crdt"
 )
 
 // panickingClock is a fakeClock whose timers of duration at panic as they are
@@ -202,4 +204,41 @@ func TestUnit_DropRoomPermanent_PanicIsContained(t *testing.T) {
 	s.failPermanently(r, "r", fmt.Errorf("gone: %w", ErrStorePermanent))
 	assert.Eventually(t, func() bool { return logs.count("ClosePermanent panic for room") == 1 }, 2*time.Second, 5*time.Millisecond)
 	assert.True(t, r.permanent.Load(), "the instance stays failed")
+}
+
+// panicOnWriter panics on a write that contains match.
+type panicOnWriter struct{ match string }
+
+func (w panicOnWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.match) {
+		panic("log writer exploded")
+	}
+	return len(p), nil
+}
+
+// OnRetainedBatch still hears that the batch is gone when logging the worker's
+// panic panics too.
+func TestPersistStrict_WorkerPanicEndsRetentionWhenTheLogPanics(t *testing.T) {
+	prev := log.Writer()
+	log.SetOutput(panicOnWriter{match: "PersistenceWorker panic"})
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	const retry = 7 * time.Millisecond
+	fc := newFakeClock()
+	s := newCoalesceServer(&failRoomAdapter{room: "doc1"}, fc, -1, 0)
+	s.clock = panickingClock{fakeClock: fc, at: 2 * retry}
+	s.RetainedRetryFirst, s.RetainedRetryMax = retry, time.Second
+	retained := make(chan bool, 4)
+	s.OnRetainedBatch = func(_ string, _ *crdt.Doc, on bool) { retained <- on }
+	r, _, err := s.getOrCreateRoom(context.Background(), "doc1")
+	require.NoError(t, err)
+	s.releaseInflight(r)
+
+	applyEdit(r, "x", 0)
+	fc.nextTimerOfDur(t, retry)
+	r.flushReq <- make(chan bool, 1) // the store fails again, and arming the doubled wait panics
+	<-r.persistDone
+	require.Len(t, retained, 2)
+	assert.True(t, <-retained)
+	assert.False(t, <-retained, "the dropped batch is no longer retained")
 }

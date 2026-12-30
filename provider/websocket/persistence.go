@@ -334,15 +334,12 @@ func (s *Server) startPersistenceWorker(r *room, name string) {
 			if rv == nil {
 				return
 			}
-			stack := debug.Stack()
 			s.failPermanently(r, name, fmt.Errorf("persistence worker panicked: %v: %w", rv, ErrStorePermanent))
 			if pendingAck != nil {
 				pendingAck <- true // a dropped batch reports success, as flushDropped does
 			}
-			recoverLogged("PersistenceWorkerCleanup", name, func() {
-				log.Printf("ygo/websocket: PersistenceWorker panic for room %q: %v\n%s", name, rv, stack)
-				setRetained(false)
-			})
+			logPanic("PersistenceWorker", name, rv)
+			recoverLogged("PersistenceWorkerCleanup", name, func() { setRetained(false) })
 		}()
 
 		// maybeVersion asks the adapter for a labelled version, but only when the
