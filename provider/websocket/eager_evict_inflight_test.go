@@ -105,6 +105,11 @@ func TestEagerEvict_LastPeerLeavesMidJoin_FailedJoinEvicts(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the peer never left")
 	}
+	require.Eventually(t, func() bool { // OnLastPeer runs before the reap that the join refuses
+		rm.mu.Lock()
+		defer rm.mu.Unlock()
+		return rm.evictPending
+	}, 5*time.Second, time.Millisecond)
 	require.Equal(t, 1, roomCount(s), "the room was evicted under the join")
 	require.True(t, s.releaseJoin(rm), "the last caller out must reap the room")
 }
