@@ -674,11 +674,8 @@ func (a *Awareness) applyUpdate(update []byte, origin any, opts ApplyOptions, re
 	return nil
 }
 
-// applyEntries applies entries under the Awareness lock and returns what
-// changed and the observers to tell, which the caller fires once the lock is
-// released. The lock is released by defer, so a panic under it (in opts.Admit,
-// say) leaves the Awareness usable. Entries applied before the panic stay
-// applied and are not announced to any observer.
+// applyEntries is its own function so that the lock is released by defer when
+// opts.Admit panics, and before the caller fires the returned observers.
 func (a *Awareness) applyEntries(entries []updateEntry, opts ApplyOptions) (added, updated, changedUpdated, removed []uint64, refused, altered bool, obs []func(ChangeEvent), updObs []func(UpdateEvent)) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

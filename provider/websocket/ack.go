@@ -193,8 +193,19 @@ func (p *peer) resumeAcks() {
 	}
 	p.ackMu.Lock()
 	defer p.ackMu.Unlock()
+	defer p.recoverAcksLocked("ResumeAcks")
 	if !p.ackDone {
 		p.drainAcksLocked()
+	}
+}
+
+// recoverAcksLocked, deferred with ackMu held, closes only this peer when an
+// answer drain panics on a goroutine with no other recover.
+func (p *peer) recoverAcksLocked(op string) {
+	if rv := recover(); rv != nil {
+		log.Printf("ygo/websocket: %s panic for room %q: %v\n%s", op, p.roomName, rv, debug.Stack())
+		p.dropAcksLocked()
+		go p.closeWith(wsCodeResetConnection, wsReasonResetConnection)
 	}
 }
 
@@ -211,9 +222,8 @@ func (p *peer) drainAcksLocked() (blocked bool) {
 	storedSeq := p.room.storedSeq.Load()
 	now := s.acksClock().now()
 	sent := 0
-	// trim drops the sent answers from the queue. It also runs by defer, so a
-	// panic on a later head leaves no sent answer for dropAcksLocked to count
-	// a second time.
+	// trim also runs by defer, so that a panic leaves no sent answer for
+	// dropAcksLocked to count a second time.
 	trim := func() {
 		clear(p.acks[:sent]) // the array outlives them
 		p.acks = p.acks[sent:]
@@ -244,10 +254,10 @@ func (p *peer) drainAcksLocked() (blocked bool) {
 		}
 		p.sendSyncStatus(h.flag)
 		s.pendingAcks.Add(-1)
+		sent++
 		if h.flag {
 			s.ackEvent(p.roomName, AckReleased, now.Sub(h.at))
 		}
-		sent++
 	}
 	trim()
 	if blocked {
@@ -280,21 +290,10 @@ func (p *peer) armAckTimerLocked(now time.Time) {
 // ackDeadline runs when the head answer may have waited MaxAckDelay: it sends
 // what is due, re-checking a parked head, and closes the peer if the head
 // still waits.
-//
-// It runs on a timer goroutine, so it recovers a panic itself: the panic is
-// logged with its stack, the peer's answers are dropped and the peer is closed
-// with 4205, and its client resends what was not answered; the room and the
-// process go on.
 func (p *peer) ackDeadline() {
 	p.ackMu.Lock()
 	defer p.ackMu.Unlock()
-	defer func() {
-		if rv := recover(); rv != nil {
-			log.Printf("ygo/websocket: AckDeadline panic for room %q: %v\n%s", p.roomName, rv, debug.Stack())
-			p.dropAcksLocked()
-			go p.closeWith(wsCodeResetConnection, wsReasonResetConnection)
-		}
-	}()
+	defer p.recoverAcksLocked("AckDeadline")
 	if p.ackDone || len(p.acks) == 0 {
 		return
 	}
@@ -356,9 +355,8 @@ func (s *Server) releaseAcks(r *room) {
 	}
 }
 
-// releaseDueAcks sends p the answers that are due. ackMu is released by defer,
-// so a panic in the drain, which the persistence worker recovers, leaves the
-// peer able to disconnect.
+// releaseDueAcks unlocks by defer, so a panic the persistence worker recovers
+// leaves the peer able to disconnect.
 func (p *peer) releaseDueAcks() {
 	p.ackMu.Lock()
 	defer p.ackMu.Unlock()

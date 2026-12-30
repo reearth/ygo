@@ -787,10 +787,8 @@ type closeAdmission struct {
 	err     error
 }
 
-// admitClose looks up the room a close means and admits the close, holding
-// s.rmu and the room's lock, which it releases by defer, so a panic under them
-// leaves the server usable. A room still loading is returned as loading, to be
-// waited for without the locks.
+// admitClose looks up the room a close means and admits the close; a room still
+// loading is returned as loading, to be waited for without the locks.
 func (s *Server) admitClose(ctx context.Context, name string, force bool, within *crdt.Doc, only *room) closeAdmission {
 	s.rmu.Lock()
 	defer s.rmu.Unlock()
@@ -856,10 +854,9 @@ type closePassResult struct {
 	finalized chan struct{}
 }
 
-// closePass decides, after a flush, whether the close deletes rm: it holds
-// s.rmu and rm.mu, released by defer, so a panic under them leaves the server
-// usable. Pointer identity guards against deleting a REPLACEMENT room created
-// at the same key: handleDisconnect may have deleted the original, or a later
+// closePass decides, after a flush, whether the close deletes rm. Pointer
+// identity guards against deleting a REPLACEMENT room created at the same key:
+// handleDisconnect may have deleted the original, or a later
 // Apply or peer upgrade inserted a new one; the close's work is then done.
 func (s *Server) closePass(waitCtx context.Context, rm *room, name string, within *crdt.Doc, force bool, epoch uint64, mayWaitApply, flushFailed bool) closePassResult {
 	s.rmu.Lock()

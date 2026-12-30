@@ -1,6 +1,10 @@
 package websocket
 
 import (
+	"context"
+	"io"
+	"log/slog"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,13 +29,21 @@ func (c *panickingAckClock) now() time.Time {
 	return c.fakeAckClock.now()
 }
 
-// requirePeerUnlocked fails unless p's answer and write locks are free.
+// requirePeerUnlocked fails unless p's answer and write locks come free; it
+// waits, since the peer's teardown takes both.
 func requirePeerUnlocked(t *testing.T, p *peer) {
 	t.Helper()
-	require.True(t, p.ackMu.TryLock(), "the peer's answer lock is still held after a panic under it")
-	p.ackMu.Unlock()
-	require.True(t, p.wmu.TryLock(), "the peer's write lock is still held after a panic under it")
-	p.wmu.Unlock()
+	free := func(mu *sync.Mutex) func() bool {
+		return func() bool {
+			if !mu.TryLock() {
+				return false
+			}
+			mu.Unlock()
+			return true
+		}
+	}
+	require.Eventually(t, free(&p.ackMu), 2*time.Second, time.Millisecond, "the peer's answer lock is still held after a panic under it")
+	require.Eventually(t, free(&p.wmu), 2*time.Second, time.Millisecond, "the peer's write lock is still held after a panic under it")
 }
 
 // A panic while the persistence worker releases a peer's answers ends the
@@ -47,6 +59,8 @@ func TestUnit_StoredAck_ReleasePanicEndsRoomAndFreesPeer(t *testing.T) {
 	internalSendUpdate(t, conn, soleUpdate(1))
 	require.Eventually(t, func() bool { return s.PendingAcks() == 1 }, 2*time.Second, 5*time.Millisecond)
 	r, p := onlyPeer(t, s)
+	p.ackMu.Lock()   // the reader counts the answer before its own drain reads the clock
+	p.ackMu.Unlock() //nolint:staticcheck // the empty section waits for that drain
 
 	clock.arm() // the release after the flush below panics under the peer's answer lock
 	ack := make(chan bool, 1)
@@ -72,17 +86,7 @@ func TestUnit_StoredAck_DeadlinePanicClosesOnlyThePeer(t *testing.T) {
 		s.MaxAckDelay = 30 * time.Second
 	})
 	conn := internalDial(t, url)
-	require.Eventually(t, func() bool {
-		s.rmu.RLock()
-		defer s.rmu.RUnlock()
-		r := s.rooms["r"]
-		if r == nil {
-			return false
-		}
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		return len(r.peers) == 1
-	}, 2*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 2*time.Second, 5*time.Millisecond)
 	r, p := onlyPeer(t, s)
 	p.ackMu.Lock()
 	now := clock.now()
@@ -97,4 +101,61 @@ func TestUnit_StoredAck_DeadlinePanicClosesOnlyThePeer(t *testing.T) {
 	requirePeerUnlocked(t, p)
 	assert.Equal(t, 0, s.PendingAcks(), "the closed peer's answers are dropped")
 	assert.True(t, resident(s, "r", r), "a peer's deadline panic must not end the room")
+}
+
+// A panic while the writer goroutine resumes a blocked queue of answers closes
+// that peer with 4205; the room stays.
+func TestUnit_StoredAck_ResumePanicClosesOnlyThePeer(t *testing.T) {
+	clock := &panickingAckClock{fakeAckClock: newFakeAckClock()}
+	s, url := internalAckServer(t, &recordAdapter{}, func(s *Server) {
+		s.ackClock = clock
+	})
+	conn := internalDial(t, url)
+	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 2*time.Second, 5*time.Millisecond)
+	r, p := onlyPeer(t, s)
+	p.ackMu.Lock()
+	p.acks = append(p.acks, ackEntry{flag: true, at: clock.now()})
+	s.pendingAcks.Add(1)
+	clock.arm()
+	p.ackMu.Unlock()
+	p.wmu.Lock()
+	p.acksBlocked = true
+	p.wmu.Unlock()
+
+	p.sendSyncStatus(true) // the writer resumes the answers after this frame
+	assert.Equal(t, wsCodeResetConnection, readClose(conn, 2*time.Second))
+	requirePeerUnlocked(t, p)
+	assert.Equal(t, 0, s.PendingAcks(), "the closed peer's answers are dropped")
+	assert.True(t, resident(s, "r", r), "one peer's panic must not end the room")
+}
+
+// panickingLog panics on every record, as OnAckEvent does in the test below.
+type panickingLog struct{ slog.Handler }
+
+func (panickingLog) Handle(context.Context, slog.Record) error { panic("logger exploded") }
+
+// An answer already sent when OnAckEvent and the logger both panic is not
+// counted out of PendingAcks a second time.
+func TestUnit_StoredAck_HookAndLoggerPanicCountsAnAnswerOnce(t *testing.T) {
+	clock := newFakeAckClock()
+	s, url := internalAckServer(t, &recordAdapter{}, func(s *Server) {
+		s.ackClock = clock
+		s.MaxAckDelay = 30 * time.Second
+		s.Logger = slog.New(panickingLog{slog.NewTextHandler(io.Discard, nil)})
+		s.OnAckEvent = func(AckEvent) { panic("hook exploded") }
+	})
+	conn := internalDial(t, url)
+	require.Eventually(t, func() bool { return peerCount(s, "r") == 1 }, 2*time.Second, 5*time.Millisecond)
+	_, p := onlyPeer(t, s)
+	p.ackMu.Lock()
+	now := clock.now()
+	p.acks = append(p.acks, ackEntry{flag: true, at: now}) // seq 0: due at the next drain
+	s.pendingAcks.Add(1)
+	p.armAckTimerLocked(now)
+	p.ackMu.Unlock()
+
+	clock.advance(30 * time.Second)
+	assert.Equal(t, wsCodeResetConnection, readClose(conn, 2*time.Second))
+	requirePeerUnlocked(t, p)
+	assert.Equal(t, 0, s.PendingAcks())
 }
