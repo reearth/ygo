@@ -22,6 +22,9 @@ type StructStore struct {
 	pendingDs DeleteSet
 	// pendingDsRanges counts pendingDs's ranges so an apply need not.
 	pendingDsRanges int
+	// pendingDsClientsPeak is the most clients pendingDs's map has held since
+	// it was made (shrinkPendingDsClients).
+	pendingDsClientsPeak int
 	// pendingDsMoved holds the parked clients given a struct since the last
 	// retry, the only ones whose ranges can apply.
 	pendingDsMoved map[ClientID]struct{}
@@ -166,9 +169,30 @@ func (s *StructStore) parkDeletes(ds DeleteSet) {
 	}
 	s.pendingDs.Merge(ds)
 	for client := range ds.clients {
+		// The merge compacts in place, and only the ranges left count against
+		// WithMaxPendingItems, not the array they sit in.
+		s.pendingDs.clients[client] = shrunk(s.pendingDs.clients[client])
 		s.pendingDsRanges += len(s.pendingDs.clients[client])
 	}
+	s.pendingDsClientsPeak = max(s.pendingDsClientsPeak, len(s.pendingDs.clients))
 }
+
+// shrinkPendingDsClients copies pendingDs's map to its size once it holds
+// under a quarter of its peak, since a Go map keeps its slots after deletes.
+func (s *StructStore) shrinkPendingDsClients() {
+	n := len(s.pendingDs.clients)
+	if n >= s.pendingDsClientsPeak/4 {
+		return
+	}
+	fresh := make(map[ClientID][]DeleteRange, n)
+	for client, ranges := range s.pendingDs.clients {
+		fresh[client] = ranges
+	}
+	s.pendingDs.clients, s.pendingDsClientsPeak = fresh, n
+}
+
+// movedKept is the most clients pendingDsMoved keeps its slots for.
+const movedKept = 8
 
 // takeReadyDeletes removes and returns the parked ranges of clients whose new
 // structs reach their lowest range, the only ones that can apply.
@@ -185,7 +209,11 @@ func (s *StructStore) takeReadyDeletes() DeleteSet {
 			s.pendingDsRanges -= len(ranges)
 		}
 	}
-	clear(s.pendingDsMoved)
+	if len(s.pendingDsMoved) > movedKept {
+		s.pendingDsMoved = nil // clear would keep the slots of its peak
+	} else {
+		clear(s.pendingDsMoved)
+	}
 	return ready
 }
 

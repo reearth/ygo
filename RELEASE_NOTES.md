@@ -4,6 +4,8 @@
 
 - Every `provider/websocket` server with persistence: a panic in one room no
   longer ends the process.
+- Anyone who applies updates from untrusted peers: a peer could hold memory past
+  the pending limit.
 - Anyone who calls `awareness.ApplyUpdateWith` with an `Admit` callback.
 - Anyone who edits large XML documents (ProseMirror, Tiptap) from Go.
 - Authors of persistence adapters whose load should stop with its caller.
@@ -27,6 +29,16 @@ By @jpease (#488).
 After a merge panic the stored rows are the original updates. An adapter that
 merges them with the same function on load can meet the same panic. ygo reports
 that as a load error for the room.
+
+### The pending limit now bounds memory too
+
+Adapted from @sjawhar's #427.
+
+A deletion of content that has not arrived is parked, and `WithMaxPendingItems`
+limits how many may be. Ranges that a later update joined into one stopped
+counting, but their memory stayed. By repeating that, one connection could make a
+room on a default server hold 64 MB while it reported 40 parked ranges. The same
+updates now hold 22 KB.
 
 ### Faster XML edits
 
