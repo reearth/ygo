@@ -170,7 +170,7 @@ func TestUnit_SearchMarker_XMLChildOrderWithRemoteArrayMoveToFront(t *testing.T)
 	frag := doc.GetXmlFragment("x")
 	require.NoError(t, ApplyUpdateV1(doc, EncodeStateAsUpdateV1(src, nil), nil))
 	for want, child := range frag.Children() {
-		got, ok := doc.IndexOf(child.(xmlNode).baseXMLType().item.ID)
+		got, ok := doc.IndexOf(child.baseXMLType().item.ID)
 		require.True(t, ok)
 		require.Equal(t, want, got, "IndexOf agrees with Children")
 	}
