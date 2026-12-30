@@ -18,8 +18,8 @@ type searchMarker struct {
 	timestamp uint64
 }
 
-// XML edits must follow the physical order used by Children and ToXML
-// even if a peer moved items in a YArray with the same root name.
+// isXMLChildList reports whether moves are ignored: a peer can move items in a
+// YArray of the same root name, but Children and ToXML use the physical order.
 func (t *abstractType) isXMLChildList() bool {
 	switch t.owner.(type) {
 	case *YXmlFragment, *YXmlElement:
@@ -54,6 +54,7 @@ func (t *abstractType) isXMLChildList() bool {
 //   - any other non-countable content (formatting marks, non-winning moves) →
 //     contributes nothing.
 //   - otherwise → contributes Content.Len(), renderAt nil.
+//   - in an XML child list moves count for nothing (isXMLChildList).
 //
 // YText has no moves and never sets MovedBy, so the move branches are inert for
 // text: the function collapses to "deleted/non-countable → 0, else Content.Len()".

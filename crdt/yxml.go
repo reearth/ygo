@@ -206,8 +206,7 @@ func (f *YXmlFragment) Insert(txn *Transaction, index int, nodes ...xmlNode) {
 	index = min(index, t.length)
 	var left *Item
 	if index < 0 {
-		// The attached XML walk historically anchored a negative index
-		// after the first live item. Keep that behavior for existing callers.
+		// Callers may rely on a negative index inserting after the first live child.
 		left, _ = t.findMarkerMut(1)
 	} else {
 		var offset int

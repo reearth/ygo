@@ -117,8 +117,7 @@ func TestUnit_SearchMarker_XMLChildBounds(t *testing.T) {
 	a, b, c := NewYXmlElement("a"), NewYXmlElement("b"), NewYXmlElement("c")
 	doc.Transact(func(txn *Transaction) {
 		frag.Insert(txn, 10, a, c)
-		// The original attached XML walk anchored negative indices after
-		// the first live item, even with tombstones at the head.
+		// A negative index inserts after the first live child, past a tombstone.
 		frag.InsertElement(txn, 0, NewYXmlElement("removed"))
 		frag.Delete(txn, -1, 1)
 		frag.InsertElement(txn, -1, b)
@@ -154,6 +153,32 @@ func TestUnit_SearchMarker_XMLChildOrderWithRemoteArrayMove(t *testing.T) {
 	require.Equal(t, "<a></a><c></c><b></b>", frag.ToXML())
 	doc.Transact(func(txn *Transaction) { frag.Delete(txn, 0, 1) })
 	require.Equal(t, "<c></c><b></b>", frag.ToXML())
+}
+
+// A winning move that sits before its target must not count the child twice.
+func TestUnit_SearchMarker_XMLChildOrderWithRemoteArrayMoveToFront(t *testing.T) {
+	src := New(WithClientID(1))
+	arr := src.GetArray("x")
+	src.Transact(func(txn *Transaction) {
+		for _, name := range []string{"a", "b", "d"} {
+			arr.PushType(txn, NewYXmlElement(name))
+		}
+		arr.Move(txn, 2, 0)
+	})
+
+	doc := New(WithClientID(2))
+	frag := doc.GetXmlFragment("x")
+	require.NoError(t, ApplyUpdateV1(doc, EncodeStateAsUpdateV1(src, nil), nil))
+	for want, child := range frag.Children() {
+		got, ok := doc.IndexOf(child.(xmlNode).baseXMLType().item.ID)
+		require.True(t, ok)
+		require.Equal(t, want, got, "IndexOf agrees with Children")
+	}
+	doc.Transact(func(txn *Transaction) {
+		frag.InsertElement(txn, 1, NewYXmlElement("c"))
+		checkMarkers(t, &frag.abstractType, "insert")
+	})
+	require.Equal(t, "<a></a><c></c><b></b><d></d>", frag.ToXML())
 }
 
 // A lookup that lands before another client's tombstone marks the item that
