@@ -1,3 +1,74 @@
+## v1.68.0
+
+**Who is affected:**
+
+- Every `provider/websocket` server with persistence: a panic in one room no
+  longer ends the process.
+- Anyone who applies updates from untrusted peers: a peer could hold memory past
+  the pending limit.
+- Anyone who calls `awareness.ApplyUpdateWith` with an `Admit` callback.
+- Anyone who edits large XML documents (ProseMirror, Tiptap) from Go.
+- Authors of persistence adapters whose load should stop with its caller.
+
+No wire format change, and nothing to change when upgrading.
+
+### A panic stays in its room
+
+By @jpease (#488).
+
+- **Persistence worker.** If merging a batch panics, each update is stored by
+  itself and the room stays open. A panic in an adapter call counts as a failed
+  call, as before. Any other panic closes that room, as `ErrStorePermanent` does,
+  and its peers receive 4205. Under `StoredAck` they resend every edit not yet
+  answered 1. Without it, the dropped updates come back only when a client that
+  still holds them reconnects.
+- **Stored acknowledgements.** A panic while a peer's answers are sent closes
+  only that peer, with 4205.
+- **Awareness.** A panic in an `Admit` callback no longer leaves the `Awareness`
+  locked for every later call.
+
+After a merge panic the stored rows are the original updates. An adapter that
+merges them with the same function on load can meet the same panic. ygo reports
+that as a load error for the room.
+
+### The pending limit now bounds memory too
+
+Adapted from @sjawhar's #427.
+
+A deletion of content that has not arrived is parked, and `WithMaxPendingItems`
+limits how many may be. Ranges that a later update joined into one stopped
+counting, but their memory stayed. By repeating that, one connection could make a
+room on a default server hold 64 MB while it reported 40 parked ranges. The same
+updates now hold 22 KB.
+
+### Faster XML edits
+
+By @renbudeOVO (#485).
+
+Inserting, deleting and counting the children of an attached `YXmlFragment` or
+`YXmlElement` no longer walks the whole list. For 8,000 edits in one transaction:
+
+| Edit | Before | After |
+|---|---|---|
+| Append to an empty list | 233 ms | 2.4 ms |
+| Insert at random positions among 8,000 children | 669 ms | 6.0 ms |
+| Delete at random positions among 8,000 children | 294 ms | 77 ms |
+
+The encoded output is byte-for-byte the same as before.
+
+`Doc.IndexOf` now gives an XML child the index `Children` lists it at, when a peer
+moved it through a `YArray` of the same root name.
+
+### A room load can see its caller's context
+
+By @sjawhar (#425).
+
+An adapter that implements the optional `PersistenceAdapterLoadContext` loads a
+room with `LoadDocContext(ctx, room)` instead of `LoadDoc`. The context is that of
+the call that opened the room, with its values, deadline and cancellation. One
+load serves every caller waiting for the room, so an error it returns fails the
+load for all of them, and the next call loads the room again.
+
 ## v1.67.0
 
 **Who is affected:**

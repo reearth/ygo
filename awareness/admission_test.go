@@ -255,3 +255,27 @@ func TestApplyUpdateWith_AlteredReportsEntriesNotTakenAsSent(t *testing.T) {
 		})
 	}
 }
+
+// A panic under the Awareness lock (here in Admit) releases the lock, so the
+// room's other peers, its expiry and its teardown do not wait for it forever.
+func TestUnit_Awareness_AdmitPanicReleasesLock(t *testing.T) {
+	a := New(0)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("Admit's panic did not reach the caller")
+			}
+		}()
+		_, _ = a.ApplyUpdateWith(rawFrame(rawEntry{1, 1, `{}`}), nil, ApplyOptions{
+			Admit: func(AdmitEntry, func(uint64) bool) bool { panic("admit exploded") },
+		})
+	}()
+	if !a.mu.TryLock() {
+		t.Fatal("the Awareness lock is still held after a panic under it")
+	}
+	a.mu.Unlock()
+	mustApply(t, a, rawFrame(rawEntry{2, 1, `{}`}))
+	if !isLiveIn(a, 2) {
+		t.Fatal("an update after the panic was not applied")
+	}
+}

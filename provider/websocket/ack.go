@@ -142,10 +142,12 @@ func (p *peer) answer(flag bool, seq uint64, parked []byte) {
 			return
 		}
 		e.parked = append([]byte(nil), parked...)
-		s.ackEvent(p.roomName, AckParkedUpdate, 0)
 	}
 	p.acks = append(p.acks, e)
 	s.pendingAcks.Add(1)
+	if e.parked != nil {
+		s.ackEvent(p.roomName, AckParkedUpdate, 0) // queued first, so a panic here leaks no count
+	}
 	if s.MaxPendingAcks > 0 && len(p.acks) > s.MaxPendingAcks {
 		p.closeForAcksLocked("pending count")
 		return
@@ -191,8 +193,19 @@ func (p *peer) resumeAcks() {
 	}
 	p.ackMu.Lock()
 	defer p.ackMu.Unlock()
+	defer p.recoverAcksLocked("ResumeAcks")
 	if !p.ackDone {
 		p.drainAcksLocked()
+	}
+}
+
+// recoverAcksLocked, deferred with ackMu held, closes only this peer when an
+// answer drain panics on a goroutine with no other recover.
+func (p *peer) recoverAcksLocked(op string) {
+	if rv := recover(); rv != nil {
+		p.dropAcksLocked()
+		go p.closeWith(wsCodeResetConnection, wsReasonResetConnection)
+		logPanic(op, p.roomName, rv)
 	}
 }
 
@@ -209,6 +222,17 @@ func (p *peer) drainAcksLocked() (blocked bool) {
 	storedSeq := p.room.storedSeq.Load()
 	now := s.acksClock().now()
 	sent := 0
+	// trim also runs by defer, so that a panic leaves no sent answer for
+	// dropAcksLocked to count a second time.
+	trim := func() {
+		clear(p.acks[:sent]) // the array outlives them
+		p.acks = p.acks[sent:]
+		if len(p.acks) == 0 {
+			p.acks = nil
+		}
+		sent = 0
+	}
+	defer trim()
 	for sent < len(p.acks) {
 		h := &p.acks[sent]
 		if h.flag {
@@ -230,16 +254,12 @@ func (p *peer) drainAcksLocked() (blocked bool) {
 		}
 		p.sendSyncStatus(h.flag)
 		s.pendingAcks.Add(-1)
+		sent++
 		if h.flag {
 			s.ackEvent(p.roomName, AckReleased, now.Sub(h.at))
 		}
-		sent++
 	}
-	clear(p.acks[:sent]) // the array outlives them
-	p.acks = p.acks[sent:]
-	if len(p.acks) == 0 {
-		p.acks = nil
-	}
+	trim()
 	if blocked {
 		p.stopAckTimerLocked()
 	} else {
@@ -273,6 +293,7 @@ func (p *peer) armAckTimerLocked(now time.Time) {
 func (p *peer) ackDeadline() {
 	p.ackMu.Lock()
 	defer p.ackMu.Unlock()
+	defer p.recoverAcksLocked("AckDeadline")
 	if p.ackDone || len(p.acks) == 0 {
 		return
 	}
@@ -330,11 +351,17 @@ func (s *Server) releaseAcks(r *room) {
 	}
 	r.mu.Unlock()
 	for _, p := range peers {
-		p.ackMu.Lock()
-		if !p.ackDone {
-			p.drainAcksLocked()
-		}
-		p.ackMu.Unlock()
+		p.releaseDueAcks()
+	}
+}
+
+// releaseDueAcks unlocks by defer, so a panic the persistence worker recovers
+// leaves the peer able to disconnect.
+func (p *peer) releaseDueAcks() {
+	p.ackMu.Lock()
+	defer p.ackMu.Unlock()
+	if !p.ackDone {
+		p.drainAcksLocked()
 	}
 }
 

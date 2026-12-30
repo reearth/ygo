@@ -5,6 +5,60 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.68.0] — 2026-12-30
+
+### Added
+
+- **`provider/websocket`: `PersistenceAdapterLoadContext`.** An optional
+  extension to `PersistenceAdapter`. An adapter that implements it loads a room
+  with `LoadDocContext(ctx, room)` instead of `LoadDoc`, where `ctx` is that of
+  the call that created the room: a peer's request, or the `ctx` given to
+  `Server.Apply` or `Server.Inject`. One load serves every caller that waits for
+  the room, so an error it returns, a cancellation included, fails the load for
+  all of them, and the next call loads the room again. `ResidentAdapter`'s
+  `LoadResident` takes precedence. Adapters without it load with `LoadDoc`, as
+  before. By @sjawhar (#425).
+
+### Changed
+
+- **`crdt`: child edits of an attached `YXmlFragment` or `YXmlElement` no
+  longer walk the whole child list.** `Len` reads the maintained length, and
+  `Insert` and `Delete` use the search markers `YArray` uses. Appending 8,000
+  children one at a time in one transaction took 233 ms and takes 2.4 ms; random
+  inserts and deletes gain too. The encoded output is unchanged. By @renbudeOVO
+  (#485), for the performance part of #482.
+- **`crdt`: `Doc.IndexOf` gives an XML child the index `Children` lists it at**
+  when a peer moved it through a `YArray` of the same root name. It gave the
+  array's index, or reported the child as moved away.
+
+### Fixed
+
+- **`provider/websocket`: a panic in a room's persistence worker no longer
+  ends the process.** A merge that panics counts as a failed merge: the batch is
+  stored update by update and the room stays open. Panics in adapter calls were
+  already treated as failed calls. Any other panic in the worker ends that room
+  instance as `ErrStorePermanent` does: its unstored batch is dropped unanswered,
+  its peers are closed with 4205, and an on-demand flush it was serving is
+  answered. By @jpease (#488), like the next two entries and the last.
+- **`provider/websocket`: a panic while a peer's answers are sent under
+  `StoredAck` no longer ends the process.** At the peer's `MaxAckDelay` deadline,
+  or as its writer resumes a blocked queue, only that peer is closed, with 4205,
+  and its answers are dropped. An answer already sent is not counted out of
+  `Server.PendingAcks` twice when `OnAckEvent` and the logger both panic.
+- **`awareness`: a panic while applying an update releases the lock.** A panic
+  in an `ApplyOptions.Admit` callback left it held, and every later call on that
+  `Awareness`, a room's teardown included, blocked for good. Entries applied
+  before the panic stay applied and are not announced.
+- **`crdt`: parked delete ranges keep no memory for their peak.** Ranges that a
+  later update joined into one left the count `WithMaxPendingItems` limits, but
+  their array stayed. A peer could repeat that for one made-up client after
+  another and hold memory past the limit: 15.7 MB of updates held 64 MB in a
+  room that reported 40 ranges, and now hold 22 KB. The maps beside them are
+  released too. Adapted from @sjawhar's #427.
+- **`provider/websocket`: closing a room, releasing a peer's answers and a
+  peer's direct write unlock by `defer`,** so a panic there cannot leave the
+  server's or a peer's lock held.
+
 ## [1.67.0] — 2026-12-27
 
 ### Added

@@ -18,6 +18,16 @@ type searchMarker struct {
 	timestamp uint64
 }
 
+// isXMLChildList reports whether moves are ignored: a peer can move items in a
+// YArray of the same root name, but Children and ToXML use the physical order.
+func (t *abstractType) isXMLChildList() bool {
+	switch t.owner.(type) {
+	case *YXmlFragment, *YXmlElement:
+		return true
+	}
+	return false
+}
+
 // renderedStep reports how a single item contributes to rendered (visible)
 // position. This is THE single shared definition of position-contribution — the
 // marker walk (findMarkerRO/markPositionAt/walkColdFrom/walkLeftFrom) and every
@@ -44,6 +54,7 @@ type searchMarker struct {
 //   - any other non-countable content (formatting marks, non-winning moves) →
 //     contributes nothing.
 //   - otherwise → contributes Content.Len(), renderAt nil.
+//   - in an XML child list moves count for nothing (isXMLChildList).
 //
 // YText has no moves and never sets MovedBy, so the move branches are inert for
 // text: the function collapses to "deleted/non-countable → 0, else Content.Len()".
@@ -54,7 +65,7 @@ func (t *abstractType) renderedStep(item *Item) (countable bool, n int, renderAt
 	if cm, ok := item.Content.(*ContentMove); ok {
 		// A ContentMove renders its target here only if this move won
 		// arbitration. Mirror yarray.go's resolution exactly.
-		if t.doc == nil || cm.Target == nil {
+		if t.doc == nil || cm.Target == nil || t.isXMLChildList() {
 			return false, 0, nil
 		}
 		target := t.doc.store.Find(*cm.Target)
@@ -66,7 +77,7 @@ func (t *abstractType) renderedStep(item *Item) (countable bool, n int, renderAt
 	if !item.Content.IsCountable() {
 		return false, 0, nil
 	}
-	if item.MovedBy != nil {
+	if item.MovedBy != nil && !t.isXMLChildList() {
 		// Moved away — rendered at its ContentMove's position, not here.
 		return false, 0, nil
 	}

@@ -144,6 +144,8 @@ func retryPendingDs(txn *Transaction) {
 	}
 	slices.SortFunc(ready.order, func(a, b ClientID) int { return cmp.Compare(b, a) })
 	store.parkDeletes(ready.applyToPartial(txn))
+	// After the re-park, so ranges only partly applied do not regrow the map.
+	store.shrinkPendingDsClients()
 }
 
 // applyToPartial applies delete-set entries whose target items are

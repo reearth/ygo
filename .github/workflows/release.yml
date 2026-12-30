@@ -71,6 +71,6 @@ jobs:
             exit 1
           fi
           echo "CHANGELOG heading OK: $heading"
-      - uses: softprops/action-gh-release@v3.1.0
+      - uses: softprops/action-gh-release@v3.1.1
         with:
           body_path: ${{ runner.temp }}/release-notes.md

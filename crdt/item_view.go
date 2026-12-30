@@ -303,7 +303,8 @@ func (d *Doc) Item(id ID) (ItemView, bool) {
 
 // IndexOf returns the rendered index of id within its parent type. It reports
 // false when id is unknown, deleted, not countable, moved away or a keyed
-// entry (a map value or XML attribute). The walk stops at the nearest search
+// entry (a map value or XML attribute). XML children are indexed as Children
+// lists them, whatever an array peer moved. The walk stops at the nearest search
 // marker to the left, O(n) in the worst case.
 // Must not be called from inside a Transact callback.
 func (d *Doc) IndexOf(id ID) (int, bool) {
