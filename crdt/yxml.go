@@ -13,7 +13,7 @@ import (
 // (#75) when serialisation is happening from a context that already holds
 // the doc lock — most notably computeDelta running under the doc write
 // lock via prepareFire. Calling ToXML there would re-enter the lock and
-// deadlock on the YXmlText path (which delegates to YText.ToString).
+// deadlock.
 type xmlNode interface {
 	ToXML() string
 	toXMLLocked() string
@@ -73,8 +73,9 @@ func appendXMLChildren(stack []xmlRenderFrame, fragment *YXmlFragment) []xmlRend
 
 // renderXML walks XML children with an explicit stack. Remote updates can
 // accumulate arbitrary XML nesting, so serializing an element must not grow the
-// Go stack with the document depth.
-func renderXML(root xmlNode, locked bool) string {
+// Go stack with the document depth. The caller holds the doc lock, if root is
+// attached: the attribute reads below take none.
+func renderXML(root xmlNode) string {
 	var output strings.Builder
 	var inline [16]xmlRenderFrame
 	stack := inline[:1]
@@ -117,11 +118,7 @@ func renderXML(root xmlNode, locked bool) string {
 			case *yxmlHook:
 				output.WriteString(hookXML)
 			case *YXmlText:
-				if locked {
-					output.WriteString(xmlEscapeText(node.toStringLocked()))
-				} else {
-					output.WriteString(node.ToXML())
-				}
+				output.WriteString(node.toXMLLocked())
 			}
 		}
 	}
@@ -138,6 +135,10 @@ type xmlSub struct {
 
 // YXmlFragment is an ordered container of XML child nodes. It is the base
 // type for YXmlElement and can also be used directly as a root XML type.
+//
+// Len, Children and the GetAttribute methods of YXmlElement take no lock, so
+// that a Transact callback can call them. While other goroutines edit the
+// document, call them only from inside Transact.
 type YXmlFragment struct {
 	abstractType
 	subIDGen  uint64
@@ -354,14 +355,19 @@ func (f *YXmlFragment) Children() []xmlNode {
 }
 
 // ToXML returns the XML serialisation of this fragment's children concatenated.
+// Must not be called from inside a Transact callback.
 func (f *YXmlFragment) ToXML() string {
-	return renderXML(f, false)
+	if doc := f.doc; doc != nil {
+		doc.mu.RLock()
+		defer doc.mu.RUnlock()
+	}
+	return renderXML(f)
 }
 
 // toXMLLocked is the lock-free body of ToXML; safe to call from a context
 // holding the doc lock. See the xmlNode interface comment.
 func (f *YXmlFragment) toXMLLocked() string {
-	return renderXML(f, true)
+	return renderXML(f)
 }
 
 // Observe registers fn to be called after every transaction that modifies this
@@ -610,14 +616,19 @@ func (e *YXmlElement) GetAttributeValues() map[string]any {
 
 // ToXML serialises the element as <NodeName attrs>children</NodeName>.
 // Attribute keys are sorted alphabetically for deterministic output.
+// Must not be called from inside a Transact callback.
 func (e *YXmlElement) ToXML() string {
-	return renderXML(e, false)
+	if doc := e.doc; doc != nil {
+		doc.mu.RLock()
+		defer doc.mu.RUnlock()
+	}
+	return renderXML(e)
 }
 
 // toXMLLocked is the lock-free body of ToXML. See the xmlNode interface
 // comment.
 func (e *YXmlElement) toXMLLocked() string {
-	return renderXML(e, true)
+	return renderXML(e)
 }
 
 // Observe registers fn to be called after every transaction that modifies this
@@ -661,6 +672,7 @@ type YXmlText struct {
 func (t *YXmlText) baseXMLType() *abstractType { return &t.abstractType }
 
 // ToXML returns the text content with XML-special characters escaped.
+// Must not be called from inside a Transact callback.
 func (t *YXmlText) ToXML() string {
 	return xmlEscapeText(t.YText.ToString()) //nolint:staticcheck // intentional: avoids recursion with YXmlText.ToXML
 }

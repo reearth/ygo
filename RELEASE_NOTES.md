@@ -1,3 +1,28 @@
+## v1.68.2
+
+**Who is affected:** anyone who calls `ToXML` on a `YXmlFragment` or
+`YXmlElement` while another goroutine can edit the document, as in a server that
+exports a live room.
+
+**Before upgrading:** check that you do not call `ToXML` from inside a `Transact`
+callback. It already deadlocked there when the tree held text. It now does for
+every attached tree. Call it after `Transact` returns.
+
+### ToXML could end the process
+
+`ToXML` read the tree without the document lock. An edit in another goroutine
+could mix two states in its output. If the edit set an attribute, Go could stop
+the whole process with `fatal error: concurrent map iteration and map write`,
+which `recover` cannot catch.
+
+It now holds the document's read lock, so it returns one state and waits for a
+transaction in progress.
+
+`Children`, `GetAttribute`, `GetAttributes`, `GetAttributeValue`,
+`GetAttributeValues` and `Len` still take no lock, because code inside `Transact`
+uses them. If other goroutines can edit the document, call them only from inside
+`Transact`.
+
 ## v1.68.1
 
 **Who is affected:**

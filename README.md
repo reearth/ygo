@@ -822,7 +822,7 @@ Note that the bump size follows the change's **API surface**, not its intent —
 
 `Transact` acquires the document **write lock** for the duration of its callback.
 Calling any of the read methods (`Get`, `ToSlice`, `Keys`, `Entries`, `ToString`,
-`ToDelta`) or registering/unregistering observers (`Observe`, `ObserveDeep`) from
+`ToDelta`, `ToXML`) or registering/unregistering observers (`Observe`, `ObserveDeep`) from
 **inside** a `Transact` callback will **deadlock** because those operations try to
 acquire the same lock.
 
@@ -842,7 +842,10 @@ fmt.Println(arr.ToSlice()) // read after Transact returns
 ```
 
 This constraint applies to `YArray`, `YText`, `YMap`, `YXmlFragment`, and
-`YXmlElement`. UndoManager callbacks (`OnStackItemAdded`) also run outside
+`YXmlElement`. The exceptions are `Len` and the XML readers `Children`,
+`GetAttribute`, `GetAttributes`, `GetAttributeValue` and `GetAttributeValues`:
+they take no lock, so a transaction can use them. While other goroutines edit the
+document, call them only from inside `Transact`. UndoManager callbacks (`OnStackItemAdded`) also run outside
 the lock and are safe to use normally.
 
 ### `Transact` does not roll back on panic
