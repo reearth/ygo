@@ -113,3 +113,27 @@ func TestUnit_ParkedOutOfState_APeerCappedBelowTheParkedRangesTakesTheState(t *t
 		})
 	}
 }
+
+// A copy rebuilt from EncodeStateAsUpdateWithSeq's base and the commits after
+// it holds what drained, whether or not the base carried it parked.
+func TestUnit_ParkedOutOfState_ABaseWithSeqReplaysWhatDrains(t *testing.T) {
+	control, _ := outOfStateRoom(t, false, true)
+	want, _ := control.EncodeStateAsUpdateWithSeq()
+	for name, on := range map[string]bool{"on": true, "off": false} {
+		t.Run(name, func(t *testing.T) {
+			room, fill := outOfStateRoom(t, on, false)
+			base, seq := room.EncodeStateAsUpdateWithSeq()
+			assert.Equal(t, on, bytes.Equal(base, want), "equal to the base of a room that parked nothing")
+
+			reader := New()
+			require.NoError(t, ApplyUpdateV1(reader, base, nil))
+			room.OnCommit(func(c CommittedUpdate) {
+				require.Greater(t, c.Seq, seq)
+				require.NoError(t, ApplyUpdateV1(reader, c.Update, nil))
+			})
+			require.NoError(t, ApplyUpdateV1(room, fill, nil))
+			assert.Equal(t, "abycd", reader.GetText("t").ToString())
+			assert.Equal(t, EncodeStateAsUpdateV1(room, nil), EncodeStateAsUpdateV1(reader, nil))
+		})
+	}
+}

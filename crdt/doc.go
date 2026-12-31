@@ -1090,7 +1090,8 @@ func (d *Doc) CommitSeq() uint64 {
 // EncodeStateAsUpdate does, together with the sequence number of the last
 // commit that update includes, both read under one lock. See OnCommit. The
 // update includes structs still waiting for a missing predecessor, which no
-// committed update has carried yet.
+// committed update has carried yet, unless SetParkedOutOfState leaves them out;
+// the commit that integrates them carries them either way.
 func (d *Doc) EncodeStateAsUpdateWithSeq() (update []byte, seq uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
