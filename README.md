@@ -433,7 +433,8 @@ for the runnable version (`go test ./crdt/ -run Example_attribution`).
 `crdt.CloneDoc(doc, opts...)` returns an independent copy of a live document, for
 example for a draft or to export a busy room. Like `cloneDoc` in Yjs 14, it also
 carries what `doc` has received but cannot integrate yet. Options and observers
-are not copied.
+are not copied, and a subdocument arrives empty, with its GUID: clone each one's
+content on its own.
 
 ## Persistence
 
@@ -856,8 +857,9 @@ document, call them only from inside `Transact`. UndoManager callbacks
 (`OnStackItemAdded`) also run outside the lock and are safe to use normally.
 
 The callbacks of `YArray.ForEach`, `YMap.ForEach` and `YText.WalkFormatting` run
-under the read lock. A method that locks the document can deadlock there too, as
-soon as another goroutine is waiting to write.
+under the read lock, so they must not call a method that locks the document
+either. One that writes, encodes, or gets a root type deadlocks at once; one that
+only reads does as soon as another goroutine is waiting to write.
 
 ### `Transact` does not roll back on panic
 

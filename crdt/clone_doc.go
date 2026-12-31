@@ -7,16 +7,21 @@ import "math"
 //
 // The clone is configured by opts alone, as New is: it takes neither src's
 // options and settings nor its observers, and has its own client ID and GUID
-// unless opts sets them. Content src keeps under WithGC(false) is collected
-// unless opts has WithGC(false) too. The clone parks all that src does, even
-// past its own WithMaxPendingItems, which then refuses only later updates. An
-// item src parks only because of ApplyOptions.MaxIntegrateScan integrates.
+// unless opts sets them. Deleted content src keeps, under WithGC(false) or for
+// an UndoManager, is collected unless opts has WithGC(false). The clone parks
+// all that src does, even past its own WithMaxPendingItems, which then refuses
+// only later updates. A subdocument is a new, empty document with the GUID of
+// src's: clone its content on its own.
 //
 // It costs about as much as encoding src's state and applying it, and values
-// have the types an applied update gives them, such as int64 for an int. Must
-// not be called from inside a Transact callback.
+// have the types an applied update gives them, such as int64 for an int. It
+// fails with ErrInvalidUpdate for a state no update can carry, one of more than
+// 1,048,576 structs.
+//
+// Must not be called from inside a Transact callback, nor from a callback that
+// runs under the read lock, such as YArray.ForEach's.
 func CloneDoc(src *Doc, opts ...DocOption) (*Doc, error) {
-	state, parked := encodeForClone(src)
+	state, parked, parkedDeletes, scanHeld := encodeForClone(src)
 
 	clone := New(opts...)
 	maxPending, noCleanup := clone.maxPendingItems, clone.noFormatCleanup
@@ -28,11 +33,20 @@ func CloneDoc(src *Doc, opts ...DocOption) (*Doc, error) {
 		if err = applyV2Txn(txn, state); err != nil {
 			return
 		}
+		clone.store.parkDeletes(parkedDeletes)
+		items := make([]*Item, 0, len(parked))
 		for _, update := range parked {
-			if err = applyV2Txn(txn, update); err != nil {
+			perClient, _, decodeErr := decodeStructsV2(clone, update)
+			if decodeErr != nil {
+				err = decodeErr
 				return
 			}
+			for _, structs := range perClient {
+				items = append(items, structs...)
+			}
 		}
+		err = parkWithinUpdatePending(txn, items)
+		clone.store.scanUntried = scanHeld
 	})
 	if err != nil {
 		return nil, err
@@ -42,20 +56,20 @@ func CloneDoc(src *Doc, opts ...DocOption) (*Doc, error) {
 }
 
 // encodeForClone returns src's integrated state and, apart from it, one update
-// per parked item and one for the parked deletes: merged into the state, parked
-// structs that overlap would be cut.
-func encodeForClone(src *Doc) (state []byte, parked [][]byte) {
+// per parked item, since a merge would cut those that overlap, a copy of the
+// parked deletes, and whether a scan bound alone may hold a parked item back.
+func encodeForClone(src *Doc) (state []byte, parked [][]byte, deletes DeleteSet, scanHeld bool) {
 	src.mu.Lock()
 	defer src.mu.Unlock()
 	s := src.store
 	state = encodeV2Locked(src, nil)
 	if s.pending != nil {
-		for _, it := range s.pending.items {
-			parked = append(parked, encodeStructStoreV2(map[ClientID][]*Item{it.ID.Client: {it}}, newDeleteSet(), nil))
+		parked = make([][]byte, len(s.pending.items))
+		for i, it := range s.pending.items {
+			parked[i] = encodeStructStoreV2(map[ClientID][]*Item{it.ID.Client: {it}}, newDeleteSet(), nil)
 		}
 	}
-	if len(s.pendingDs.clients) > 0 {
-		parked = append(parked, encodeStructStoreV2(nil, s.pendingDs, nil))
-	}
-	return state, parked
+	deletes = newDeleteSet()
+	deletes.Merge(s.pendingDs)
+	return state, parked, deletes, s.scanUntried || len(s.scanBlocked) > 0
 }

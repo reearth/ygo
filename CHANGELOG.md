@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cloneDoc` does.** The copy shares nothing with `src` and also parks what `src`
   has received but cannot integrate yet, even past the copy's own
   `WithMaxPendingItems`. It runs no format cleanup, so it keeps the markers `src`
-  holds. Options, settings and observers are not copied. Thanks to @sjawhar, who
+  holds. Options, settings and observers are not copied, and a subdocument
+  arrives empty. Thanks to @sjawhar, who
   proposed copying a document in #420.
 
 ### Fixed
@@ -27,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `YMap.ForEach` or `YText.WalkFormatting` callback. Those already deadlocked for
   a tree with text in it (in a callback, once another goroutine waited to write),
   and now do for one without.
+- **`crdt`: a number that arrived in a V2 update as a 32-bit float keeps its
+  value in V1.** In an embed or a format value it was written as the shortest
+  text of the 32-bit float, so 4294967296 became 4294967300.
 - **`crdt`: the comments on `EncodeStateAsUpdateWithSeq` and
   `SetParkedOutOfState` now say that the option applies to that encode too.**
 - **`provider/websocket`: the comment on `PersistenceAdapter.StoreUpdate` now

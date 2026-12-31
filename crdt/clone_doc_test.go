@@ -3,6 +3,7 @@ package crdt
 import (
 	"fmt"
 	"math/rand"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -139,6 +140,86 @@ func TestUnit_CloneDoc_CarriesWhatIsParked(t *testing.T) {
 			requireCloneMatches(t, src, clone)
 		})
 	}
+}
+
+// A merge of the parked items into the state would cut the one that overlaps.
+func TestUnit_CloneDoc_KeepsParkedItemsThatOverlap(t *testing.T) {
+	src := New()
+	item := func(clock uint64, s string) []byte {
+		return encodeStructStoreV2(map[ClientID][]*Item{7: {{
+			ID:      ID{Client: 7, Clock: clock},
+			Origin:  &ID{Client: 7, Clock: clock - 1},
+			Content: NewContentString(s),
+		}}}, newDeleteSet(), nil)
+	}
+	require.NoError(t, ApplyUpdateV2(src, item(6, "cd"), nil))
+	require.NoError(t, ApplyUpdateV2(src, item(5, "bcde"), nil))
+	require.Greater(t, len(src.store.pending.items), 1)
+	clone := mustClone(t, src)
+	requireCloneMatches(t, src, clone)
+	for i, it := range src.store.pending.items {
+		got := clone.store.pending.items[i]
+		assert.NotSame(t, it, got)
+		assert.Equal(t, it.ID, got.ID)
+		assert.Equal(t, it.Content, got.Content)
+	}
+}
+
+// Every client has one struct in the store and one parked behind a gap, so work
+// per parked item that grows with either shows in the bytes allocated.
+func TestUnit_CloneDoc_CostGrowsWithTheParkedItems(t *testing.T) {
+	cost := func(n int) uint64 {
+		groups := make(map[ClientID][]*Item, n)
+		for i := range n {
+			c := ClientID(i + 1)
+			groups[c] = []*Item{
+				{ID: ID{Client: c}, Content: NewContentDeleted(1), Deleted: true},
+				{ID: ID{Client: c, Clock: 3}, Origin: &ID{Client: c, Clock: 2}, Content: NewContentString("a")},
+			}
+		}
+		src := New()
+		require.NoError(t, ApplyUpdateV2(src, encodeStructStoreV2(groups, newDeleteSet(), nil), nil))
+		require.Equal(t, n, src.PendingStats().Items)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		clone := mustClone(t, src)
+		runtime.ReadMemStats(&after)
+		require.Equal(t, src.PendingStats(), clone.PendingStats())
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	small, large := cost(500), cost(4000)
+	assert.Less(t, large, 16*small, "for 8 times the items")
+}
+
+// The drain that filled the gap stopped at its scan bound with 16 items parked
+// that wait for nothing, so only a retry the clone must know of places them.
+func TestUnit_CloneDoc_RetriesWhatAScanBoundHeldBack(t *testing.T) {
+	const l, n, bound = 200, 20, 1_000
+	src := boundTo(t, EncodeStateAsUpdateV1(chainedList(t, l), nil), bound)
+	for _, update := range [][]byte{originAtTheStartFrom(1, n), originAtTheStartFrom(0, 1)} {
+		_, _, err := ApplyUpdateV1With(src, update, fromAClient, optsFor(src, fromAClient))
+		require.NoError(t, err)
+	}
+	require.Equal(t, 16, src.PendingStats().Items)
+
+	clone := mustClone(t, src)
+	requireCloneMatches(t, src, clone)
+	require.NoError(t, ApplyUpdateV1(clone, editFrom(11), nil))
+	assert.Zero(t, clone.PendingStats().Items)
+	requireText(t, clone, l, n+1)
+	assert.Equal(t, 16, src.PendingStats().Items)
+}
+
+func TestUnit_CloneDoc_FailsPastTheStructLimit(t *testing.T) {
+	src := New(WithClientID(1), WithGC(false))
+	structs := make([]*Item, maxV2Items+1)
+	for i := range structs {
+		structs[i] = &Item{ID: ID{Client: 1, Clock: uint64(i)}, Content: NewContentDeleted(1), Deleted: true}
+	}
+	src.store.clients[1] = structs
+	clone, err := CloneDoc(src)
+	require.ErrorIs(t, err, ErrInvalidUpdate)
+	assert.Nil(t, clone)
 }
 
 func TestUnit_CloneDoc_ItsCapRefusesOnlyWhatComesLater(t *testing.T) {
