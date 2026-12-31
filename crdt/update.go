@@ -1622,12 +1622,9 @@ func fmtValToJSON(v any) string {
 	return s
 }
 
-// asJSONStringify rewrites what encoding/json writes otherwise in v than
-// JSON.stringify: a float32, which V2 decodes for a number that fits one, as
-// its float64, since its own shortest text is another number; and a []byte,
-// where encoding/json writes base64, as the index-keyed object made of a
-// Uint8Array. Its keys are raw JSON in index order: encoding/json sorts a map's
-// keys as strings, which would put "10" before "2".
+// asJSONStringify rewrites a float32, whose shortest text is another number,
+// and a []byte, written as base64 and with map keys as "10" before "2", so that
+// encoding/json writes v as JSON.stringify does.
 func asJSONStringify(v any) any {
 	switch t := v.(type) {
 	case float32:

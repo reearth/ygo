@@ -1,7 +1,9 @@
 package crdt
 
 import (
+	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,17 +34,33 @@ func TestUnit_ToXML_RendersOneState(t *testing.T) {
 			doc.Transact(func(txn *Transaction) {
 				div.SetAttribute(txn, "v", "1")
 				go func() { got <- c.read(frag, div) }()
-				select {
-				case xml := <-got:
-					t.Errorf("rendered inside an open transaction: %s", xml)
-					got <- xml
-				case <-time.After(50 * time.Millisecond):
+				for deadline := time.Now().Add(10 * time.Second); !waitsForReadLock("ToXML("); runtime.Gosched() {
+					if len(got) > 0 {
+						t.Error("rendered inside an open transaction")
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Error("ToXML neither returned nor waited for the lock")
+						break
+					}
 				}
 				p.SetAttribute(txn, "v", "1")
 			})
 			require.Equal(t, `<div v="1"><p v="1"></p></div>`, <-got)
 		})
 	}
+}
+
+// waitsForReadLock reports whether a goroutine with fn on its stack is blocked
+// on an RWMutex's read lock.
+func waitsForReadLock(fn string) bool {
+	buf := make([]byte, 1<<20)
+	for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		if state, _, _ := strings.Cut(g, "\n"); strings.Contains(state, "RWMutex.RLock") && strings.Contains(g, fn) {
+			return true
+		}
+	}
+	return false
 }
 
 // ToXML beside edits to children and attributes is free of data races; without
