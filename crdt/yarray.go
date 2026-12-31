@@ -549,7 +549,8 @@ func (a *YArray) Slice(start, end int) []any {
 }
 
 // ForEach calls fn for every non-deleted element in index order.
-// Must not be called from inside a Transact callback.
+// Must not be called from inside a Transact callback. The document's read lock
+// is held during fn, which must not call a method that locks the document.
 func (a *YArray) ForEach(fn func(index int, value any)) {
 	if doc := a.doc; doc != nil {
 		doc.mu.RLock()

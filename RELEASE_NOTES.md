@@ -1,3 +1,69 @@
+## v1.69.0
+
+`crdt.CloneDoc` copies a live document, `ToXML` can no longer crash a process
+that edits the document at the same time, and numbers received in a V2 update
+keep their value in V1.
+
+**Who is affected by the `ToXML` fix:** anyone who calls `ToXML` on a `YXmlFragment` or
+`YXmlElement` while another goroutine can edit the document, as in a server that
+exports a live room.
+
+**Before upgrading:** check that you do not call `ToXML` from inside a `Transact`
+callback. It already deadlocked there when the tree held text. It now does for
+every attached tree. Call it after `Transact` returns.
+
+Check the callbacks of `YArray.ForEach`, `YMap.ForEach` and
+`YText.WalkFormatting` too. They run under the read lock, so `ToXML` inside one
+can deadlock as soon as another goroutine waits to write. Call it after the loop.
+
+### Copy a document
+
+```go
+draft, err := crdt.CloneDoc(doc)
+```
+
+The copy is independent: use it for a draft or a branch, or to export or index a
+busy room without holding its lock for the whole job. Applying the copy's updates
+to the source merges the two again.
+
+It follows `cloneDoc` from Yjs 14, which is still a prerelease. Encoding `doc` and
+applying that to a new document gives nearly the same copy, but:
+
+- the new document refuses it when `doc` has more parked than the new document's
+  `WithMaxPendingItems` allows, or leaves it out under `SetParkedOutOfState`;
+- the format cleanup may delete markers that `doc` still holds.
+
+`CloneDoc` does neither. Options are not copied, so pass the ones you need, such
+as `WithGC(false)` to keep the history of a document that has it. A subdocument
+arrives empty, with its GUID, as in any update: clone each one's content on its
+own. It costs about as much as encoding and applying.
+
+Thanks to @sjawhar for proposing this in #420.
+
+### Some numbers changed between V2 and V1
+
+A V2 update carries a number that fits a 32-bit float as one. When that number
+was in an embed or a format value, encoding the document as V1 wrote a rounded
+text of it: 4294967296 became 4294967300, and 3.1415927410125732 became
+3.1415927. Peers that read V1 then held another value than peers that read V2.
+ygo now writes the same number Yjs does. Documents that already hold the rounded
+number keep it.
+
+### ToXML could end the process
+
+`ToXML` read the tree without the document lock. An edit in another goroutine
+could mix two states in its output. If the edit set an attribute, Go could stop
+the whole process with `fatal error: concurrent map iteration and map write`,
+which `recover` cannot catch.
+
+It now holds the document's read lock, so it returns one state and waits for a
+transaction in progress.
+
+`Children`, `GetAttribute`, `GetAttributes`, `GetAttributeValue`,
+`GetAttributeValues` and `Len` still take no lock, because code inside `Transact`
+uses them. If other goroutines can edit the document, call them only from inside
+`Transact`.
+
 ## v1.68.1
 
 **Who is affected:**

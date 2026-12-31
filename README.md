@@ -428,6 +428,14 @@ for the runnable version (`go test ./crdt/ -run Example_attribution`).
   update itself) or create the doc with `crdt.WithGC(false)` — see
   `CreateDocFromSnapshot` and the snapshot-history pattern above.
 
+## Copying a document
+
+`crdt.CloneDoc(doc, opts...)` returns an independent copy of a live document, for
+example for a draft or to export a busy room. Like `cloneDoc` in Yjs 14, it also
+carries what `doc` has received but cannot integrate yet. Options and observers
+are not copied, and a subdocument arrives empty, with its GUID: clone each one's
+content on its own.
+
 ## Persistence
 
 The WebSocket server takes an optional `PersistenceAdapter` so room state survives restarts:
@@ -822,7 +830,7 @@ Note that the bump size follows the change's **API surface**, not its intent —
 
 `Transact` acquires the document **write lock** for the duration of its callback.
 Calling any of the read methods (`Get`, `ToSlice`, `Keys`, `Entries`, `ToString`,
-`ToDelta`) or registering/unregistering observers (`Observe`, `ObserveDeep`) from
+`ToDelta`, `ToXML`) or registering/unregistering observers (`Observe`, `ObserveDeep`) from
 **inside** a `Transact` callback will **deadlock** because those operations try to
 acquire the same lock.
 
@@ -842,8 +850,16 @@ fmt.Println(arr.ToSlice()) // read after Transact returns
 ```
 
 This constraint applies to `YArray`, `YText`, `YMap`, `YXmlFragment`, and
-`YXmlElement`. UndoManager callbacks (`OnStackItemAdded`) also run outside
-the lock and are safe to use normally.
+`YXmlElement`. The exceptions are `Len` and the XML readers `Children`,
+`GetAttribute`, `GetAttributes`, `GetAttributeValue` and `GetAttributeValues`:
+they take no lock, so a transaction can use them. While other goroutines edit the
+document, call them only from inside `Transact`. UndoManager callbacks
+(`OnStackItemAdded`) also run outside the lock and are safe to use normally.
+
+The callbacks of `YArray.ForEach`, `YMap.ForEach` and `YText.WalkFormatting` run
+under the read lock, so they must not call a method that locks the document
+either. One that writes, encodes, or gets a root type deadlocks at once; one that
+only reads does as soon as another goroutine is waiting to write.
 
 ### `Transact` does not roll back on panic
 

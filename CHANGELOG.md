@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.69.0] — 2026-12-31
+
+### Added
+
+- **`crdt`: `CloneDoc(src, opts...)` copies a live document, as Yjs 14's
+  `cloneDoc` does.** The copy shares nothing with `src` and also parks what `src`
+  has received but cannot integrate yet, even past the copy's own
+  `WithMaxPendingItems`. It runs no format cleanup, so it keeps the markers `src`
+  holds. Options, settings and observers are not copied, and a subdocument
+  arrives empty. Thanks to @sjawhar, who
+  proposed copying a document in #420.
+
+### Fixed
+
+- **`crdt`: `YXmlFragment.ToXML` and `YXmlElement.ToXML` are safe beside edits.**
+  They walked the children and read the attributes without the document lock, so
+  a transaction in another goroutine could race with them, mix two states in the
+  output, or end the process with Go's "concurrent map iteration and map write".
+  They now hold the read lock for the whole call, as `YText.ToString` does, and
+  must not be called from inside `Transact`, nor from a `YArray.ForEach`,
+  `YMap.ForEach` or `YText.WalkFormatting` callback. Those already deadlocked for
+  a tree with text in it (in a callback, once another goroutine waited to write),
+  and now do for one without.
+- **`crdt`: a number that arrived in a V2 update as a 32-bit float keeps its
+  value in V1.** In an embed or a format value it was written as the shortest
+  text of the 32-bit float, so 4294967296 became 4294967300.
+- **`crdt`: the comments on `EncodeStateAsUpdateWithSeq` and
+  `SetParkedOutOfState` now say that the option applies to that encode too.**
+- **`provider/websocket`: the comment on `PersistenceAdapter.StoreUpdate` now
+  says that a nil error means the update is stored,** which `Server.StoredAck`
+  relies on.
+
 ## [1.68.1] — 2026-12-30
 
 ### Changed
