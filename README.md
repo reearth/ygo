@@ -428,6 +428,13 @@ for the runnable version (`go test ./crdt/ -run Example_attribution`).
   update itself) or create the doc with `crdt.WithGC(false)` — see
   `CreateDocFromSnapshot` and the snapshot-history pattern above.
 
+## Copying a document
+
+`crdt.CloneDoc(doc, opts...)` returns an independent copy of a live document, for
+example for a draft or to export a busy room. Like `cloneDoc` in Yjs 14, it also
+carries what `doc` has received but cannot integrate yet. Options and observers
+are not copied.
+
 ## Persistence
 
 The WebSocket server takes an optional `PersistenceAdapter` so room state survives restarts:

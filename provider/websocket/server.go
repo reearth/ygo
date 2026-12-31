@@ -244,7 +244,8 @@ type PersistenceAdapter interface {
 	LoadDoc(room string) ([]byte, error)
 	// StoreUpdate is called with each incremental V1 update produced by a
 	// transaction in the room. The adapter is responsible for merging or
-	// appending updates as appropriate for its storage model.
+	// appending updates as appropriate for its storage model. A nil error means
+	// the update is stored: StoredAck then tells the client its edit is safe.
 	StoreUpdate(room string, update []byte) error
 }
 

@@ -1,6 +1,9 @@
-## v1.68.2
+## v1.69.0
 
-**Who is affected:** anyone who calls `ToXML` on a `YXmlFragment` or
+`crdt.CloneDoc` copies a live document, and `ToXML` can no longer crash a process
+that edits the document at the same time.
+
+**Who is affected by the fix:** anyone who calls `ToXML` on a `YXmlFragment` or
 `YXmlElement` while another goroutine can edit the document, as in a server that
 exports a live room.
 
@@ -11,6 +14,29 @@ every attached tree. Call it after `Transact` returns.
 Check the callbacks of `YArray.ForEach`, `YMap.ForEach` and
 `YText.WalkFormatting` too. They run under the read lock, so `ToXML` inside one
 can deadlock as soon as another goroutine waits to write. Call it after the loop.
+
+### Copy a document
+
+```go
+draft, err := crdt.CloneDoc(doc)
+```
+
+The copy is independent: use it for a draft or a branch, or to export or index a
+busy room without holding its lock for the whole job. Applying the copy's updates
+to the source merges the two again.
+
+It follows `cloneDoc` from Yjs 14, which is still a prerelease. Encoding `doc` and
+applying that to a new document gives nearly the same copy, but:
+
+- the new document refuses it when `doc` has more parked than the new document's
+  `WithMaxPendingItems` allows, or leaves it out under `SetParkedOutOfState`;
+- the format cleanup may delete markers that `doc` still holds.
+
+`CloneDoc` does neither. Options are not copied, so pass the ones you need, such
+as `WithGC(false)` to keep the history of a document that has it. It costs about
+as much as encoding and applying.
+
+Thanks to @sjawhar for proposing this in #420.
 
 ### ToXML could end the process
 

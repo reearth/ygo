@@ -5,7 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.68.2] — 2026-12-31
+## [1.69.0] — 2026-12-31
+
+### Added
+
+- **`crdt`: `CloneDoc(src, opts...)` copies a live document, as Yjs 14's
+  `cloneDoc` does.** The copy shares nothing with `src` and also parks what `src`
+  has received but cannot integrate yet, even past the copy's own
+  `WithMaxPendingItems`. It runs no format cleanup, so it keeps the markers `src`
+  holds. Options, settings and observers are not copied. Thanks to @sjawhar, who
+  proposed copying a document in #420.
 
 ### Fixed
 
@@ -20,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and now do for one without.
 - **`crdt`: the comments on `EncodeStateAsUpdateWithSeq` and
   `SetParkedOutOfState` now say that the option applies to that encode too.**
+- **`provider/websocket`: the comment on `PersistenceAdapter.StoreUpdate` now
+  says that a nil error means the update is stored,** which `Server.StoredAck`
+  relies on.
 
 ## [1.68.1] — 2026-12-30
 
