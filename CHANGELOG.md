@@ -14,8 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a transaction in another goroutine could race with them, mix two states in the
   output, or end the process with Go's "concurrent map iteration and map write".
   They now hold the read lock for the whole call, as `YText.ToString` does, and
-  must not be called from inside `Transact`. That already deadlocked for a tree
-  with text in it, and now does for one without.
+  must not be called from inside `Transact`, nor from a `YArray.ForEach`,
+  `YMap.ForEach` or `YText.WalkFormatting` callback. Those already deadlocked for
+  a tree with text in it (in a callback, once another goroutine waited to write),
+  and now do for one without.
+- **`crdt`: the comments on `EncodeStateAsUpdateWithSeq` and
+  `SetParkedOutOfState` now say that the option applies to that encode too.**
 
 ## [1.68.1] — 2026-12-30
 

@@ -8,6 +8,10 @@ exports a live room.
 callback. It already deadlocked there when the tree held text. It now does for
 every attached tree. Call it after `Transact` returns.
 
+Check the callbacks of `YArray.ForEach`, `YMap.ForEach` and
+`YText.WalkFormatting` too. They run under the read lock, so `ToXML` inside one
+can deadlock as soon as another goroutine waits to write. Call it after the loop.
+
 ### ToXML could end the process
 
 `ToXML` read the tree without the document lock. An edit in another goroutine

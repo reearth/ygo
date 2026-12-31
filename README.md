@@ -845,8 +845,12 @@ This constraint applies to `YArray`, `YText`, `YMap`, `YXmlFragment`, and
 `YXmlElement`. The exceptions are `Len` and the XML readers `Children`,
 `GetAttribute`, `GetAttributes`, `GetAttributeValue` and `GetAttributeValues`:
 they take no lock, so a transaction can use them. While other goroutines edit the
-document, call them only from inside `Transact`. UndoManager callbacks (`OnStackItemAdded`) also run outside
-the lock and are safe to use normally.
+document, call them only from inside `Transact`. UndoManager callbacks
+(`OnStackItemAdded`) also run outside the lock and are safe to use normally.
+
+The callbacks of `YArray.ForEach`, `YMap.ForEach` and `YText.WalkFormatting` run
+under the read lock. A method that locks the document can deadlock there too, as
+soon as another goroutine is waiting to write.
 
 ### `Transact` does not roll back on panic
 

@@ -349,6 +349,8 @@ func (m *YMap) entriesLocked() map[string]any {
 
 // ForEach calls fn for every live (non-deleted) key-value pair in the map,
 // in an unspecified order. Must not be called from inside a Transact callback.
+// The document's read lock is held during fn, which must not call a method that
+// locks the document.
 func (m *YMap) ForEach(fn func(key string, value any)) {
 	if doc := m.doc; doc != nil {
 		doc.mu.RLock()
