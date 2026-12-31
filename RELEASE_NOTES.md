@@ -1,3 +1,23 @@
+## v1.69.1
+
+A room stays editable while many peers join it at once.
+
+**Who is affected:** servers with large documents and many peers in one room,
+most of all when clients reconnect together after a deploy. The server encoded
+the room's state once per joining peer, and an edit waited until all of them were
+answered.
+
+Peers that ask for the same state at the same time now share one encode, and
+edits go in between encodes. Measured on an Apple M4 Max, with a document of
+300,000 structs and 200 peers asking at once:
+
+| Peers ask for | Longest edit before | after | All answered before | after |
+|---|---|---|---|---|
+| the same state | 0.9 to 1.1 s | 7 to 9 ms | 1.1 s | 0.1 s |
+| different states | 1.1 s | 11 to 12 ms | 1.1 to 1.2 s | 1.2 s |
+
+There is nothing to change: no API, setting or wire format is different.
+
 ## v1.69.0
 
 `crdt.CloneDoc` copies a live document, `ToXML` can no longer crash a process

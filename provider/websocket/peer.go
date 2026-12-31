@@ -131,13 +131,7 @@ func (p *peer) handleMessage(data []byte) {
 		}
 		// Peer sent step-1 — send step-2 reply only to them. Read-only peers
 		// may still request state (#59).
-		reply, err := ygsync.ApplySyncMessage(p.room.doc, payload, p)
-		if err != nil {
-			p.server.log().Debug("discarded unappliable sync message",
-				"room", p.roomName, "err", err)
-			return
-		}
-		p.sendSync(reply)
+		p.answerSyncStep1(update)
 
 	case msgAwareness:
 		// Awareness payload is VarBytes-wrapped (y-websocket protocol).

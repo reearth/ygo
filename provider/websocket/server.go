@@ -678,6 +678,7 @@ type room struct {
 	doc       *crdt.Doc
 	awareness *awareness.Awareness
 	peers     map[*peer]struct{}
+	answers   stateAnswers
 
 	// persistLocalOnly is Server.PersistLocalOnly as it stood when the room
 	// loaded, set before ready closes. Under it, Inject puts what a relayed
