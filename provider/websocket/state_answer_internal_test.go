@@ -50,15 +50,16 @@ func TestUnit_StateAnswers_ARequestDuringTheEncodeGetsANewAnswer(t *testing.T) {
 
 func TestUnit_StateAnswers_OneEncodeAtATime(t *testing.T) {
 	var s stateAnswers
-	var running, most, total atomic.Int32
+	var running, total atomic.Int32
+	var overlapped atomic.Bool
 	var wg sync.WaitGroup
 	for i := range 32 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			s.frame([]byte{byte(i)}, func() []byte {
-				if n := running.Add(1); n > most.Load() {
-					most.Store(n)
+				if running.Add(1) > 1 {
+					overlapped.Store(true)
 				}
 				total.Add(1)
 				runtime.Gosched()
@@ -69,7 +70,7 @@ func TestUnit_StateAnswers_OneEncodeAtATime(t *testing.T) {
 	}
 	wg.Wait()
 	require.EqualValues(t, 32, total.Load())
-	require.EqualValues(t, 1, most.Load())
+	require.False(t, overlapped.Load(), "two answers were encoded at once")
 	require.Empty(t, s.next)
 }
 
@@ -108,7 +109,14 @@ func TestUnit_StateAnswers_PanicDoesNotStrandTheOthers(t *testing.T) {
 	a, _ := s.join(sv)
 	got := make(chan []byte, 1)
 	go func() { got <- s.frame(sv, func() []byte { return []byte("own") }) }()
-	time.Sleep(20 * time.Millisecond) // lets the goroutine join a; it passes either way
+	// done is unbuffered, so this returns once the goroutine has joined a and
+	// waits on it; it then finds a not built, as after a panic.
+	a.done <- struct{}{}
 	require.Panics(t, func() { s.build(sv, a, func() []byte { panic("encode") }) })
+	select {
+	case <-a.done:
+	default:
+		t.Fatal("a panic left the peers that shared the answer waiting")
+	}
 	require.Equal(t, "own", string(<-got))
 }
