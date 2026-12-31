@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.68.2] — 2026-12-31
+
+### Fixed
+
+- **`crdt`: `YXmlFragment.ToXML` and `YXmlElement.ToXML` are safe beside edits.**
+  They walked the children and read the attributes without the document lock, so
+  a transaction in another goroutine could race with them, mix two states in the
+  output, or end the process with Go's "concurrent map iteration and map write".
+  They now hold the read lock for the whole call, as `YText.ToString` does, and
+  must not be called from inside `Transact`. That already deadlocked for a tree
+  with text in it, and now does for one without.
+
 ## [1.68.1] — 2026-12-30
 
 ### Changed
