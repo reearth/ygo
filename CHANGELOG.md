@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   skips the second one's edits at clocks the first already used, without an
   error. This reports whether an update differs from what the document holds at
   the same clocks. Call it after the apply. It does not repair the clash, and it
-  cannot see one in content already deleted. By @sjawhar (#416), for the client ID
+  cannot see one in content already deleted or collected, so false is not proof that
+  nothing was lost. By @sjawhar (#416), for the client ID
   part of #482.
 
 ### Changed
@@ -22,7 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`provider/websocket`: a close with a code can take longer to finish.** A peer
   that does not answer the close frame stays in its room for up to 5 s, and its
   socket, its `MaxConnections` slot and its `ServeHTTP` call can last about 10 s
-  more. `Shutdown` and a forced `CloseRoom` do not wait for it.
+  more. `Shutdown` and a forced `CloseRoom` do not wait for it, unless a hook is
+  blocking its read loop, which they wait for as before. A peer in such a hook
+  stays in its room until the hook returns.
 - **`crdt`: `UndoManager.OnStackItemAdded` callbacks can run at the same time**
   when transactions run concurrently, since they no longer run under the
   manager's lock. They also see the stacks settled, as in Yjs: an edit that

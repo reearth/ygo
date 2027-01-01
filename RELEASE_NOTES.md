@@ -16,13 +16,16 @@ an `UndoManager` with an `OnStackItemAdded` callback.
   allocates almost nothing. A read-only peer could send such a frame.
 - **New: `crdt.HeldStructsDifferV1`.** Two documents that write under one client ID
   lose the second one's edits without an error. A server can call this after an
-  apply to find out that it happened. By @sjawhar (#416).
+  apply to find out that it happened. It cannot see a clash in content the document
+  has since deleted, so false is not proof that nothing was lost. By @sjawhar (#416).
 
 **Behaviour changes**
 
 - A peer that does not answer a close with a code stays in its room for up to 5 s.
   Its socket, its `MaxConnections` slot and its `ServeHTTP` call can last about 10 s
-  more. `Shutdown` and a forced `CloseRoom` do not wait for it.
+  more. `Shutdown` and a forced `CloseRoom` do not wait for it, unless a hook is
+  blocking its read loop, which they wait for as before. A peer in such a hook stays
+  in its room until the hook returns.
 - `OnStackItemAdded` callbacks can now run at the same time when transactions run
   concurrently. A callback that changes state of its own needs its own lock.
 

@@ -1,11 +1,16 @@
 package crdt
 
 import (
+	"bytes"
+	"encoding/hex"
+	"math"
 	"math/rand"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/reearth/ygo/encoding"
 )
 
 // Tests for HeldStructsDifferV1: whether an update carries, at a (client,
@@ -339,8 +344,8 @@ func TestUnit_HeldStructsDifferV1_RandomHonestResendsDoNotDiffer(t *testing.T) {
 // A document compares what it wrote itself with its own state and with the
 // state a peer echoes, whatever Go type it holds the number in.
 func TestUnit_HeldStructsDifferV1_OwnNumbersDoNotDiffer(t *testing.T) {
-	for _, v := range []any{1 << 40, int64(1 << 31), int64(1<<53 + 1), uint64(1 << 63), float32(0.1), 0.1,
-		map[string]any{"size": 1 << 32, "n": []any{int64(1 << 40)}}} {
+	for _, v := range []any{int64(1 << 40), int64(1 << 31), int64(1<<53 + 1), uint64(1 << 63), float32(0.1), 0.1,
+		map[string]any{"size": int64(1 << 32), "n": []any{int64(1 << 40)}}} {
 		own := newTestDoc(7)
 		arr, m, txt := own.GetArray("a"), own.GetMap("m"), own.GetText("t")
 		own.Transact(func(txn *Transaction) {
@@ -358,7 +363,50 @@ func TestUnit_HeldStructsDifferV1_OwnNumbersDoNotDiffer(t *testing.T) {
 	}
 	a, b := newTestDoc(7), newTestDoc(7)
 	arrA, arrB := a.GetArray("a"), b.GetArray("a")
-	a.Transact(func(txn *Transaction) { arrA.Insert(txn, 0, []any{1 << 40}) })
-	b.Transact(func(txn *Transaction) { arrB.Insert(txn, 0, []any{1 << 41}) })
+	a.Transact(func(txn *Transaction) { arrA.Insert(txn, 0, []any{int64(1 << 40)}) })
+	b.Transact(func(txn *Transaction) { arrB.Insert(txn, 0, []any{int64(1 << 41)}) })
 	assert.True(t, differ(t, a, EncodeStateAsUpdateV1(b, nil), 7, 0), "another number")
+}
+
+// Yjs holds one number type, so it sends a whole float back as an integer.
+func TestUnit_HeldStructsDifferV1_WholeFloatsReturnFromYjsUnchanged(t *testing.T) {
+	own := newTestDoc(7)
+	arr := own.GetArray("a")
+	own.Transact(func(txn *Transaction) {
+		arr.Insert(txn, 0, []any{float32(1), float64(1), float64(1 << 40),
+			map[string]any{"b": float64(2), "a": []any{float32(3)}}, int64(1 << 40), 0.5})
+	})
+	// Y.encodeStateAsUpdate after Y.applyUpdate of own's state, yjs 13.
+	echoed, err := hex.DecodeString("0101070008010161067d017d017c538000007602016175017d0301627d027c538000007c3f00000000")
+	require.NoError(t, err)
+	assert.False(t, differ(t, own, echoed, 7, 0))
+
+	other := bytes.Replace(echoed, []byte{0x7d, 0x03}, []byte{0x7d, 0x04}, 1)
+	assert.True(t, differ(t, own, other, 7, 0), "another nested number")
+}
+
+func TestUnit_SameAny_ComparesNumbersByValue(t *testing.T) {
+	const big = int64(1 << 60)
+	for _, tc := range []struct {
+		a, b any
+		want bool
+	}{
+		{int64(1), float32(1), true},
+		{float64(1), int64(1), true},
+		{float32(0.5), 0.5, true},
+		{math.NaN(), math.NaN(), true},
+		{big, float64(big), true},
+		{big, big + 1, false},
+		{big + 1, float64(big), false},
+		{int64(math.MaxInt64), float64(1 << 63), false},
+		{int64(1), encoding.BigInt(1), false},
+		{int64(1), true, false},
+		{int64(1), nil, false},
+		{[]any{int64(1)}, []any{int64(1), int64(1)}, false},
+		{map[string]any{"a": int64(1)}, map[string]any{"b": int64(1)}, false},
+		{[]byte{1}, []byte{1}, true},
+	} {
+		assert.Equal(t, tc.want, sameAny(tc.a, tc.b), "%T %v, %T %v", tc.a, tc.a, tc.b, tc.b)
+		assert.Equal(t, tc.want, sameAny(tc.b, tc.a), "%T %v, %T %v", tc.b, tc.b, tc.a, tc.a)
+	}
 }

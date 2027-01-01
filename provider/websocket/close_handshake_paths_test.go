@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/reearth/ygo/crdt"
+	"github.com/reearth/ygo/encoding"
 	ygws "github.com/reearth/ygo/provider/websocket"
 	ygsync "github.com/reearth/ygo/sync"
 )
@@ -205,15 +206,7 @@ func TestInteg_CloseHandshake_ABlockedHookDoesNotKeepTheSocketOpen(t *testing.T)
 		<-release
 		return nil
 	}
-	cancels := make(chan context.CancelCauseFunc, 1)
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithCancelCause(r.Context())
-		defer cancel(nil)
-		cancels <- cancel
-		srv.ServeHTTP(w, r.WithContext(ctx))
-	}))
-	t.Cleanup(ts.Close)
-	t.Cleanup(func() { shutdownServer(srv) })
+	ts, cancels := cancellable(t, srv)
 	t.Cleanup(func() { close(release) })
 
 	conn := dial(t, ts, "room")
@@ -223,4 +216,83 @@ func TestInteg_CloseHandshake_ABlockedHookDoesNotKeepTheSocketOpen(t *testing.T)
 	(<-cancels)(closeCodeCause{code: refusalCode, reason: refusalReason})
 	readClose(t, conn)
 	requireServerCloses(t, conn)
+}
+
+// An ack check that holds the peer's answers for long does not keep the socket
+// of a peer that never answers its close open.
+func TestInteg_CloseHandshake_ABlockedAckCheckDoesNotKeepTheSocketOpen(t *testing.T) {
+	t.Parallel()
+	for name, refuse := range map[string]bool{"refused": true, "cancelled": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv := ygws.NewServer()
+			srv.OnPeerUpdate = func(ygws.PeerUpdateInfo, func() error) error {
+				return &ygws.PeerClose{Code: refusalCode, Reason: refusalReason}
+			}
+			ts, cancels := cancellable(t, srv)
+			conn := dial(t, ts, "room")
+			conn.SetCloseHandler(func(int, string) error { return nil })
+			doc := crdt.New(crdt.WithClientID(2))
+			drainHandshake(t, conn, doc)
+			t.Cleanup(ygws.HoldPeerAcks(srv, "room"))
+
+			if refuse {
+				sendSync(t, conn, ygsync.EncodeUpdate(textUpdate(doc, "x")))
+			} else {
+				(<-cancels)(closeCodeCause{code: refusalCode, reason: refusalReason})
+			}
+			readClose(t, conn)
+			requireServerCloses(t, conn)
+		})
+	}
+}
+
+// An update whose last bytes arrive after the server closed its peer is dropped.
+func TestInteg_CloseHandshake_AFrameHalfReadAtTheCloseIsDropped(t *testing.T) {
+	t.Parallel()
+	var updates atomic.Int32
+	srv := ygws.NewServer()
+	srv.OnPeerUpdate = func(_ ygws.PeerUpdateInfo, apply func() error) error {
+		updates.Add(1)
+		return apply()
+	}
+	ts, cancels := cancellable(t, srv)
+	conn := dial(t, ts, "room")
+	conn.SetCloseHandler(func(int, string) error { return nil })
+	doc := crdt.New(crdt.WithClientID(2))
+	drainHandshake(t, conn, doc)
+
+	payload := encoding.EncodeBytes(func(enc *encoding.Encoder) {
+		enc.WriteVarUint(0) // msgSync
+		enc.WriteRaw(ygsync.EncodeUpdate(textUpdate(doc, "late")))
+	})
+	require.Less(t, len(payload), 126)
+	// FIN and binary, masked with a key of zero bytes.
+	frame := append([]byte{0x82, 0x80 | byte(len(payload)), 0, 0, 0, 0}, payload...)
+	_, err := conn.NetConn().Write(frame[:len(frame)-1])
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond) // the server is inside the frame
+	(<-cancels)(closeCodeCause{code: refusalCode, reason: refusalReason})
+	readClose(t, conn)
+	_, err = conn.NetConn().Write(frame[len(frame)-1:])
+	require.NoError(t, err)
+	require.NoError(t, conn.WriteControl(gws.CloseMessage,
+		gws.FormatCloseMessage(gws.CloseNormalClosure, ""), time.Now().Add(closeReadWait)))
+	requireServerCloses(t, conn)
+	assert.Zero(t, updates.Load(), "an update from a closed peer reached the room")
+}
+
+// cancellable serves srv and hands over each connection's cancel.
+func cancellable(t *testing.T, srv *ygws.Server) (*httptest.Server, <-chan context.CancelCauseFunc) {
+	t.Helper()
+	cancels := make(chan context.CancelCauseFunc, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancelCause(r.Context())
+		defer cancel(nil)
+		cancels <- cancel
+		srv.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	t.Cleanup(ts.Close)
+	t.Cleanup(func() { shutdownServer(srv) })
+	return ts, cancels
 }

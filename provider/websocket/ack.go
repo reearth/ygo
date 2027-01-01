@@ -323,6 +323,13 @@ func (p *peer) closeForAcksLocked(bound string) {
 	go p.closeWith(code, reason)
 }
 
+// dropAcks is dropAcksLocked for a caller that does not hold ackMu.
+func (p *peer) dropAcks() {
+	p.ackMu.Lock()
+	defer p.ackMu.Unlock()
+	p.dropAcksLocked()
+}
+
 // dropAcksLocked forgets every answer the peer is owed, for good; ackMu is
 // held.
 func (p *peer) dropAcksLocked() {

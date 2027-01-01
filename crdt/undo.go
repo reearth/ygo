@@ -172,9 +172,8 @@ func NewUndoManager(doc *Doc, scope []SharedType, opts ...UndoManagerOption) *Un
 // Use this to attach cursor metadata (e.g. selection before/after) to each
 // stack item via item.Meta.
 //
-// fn runs with no UndoManager lock held, so it may call back into the manager
-// or edit the document. Callbacks from concurrent transactions may overlap, so
-// fn must synchronise any state of its own.
+// fn runs with no UndoManager lock held, so it may use the manager and edit the
+// document, and must synchronise state of its own against an overlapping call.
 func (u *UndoManager) OnStackItemAdded(fn func(*StackItem, bool)) {
 	u.mu.Lock()
 	defer u.mu.Unlock()

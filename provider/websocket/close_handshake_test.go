@@ -312,27 +312,22 @@ func TestInteg_CloseHandshake_RoomTrafficDoesNotCloseAPeerBeingClosed(t *testing
 	drainHandshake(t, sender, crdt.New())
 	watcher := dial(t, ts, "room")
 	drainHandshake(t, watcher, crdt.New())
-	go func() { // discards whatever the sender is sent
-		for {
-			if _, _, err := sender.ReadMessage(); err != nil {
-				return
-			}
-		}
-	}()
-
 	sendSync(t, closing, ygsync.EncodeUpdate(textUpdate(doc, "refused")))
 	readClose(t, closing)
 
 	// Each awareness frame the sender sends is broadcast to the closing peer
-	// too. Once the watcher has the last one, every broadcast before it has
+	// too. The sender and the watcher read each before the next is sent, so
+	// their own small queues never fill. Once they have the last one, every broadcast before it has
 	// been offered to the closing peer: far more than its queue holds.
 	presence := awareness.New(3)
 	for i := range 3 * queueSize {
 		presence.SetLocalState(map[string]any{"cursor": i})
 		sendAwareness(t, sender, presence.EncodeUpdate(nil))
-		for {
-			if outerType, _ := readOne(t, watcher, 2*time.Second); outerType == 1 { // msgAwareness
-				break
+		for _, c := range []*gws.Conn{sender, watcher} {
+			for {
+				if outerType, _ := readOne(t, c, 2*time.Second); outerType == 1 { // msgAwareness
+					break
+				}
 			}
 		}
 	}

@@ -24,9 +24,8 @@ func runWithin(t *testing.T, d time.Duration, fn func()) bool {
 	}
 }
 
-// An OnStackItemAdded callback may use the UndoManager and the document that
-// fired it. Yjs fires this event with no lock held, so a listener can read the
-// stacks or edit the document; ygo must not deadlock on its own mutex.
+// An OnStackItemAdded callback may use the UndoManager and edit the document
+// without a deadlock.
 func TestUnit_UndoManager_CallbackReentersFromCapture(t *testing.T) {
 	cases := []struct {
 		name string

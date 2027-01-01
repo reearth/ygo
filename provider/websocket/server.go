@@ -2729,7 +2729,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		close(p.done) // H1: unblock the context-watcher goroutine
 		// A lingering socket still counts towards MaxConnections.
-		p.holdsConnSlot = p.closing()
+		p.holdsConnSlot = p.endReading()
 		if p.holdsConnSlot {
 			defer func() {
 				if sem := s.connSemaphore(); sem != nil {
@@ -2738,7 +2738,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}()
 		}
 		p.handleDisconnect(ctx)
-		if p.closeSent.Load() && !answered {
+		if p.holdsConnSlot && p.closeSent.Load() && !answered {
 			p.lingerClose()
 			return
 		}
@@ -2816,6 +2816,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			answered = p.readFailed(err)
 			break
+		}
+		if p.inputClosed.Load() {
+			continue // closed while the frame was read
 		}
 		if firstMessage {
 			// Clear the handshake deadline; subsequent reads can take as long

@@ -2,6 +2,9 @@ package crdt
 
 import (
 	"bytes"
+	"maps"
+	"reflect"
+	"slices"
 	"sort"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -68,8 +71,7 @@ func HeldStructsDifferV1(doc *Doc, update []byte, client ClientID, from uint64) 
 	return false, nil
 }
 
-// unitsDiffer is whether struct u of an update and struct h of a store differ
-// at clocks [a, b), which both cover (HeldStructsDifferV1).
+// unitsDiffer is whether u and h differ at clocks [a, b), which both cover.
 func unitsDiffer(u, h *Item, a, b uint64, units *unitReaders) bool {
 	if unitOrigin(u, a) != unitOrigin(h, a) || optionalID(u.OriginRight) != optionalID(h.OriginRight) {
 		return true
@@ -157,7 +159,7 @@ func contentDiffers(u, h *Item, ui, hi, n uint64, units *unitReaders) bool {
 		return false
 	case *ContentAny:
 		y := hc.(*ContentAny)
-		return !sameEncoding(NewContentAny(x.Vals[ui:ui+n]...), NewContentAny(y.Vals[hi:hi+n]...))
+		return !sameAnys(x.Vals[ui:ui+n], y.Vals[hi:hi+n])
 	case *ContentJSON:
 		y := hc.(*ContentJSON)
 		return !sameEncoding(NewContentJSON(x.Vals[ui:ui+n]...), NewContentJSON(y.Vals[hi:hi+n]...))
@@ -188,6 +190,76 @@ func sameEncoding(a, b Content) bool {
 	x, errX := reencoded(tag, x)
 	y, errY := reencoded(tag, y)
 	return errX == nil && errY == nil && bytes.Equal(x, y)
+}
+
+// sameAnys is whether a and b are equal once encoded and decoded. Numbers are
+// compared by value: Yjs sends a float it received as an integer when it is one.
+func sameAnys(a, b []any) bool {
+	x, y := encodedContent(NewContentAny(a...)), encodedContent(NewContentAny(b...))
+	if bytes.Equal(x, y) {
+		return true
+	}
+	tag := contentTagOf(&ContentAny{})
+	c, errC := decodeContent(encoding.NewDecoder(x), newScratchDoc(), tag)
+	d, errD := decodeContent(encoding.NewDecoder(y), newScratchDoc(), tag)
+	if errC != nil || errD != nil {
+		return false
+	}
+	return slices.EqualFunc(c.(*ContentAny).Vals, d.(*ContentAny).Vals, sameAny)
+}
+
+// sameAny compares two decoded values.
+func sameAny(a, b any) bool {
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		return ok && slices.EqualFunc(x, y, sameAny)
+	case map[string]any:
+		y, ok := b.(map[string]any)
+		return ok && maps.EqualFunc(x, y, sameAny)
+	case []byte:
+		y, ok := b.([]byte)
+		return ok && bytes.Equal(x, y)
+	case int64, float32, float64:
+		return sameNumber(a, b)
+	default:
+		return reflect.DeepEqual(a, b)
+	}
+}
+
+// sameNumber compares two decoded numbers without rounding one integer into
+// another.
+func sameNumber(a, b any) bool {
+	i, aInt := a.(int64)
+	j, bInt := b.(int64)
+	if aInt && bInt {
+		return i == j
+	}
+	x, okX := floatOf(a)
+	y, okY := floatOf(b)
+	switch {
+	case !okX || !okY:
+		return false
+	case aInt:
+		return x == y && y < 1<<63 && int64(y) == i
+	case bInt:
+		return x == y && x < 1<<63 && int64(x) == j
+	default:
+		return x == y || x != x && y != y //nolint:staticcheck // NaN
+	}
+}
+
+func floatOf(v any) (float64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return float64(n), true
+	case float32:
+		return float64(n), true
+	case float64:
+		return n, true
+	default:
+		return 0, false
+	}
 }
 
 // reencoded is encoded, a content of kind tag, decoded and encoded again.

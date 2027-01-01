@@ -2,9 +2,11 @@ package websocket
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,6 +58,8 @@ type peer struct {
 	hocuspocusFraming bool          // #104: docName-prefixed framing for this connection
 	inputClosed       atomic.Bool   // set before the server closes, or starts to close, the connection while the read loop runs; the read loop drops input from then on
 	closeWait         bool          // the closing handshake set the read deadline; under wmu
+	readEnded         bool          // the read loop has ended; under wmu
+	closeStuck        *time.Timer   // see startCloseWait; under wmu
 	holdsConnSlot     bool          // ServeHTTP releases the MaxConnections slot, once the socket is closed
 	closeSent         atomic.Bool   // a close frame was written to the peer; see lingerClose
 	// askedForRest is set from a SyncStep1 sent after a trip of
@@ -554,12 +558,16 @@ func (p *peer) sendCloseFrame() {
 
 // writeClose writes a close frame ahead of any queued frame, unless one was
 // already sent, and reports whether the closing handshake has begun. From the
-// call on nothing is queued for the peer and its input is dropped. Callers hold
-// neither wmu nor ackMu.
+// call on nothing is queued for the peer and its input is dropped. It does
+// nothing once the read loop has ended (endReading). Callers do not hold wmu.
 func (p *peer) writeClose(code int, reason string, timeout time.Duration) bool {
 	p.inputClosed.Store(true)
 	p.wmu.Lock()
 	if p.closeCode == 0 {
+		if p.readEnded {
+			p.wmu.Unlock()
+			return false
+		}
 		p.closeCode, p.closeReason = code, reason
 	}
 	p.closeHeldLocked()
@@ -573,21 +581,44 @@ func (p *peer) writeClose(code int, reason string, timeout time.Duration) bool {
 		return false
 	}
 	p.closeSent.Store(true)
-	// A closing peer gets no answer, and MaxAckDelay must not cut the handshake.
-	// After the frame, since an ack check can hold ackMu as long as a transaction.
-	p.ackMu.Lock()
-	p.dropAcksLocked()
-	p.ackMu.Unlock()
 	return true
 }
 
 // startCloseWait gives the peer closeHandshakeTimeout to answer; the read
-// loop's own deadlines no longer apply (setReadDeadline).
+// loop's own deadlines no longer apply (setReadDeadline). Should the read loop or
+// its teardown be blocked then, in a hook or on ackMu, a timer closes the socket.
 func (p *peer) startCloseWait() error {
 	p.wmu.Lock()
-	defer p.wmu.Unlock()
 	p.closeWait = true
-	return p.conn.SetReadDeadline(time.Now().Add(closeHandshakeTimeout))
+	if p.closeStuck == nil && !p.readEnded {
+		p.closeStuck = time.AfterFunc(closeHandshakeTimeout+closeFrameTimeout, p.closeConn)
+	}
+	err := p.conn.SetReadDeadline(time.Now().Add(closeHandshakeTimeout))
+	p.wmu.Unlock()
+	if err == nil {
+		// MaxAckDelay must not cut the handshake. Last, since an ack check can
+		// hold ackMu as long as a transaction on the document.
+		p.dropAcks()
+	}
+	return err
+}
+
+// endReading marks the read loop ended, after which no close with a code
+// begins, and reports whether one has.
+func (p *peer) endReading() (closing bool) {
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
+	p.readEnded = true
+	return p.closingLocked() || p.closeSent.Load()
+}
+
+// stopCloseStuck stops startCloseWait's timer.
+func (p *peer) stopCloseStuck() {
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
+	if p.closeStuck != nil {
+		p.closeStuck.Stop()
+	}
 }
 
 // setReadDeadline sets the read loop's deadline unless the closing handshake
@@ -626,26 +657,32 @@ func (p *peer) closeWith(code int, reason string) {
 // shuts the write side, then drops input until the peer closes, writeTimeout
 // passes or the server shuts down. The peer has left its room by then. Over TLS
 // CloseWrite sends only close_notify, which ends the stream for the peer too.
-func (p *peer) lingerClose() {
-	nc := p.conn.NetConn()
-	half, ok := nc.(interface{ CloseWrite() error })
-	if !ok || half.CloseWrite() != nil {
-		_ = nc.Close()
-		return
-	}
+func (p *peer) lingerClose() { linger(p.conn.NetConn(), p.server.shutdownCh) }
+
+func linger(nc net.Conn, shutdown <-chan struct{}) {
+	defer func() { _ = nc.Close() }()
+	// Before CloseWrite, which over TLS can block on a peer that reads nothing.
 	done := make(chan struct{})
+	defer close(done)
 	go func() {
 		select {
-		case <-p.server.shutdownCh:
-			_ = nc.Close()
+		case <-shutdown:
+			// Under TLS, whose own Close waits for a blocked CloseWrite.
+			raw := nc
+			if t, ok := nc.(*tls.Conn); ok {
+				raw = t.NetConn()
+			}
+			_ = raw.Close()
 		case <-done:
 		}
 	}()
+	half, ok := nc.(interface{ CloseWrite() error })
+	if !ok || half.CloseWrite() != nil {
+		return
+	}
 	if nc.SetReadDeadline(time.Now().Add(writeTimeout)) == nil {
 		_, _ = io.Copy(io.Discard, nc)
 	}
-	close(done)
-	_ = nc.Close()
 }
 
 // readFailed notes why the read loop ended. For a frame over the read limit
@@ -657,13 +694,6 @@ func (p *peer) readFailed(err error) (answered bool) {
 	}
 	var closed *gws.CloseError
 	return errors.As(err, &closed)
-}
-
-// closing reports whether a close frame is queued for the peer or was sent.
-func (p *peer) closing() bool {
-	p.wmu.Lock()
-	defer p.wmu.Unlock()
-	return p.closingLocked() || p.closeSent.Load()
 }
 
 // closingLocked reports, with wmu held, whether a close frame is queued for the
@@ -765,9 +795,8 @@ func (p *peer) handleDisconnect(ctx context.Context) {
 			p.cancelCtx()
 		}
 
-		p.ackMu.Lock()
-		p.dropAcksLocked()
-		p.ackMu.Unlock()
+		p.dropAcks()
+		p.stopCloseStuck()
 
 		// H2: mark closed so concurrent broadcast writes skip this peer.
 		// Close writeCh after marking closed so runWriter can drain and exit.
