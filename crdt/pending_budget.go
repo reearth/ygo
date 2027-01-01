@@ -843,7 +843,9 @@ func (s *pendingScanner) content(tag byte) uint64 {
 		s.any()
 	case wireMove:
 		s.uint()
-		s.uint()
+		if clock := s.uint(); s.err == nil && clock > maxSafeInteger {
+			s.err = ErrInvalidUpdate
+		}
 		s.uint()
 	default:
 		s.err = tagError(tag, s.v2 != nil)

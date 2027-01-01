@@ -102,3 +102,28 @@ func PeerQueuedBytes(s *Server, room string) (bytes int64, peers int) {
 	}
 	return bytes, len(targets)
 }
+
+// CloseHandshakeTimeout is how long the server waits for a peer's answer to its
+// close frame. Test-only: a test of a peer that is still reading when the wait
+// ends must read nothing for longer than this.
+const CloseHandshakeTimeout = closeHandshakeTimeout
+
+// HoldPeerAcks holds ackMu of every peer in room, as an ack check waiting for
+// the document does, until release is called.
+func HoldPeerAcks(s *Server, room string) (release func()) {
+	s.rmu.RLock()
+	rm := s.rooms[room]
+	s.rmu.RUnlock()
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	held := make([]*peer, 0, len(rm.peers))
+	for p := range rm.peers {
+		p.ackMu.Lock()
+		held = append(held, p)
+	}
+	return func() {
+		for _, p := range held {
+			p.ackMu.Unlock()
+		}
+	}
+}

@@ -123,8 +123,8 @@ func ApplyUpdateV1With(doc *Doc, update []byte, origin any, opts ApplyOptions) (
 			txn.landed = failed
 		} else if !txn.changesDoc() {
 			// An apply that changed nothing either held all of update or parked part of it.
-			if structs, ds, decodeErr := decodeStructsV1(newScratchDoc(), update); decodeErr == nil {
-				held = storeContains(txn.doc.store, structs, ds)
+			if ends, ds, decodeErr := scanStructEndsV1(update); decodeErr == nil {
+				held = storeContains(txn.doc.store, ends, ds)
 			}
 		}
 	}, origin)
@@ -176,13 +176,13 @@ func ApplyUpdateV1Seq(doc *Doc, update []byte, origin any, opts ApplyOptions) (r
 		if changed && store.pending == nil && len(store.pendingDs.clients) == 0 {
 			return // nothing is parked in the document, so nothing of update is
 		}
-		structs, ds, decodeErr := decodeStructsV1(newScratchDoc(), update)
+		ends, ds, decodeErr := scanStructEndsV1(update)
 		if decodeErr != nil {
 			// update applied, so it decodes; should it not, it is not shown held.
 			res.Parked = true
 			return
 		}
-		contains := storeContains(store, structs, ds)
+		contains := storeContains(store, ends, ds)
 		res.Held = !changed && contains
 		res.Parked = !contains
 	}, origin)
@@ -196,13 +196,13 @@ func ApplyUpdateV1Seq(doc *Doc, update []byte, origin any, opts ApplyOptions) (r
 // number of the document's last commit (see OnCommit), read under the same
 // lock: when held is true, the commits numbered up to seq hold the update.
 func DocContainsUpdateV1Seq(doc *Doc, update []byte) (held bool, seq uint64, err error) {
-	structs, ds, err := decodeStructsV1(newScratchDoc(), update)
+	ends, ds, err := scanStructEndsV1(update)
 	if err != nil {
 		return false, 0, err
 	}
 	doc.mu.RLock()
 	defer doc.mu.RUnlock()
-	return storeContains(doc.store, structs, ds), doc.commitSeq, nil
+	return storeContains(doc.store, ends, ds), doc.commitSeq, nil
 }
 
 // encodeTxnV1Locked encodes the structs txn has added to the store so far, the
