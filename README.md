@@ -637,6 +637,10 @@ metrics.PendingItems.Set(float64(stats.Items))
 metrics.PendingDeleteRanges.Set(float64(stats.DeleteRanges))
 ```
 
+### Document size
+
+Nothing caps how large a document grows, but you can watch it without encoding it after each update. From `OnAfterTransaction`, `Doc.PendingStats().Items + Doc.StructCount()` is the number of structs the document holds, parked ones included. For the encoded size, add up the updates `OnCommit` reports plus an allowance for each new struct, and encode the state only when that estimate passes your limit. The update lengths alone are not enough: deleting every second character of a 2,000-character run sends 8.9 KB of updates and leaves a 13.8 KB state. `ExampleDoc_StructCount` in [`example_size_limit_test.go`](crdt/example_size_limit_test.go) does both. To refuse an update before it lands, see [Refusing an update by its result](#refusing-an-update-by-its-result).
+
 ### Resource limits
 
 All hard-capped (semaphore-backed for connection counts):
