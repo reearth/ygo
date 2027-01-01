@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -60,18 +61,14 @@ const closeFrameTimeout = time.Second
 // frame payload is at most 125 bytes, two of them the code.
 const maxCloseReasonBytes = 123
 
-// closeFrameFor returns the close frame a cancel cause asks for, or nil when
-// the cause names no sendable close code.
-func closeFrameFor(cause error) []byte {
+// causeClose returns the close code and reason a cancel cause asks for; ok is
+// false when the cause names no sendable close code.
+func causeClose(cause error) (code int, reason string, ok bool) {
 	var cc interface{ CloseCode() (int, string) }
 	if !errors.As(cause, &cc) {
-		return nil
+		return 0, "", false
 	}
-	code, reason, ok := sendableClose(cc.CloseCode())
-	if !ok {
-		return nil
-	}
-	return gws.FormatCloseMessage(code, reason)
+	return sendableClose(cc.CloseCode())
 }
 
 // sendableClose returns the code and reason a close frame carries for code
@@ -2526,7 +2523,10 @@ func (s *Server) failRoomLoad(r *room, name string, loadErr error) {
 // CloseCode() (int, string), directly or wrapped, ServeHTTP first sends the
 // peer a close frame with that code and reason, so an embedder can end one
 // session with an application close code (4000–4999) such as "session
-// revoked". Only 1000 and 3000–4999 are sent; the reason is truncated to 123
+// revoked", and waits up to five seconds for the peer's own close frame
+// before it closes the socket (RFC 6455's closing handshake), since a socket
+// closed while the peer is still sending is reset and the peer then loses the
+// frame. Only 1000 and 3000–4999 are sent; the reason is truncated to 123
 // bytes and invalid UTF-8 is dropped from it. The peer's input is ignored from
 // the cancel on. Any other cause, or an unsendable code, closes the socket
 // without a close frame, as before.
@@ -2723,10 +2723,38 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
+	// answered is whether the read loop ended on the peer's close frame, which
+	// completes a closing handshake the server began.
+	answered := false
 	defer func() {
 		close(p.done) // H1: unblock the context-watcher goroutine
+		// A lingering socket still counts towards MaxConnections.
+		p.holdsConnSlot = p.endReading()
+		if p.holdsConnSlot {
+			defer func() {
+				if sem := s.connSemaphore(); sem != nil {
+					sem.Release(1)
+				}
+			}()
+		}
+		if !p.holdsConnSlot {
+			p.handleDisconnect(ctx)
+			_ = ws.Close() // close errors during teardown are expected; not logged
+			return
+		}
+		// Beside the teardown, whose hooks and final store can block.
+		socketClosed := make(chan struct{})
+		go func() {
+			defer close(socketClosed)
+			<-p.writerDone // it may still be sending the close frame
+			if p.closeSent.Load() && !answered {
+				p.lingerClose()
+				return
+			}
+			_ = ws.Close()
+		}()
 		p.handleDisconnect(ctx)
-		_ = ws.Close() // close errors during teardown are expected; not logged
+		<-socketClosed
 	}()
 
 	// A room whose store failed permanently stays registered until its close
@@ -2743,11 +2771,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-ctx.Done():
 			// A cause naming a close code is sent to the peer before the socket
-			// closes. The read loop drops input meanwhile, since WriteControl can
-			// wait on a writer stuck on a peer that has stopped reading.
-			if frame := closeFrameFor(context.Cause(ctx)); frame != nil {
-				p.inputClosed.Store(true)
-				_ = ws.WriteControl(gws.CloseMessage, frame, time.Now().Add(closeFrameTimeout))
+			// closes.
+			if code, reason, ok := causeClose(context.Cause(ctx)); ok {
+				p.closeWith(code, reason)
+				return
 			}
 			p.closeConn()
 		case <-s.shutdownCh:
@@ -2777,24 +2804,38 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// deadline; downstream slow-peer protection is handled by the writeCh
 	// disconnect-on-overflow path (see #19) and gorilla/websocket's pong
 	// handling. See #47.
-	if err := ws.SetReadDeadline(time.Now().Add(s.handshakeTimeout())); err != nil {
+	if err := p.setReadDeadline(time.Now().Add(s.handshakeTimeout())); err != nil {
 		return
 	}
 	firstMessage := true
 	for {
-		_, data, err := ws.ReadMessage()
+		_, msg, err := ws.NextReader()
 		if err != nil {
+			answered = p.readFailed(err)
 			break
 		}
 		if p.inputClosed.Load() {
 			// Continue, not break, so the deferred teardown neither drops the
-			// queued close frame nor races the one being sent.
+			// queued close frame nor races the one being sent. Discarded in small
+			// pieces, so the wait never holds a whole frame.
+			if _, err := io.Copy(io.Discard, msg); err != nil {
+				answered = p.readFailed(err)
+				break
+			}
 			continue
+		}
+		data, err := io.ReadAll(msg)
+		if err != nil {
+			answered = p.readFailed(err)
+			break
+		}
+		if p.inputClosed.Load() {
+			continue // closed while the frame was read
 		}
 		if firstMessage {
 			// Clear the handshake deadline; subsequent reads can take as long
 			// as the WebSocket protocol's own pong-timeout machinery allows.
-			if err := ws.SetReadDeadline(time.Time{}); err != nil {
+			if err := p.setReadDeadline(time.Time{}); err != nil {
 				return
 			}
 			firstMessage = false

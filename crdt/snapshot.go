@@ -163,24 +163,21 @@ func SnapshotContainsUpdateV1(snap *Snapshot, update []byte) (bool, error) {
 // one forward pass per client. update is not integrated; one that does not
 // decode returns an error wrapping ErrInvalidUpdate.
 func DocContainsUpdateV1(doc *Doc, update []byte) (bool, error) {
-	structs, ds, err := decodeStructsV1(newScratchDoc(), update)
+	ends, ds, err := scanStructEndsV1(update)
 	if err != nil {
 		return false, err
 	}
 	doc.mu.RLock()
 	defer doc.mu.RUnlock()
-	return storeContains(doc.store, structs, ds), nil
+	return storeContains(doc.store, ends, ds), nil
 }
 
-// storeContains reports whether store holds every struct and deletion of a
-// decoded update. Caller must hold the document lock.
-func storeContains(store *StructStore, structs map[ClientID][]*Item, ds DeleteSet) bool {
-	for client, items := range structs {
-		held := store.NextClock(client)
-		for _, item := range items {
-			if item.ID.Clock+uint64(item.Content.Len()) > held {
-				return false
-			}
+// storeContains reports whether store holds every struct and deletion of an
+// update scanStructEndsV1 read. Caller must hold the document lock.
+func storeContains(store *StructStore, ends StateVector, ds DeleteSet) bool {
+	for client, end := range ends {
+		if end > store.NextClock(client) {
+			return false
 		}
 	}
 	for client, ranges := range ds.clients {

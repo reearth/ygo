@@ -7,6 +7,7 @@ import (
 	"log"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/reearth/ygo/crdt"
@@ -893,19 +894,33 @@ func (s *Server) failPermanently(r *room, name string, err error) {
 // refuses the close, so it is retried until r is gone or the server shuts down.
 func (s *Server) dropRoomPermanent(r *room, name string) {
 	// This is its own goroutine, and the instance stays failed whatever happens.
-	defer func() {
+	var panicked atomic.Bool
+	recoverPanic := func() {
 		if rv := recover(); rv != nil {
+			panicked.Store(true)
 			logPanic("ClosePermanent", name, rv)
 		}
-	}()
+	}
+	defer recoverPanic()
 	r.mu.Lock()
 	peers := make([]*peer, 0, len(r.peers))
 	for p := range r.peers {
 		peers = append(peers, p)
 	}
 	r.mu.Unlock()
+	// Together, since each waits for its peer to answer the close.
+	var wg sync.WaitGroup
 	for _, p := range peers {
-		p.closeWith(r.permanentClose.Code, r.permanentClose.Reason)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer recoverPanic()
+			p.closeWith(r.permanentClose.Code, r.permanentClose.Reason)
+		}()
+	}
+	wg.Wait()
+	if panicked.Load() {
+		return
 	}
 	wait := permanentCloseRetryFirst
 	for {
@@ -933,6 +948,9 @@ func (p *peer) closeIfPermanent() bool {
 	if !r.permanent.Load() {
 		return false
 	}
-	p.closeWith(r.permanentClose.Code, r.permanentClose.Reason)
+	// On the read loop's goroutine, whose teardown ends the handshake.
+	if !p.writeClose(r.permanentClose.Code, r.permanentClose.Reason, closeFrameTimeout) {
+		p.closeConn()
+	}
 	return true
 }

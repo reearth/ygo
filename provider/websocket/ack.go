@@ -16,8 +16,6 @@ package websocket
 import (
 	"time"
 
-	gws "github.com/gorilla/websocket"
-
 	"github.com/reearth/ygo/crdt"
 )
 
@@ -325,6 +323,13 @@ func (p *peer) closeForAcksLocked(bound string) {
 	go p.closeWith(code, reason)
 }
 
+// dropAcks is dropAcksLocked for a caller that does not hold ackMu.
+func (p *peer) dropAcks() {
+	p.ackMu.Lock()
+	defer p.ackMu.Unlock()
+	p.dropAcksLocked()
+}
+
 // dropAcksLocked forgets every answer the peer is owed, for good; ackMu is
 // held.
 func (p *peer) dropAcksLocked() {
@@ -363,12 +368,4 @@ func (p *peer) releaseDueAcks() {
 	if !p.ackDone {
 		p.drainAcksLocked()
 	}
-}
-
-// closeWith sends a close frame and closes the connection, from any goroutine. A
-// peer that cannot take the frame within closeFrameTimeout is closed without it.
-func (p *peer) closeWith(code int, reason string) {
-	p.inputClosed.Store(true)
-	_ = p.conn.WriteControl(gws.CloseMessage, gws.FormatCloseMessage(code, reason), time.Now().Add(closeFrameTimeout))
-	p.closeConn()
 }

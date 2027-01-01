@@ -1,3 +1,34 @@
+## v1.70.0
+
+**Who should upgrade:** servers that close peers with a code, and anyone who uses
+an `UndoManager` with an `OnStackItemAdded` callback.
+
+- **Clients now receive the close code.** When the server closed a peer that was
+  still sending, the connection was reset and the peer saw 1006 instead of the
+  code. Clients answer 1006 by reconnecting, so a refusal became a reconnect loop.
+  In our test on Linux, a busy client with 256 KB or 1 MB of room state lost the
+  code every time. The server now does the WebSocket closing handshake. By
+  @sjawhar (#406).
+- **Undo callbacks no longer deadlock.** An `OnStackItemAdded` callback may read
+  or change its `UndoManager` and edit the document (#409).
+- **Checking whether a document already holds an update is cheap.** It no longer
+  builds the update's values: a 63 MiB frame that allocated about 5.8 GiB now
+  allocates almost nothing. A read-only peer could send such a frame.
+- **New: `crdt.HeldStructsDifferV1`.** Two documents that write under one client ID
+  lose the second one's edits without an error. A server can call this after an
+  apply to find out that it happened. It cannot see a clash in content the document
+  has since deleted, so false is not proof that nothing was lost. By @sjawhar (#416).
+
+**Behaviour changes**
+
+- A peer that does not answer a close with a code stays in its room for up to 5 s.
+  Its socket, its `MaxConnections` slot and its `ServeHTTP` call can last about 10 s
+  more. `Shutdown` and a forced `CloseRoom` do not wait for it, unless a hook is
+  blocking its read loop, which they wait for as before. A peer in such a hook stays
+  in its room until the hook returns.
+- `OnStackItemAdded` callbacks can now run at the same time when transactions run
+  concurrently. A callback that changes state of its own needs its own lock.
+
 ## v1.69.1
 
 A room stays editable while many peers join it at once.
