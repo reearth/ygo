@@ -335,3 +335,30 @@ func TestUnit_HeldStructsDifferV1_RandomHonestResendsDoNotDiffer(t *testing.T) {
 		}
 	}
 }
+
+// A document compares what it wrote itself with its own state and with the
+// state a peer echoes, whatever Go type it holds the number in.
+func TestUnit_HeldStructsDifferV1_OwnNumbersDoNotDiffer(t *testing.T) {
+	for _, v := range []any{1 << 40, int64(1 << 31), int64(1<<53 + 1), uint64(1 << 63), float32(0.1), 0.1,
+		map[string]any{"size": 1 << 32, "n": []any{int64(1 << 40)}}} {
+		own := newTestDoc(7)
+		arr, m, txt := own.GetArray("a"), own.GetMap("m"), own.GetText("t")
+		own.Transact(func(txn *Transaction) {
+			arr.Insert(txn, 0, []any{v, "x", v})
+			m.Set(txn, "k", v)
+			txt.InsertEmbed(txn, 0, map[string]any{"v": v}, Attributes{"w": v})
+		})
+		state := EncodeStateAsUpdateV1(own, nil)
+		assert.False(t, differ(t, own, state, 7, 0), "%T %v, its own state", v, v)
+		peer := holding(t, state)
+		assert.False(t, differ(t, peer, state, 7, 0), "%T %v, received", v, v)
+		viaV2 := newTestDoc(98)
+		require.NoError(t, ApplyUpdateV2(viaV2, EncodeStateAsUpdateV2(peer, nil), nil))
+		assert.False(t, differ(t, own, EncodeStateAsUpdateV1(viaV2, nil), 7, 0), "%T %v, echoed", v, v)
+	}
+	a, b := newTestDoc(7), newTestDoc(7)
+	arrA, arrB := a.GetArray("a"), b.GetArray("a")
+	a.Transact(func(txn *Transaction) { arrA.Insert(txn, 0, []any{1 << 40}) })
+	b.Transact(func(txn *Transaction) { arrB.Insert(txn, 0, []any{1 << 41}) })
+	assert.True(t, differ(t, a, EncodeStateAsUpdateV1(b, nil), 7, 0), "another number")
+}

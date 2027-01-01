@@ -194,3 +194,33 @@ func TestInteg_CloseHandshake_TLS(t *testing.T) {
 	require.ErrorIs(t, err, io.EOF)
 	require.EqualValues(t, 1, refusals.Load())
 }
+
+// A peer whose read loop is blocked in a hook is still closed.
+func TestInteg_CloseHandshake_ABlockedHookDoesNotKeepTheSocketOpen(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	srv := ygws.NewServer()
+	srv.OnPeerUpdate = func(ygws.PeerUpdateInfo, func() error) error {
+		close(entered)
+		<-release
+		return nil
+	}
+	cancels := make(chan context.CancelCauseFunc, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancelCause(r.Context())
+		defer cancel(nil)
+		cancels <- cancel
+		srv.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	t.Cleanup(ts.Close)
+	t.Cleanup(func() { shutdownServer(srv) })
+	t.Cleanup(func() { close(release) })
+
+	conn := dial(t, ts, "room")
+	doc := crdt.New(crdt.WithClientID(2))
+	sendSync(t, conn, ygsync.EncodeUpdate(textUpdate(doc, "x")))
+	<-entered
+	(<-cancels)(closeCodeCause{code: refusalCode, reason: refusalReason})
+	readClose(t, conn)
+	requireServerCloses(t, conn)
+}

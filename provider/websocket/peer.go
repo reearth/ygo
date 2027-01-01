@@ -564,10 +564,6 @@ func (p *peer) writeClose(code int, reason string, timeout time.Duration) bool {
 	}
 	p.closeHeldLocked()
 	p.wmu.Unlock()
-	// A closing peer gets no answer, and MaxAckDelay must not cut the handshake.
-	p.ackMu.Lock()
-	p.dropAcksLocked()
-	p.ackMu.Unlock()
 	if p.cancelCtx != nil {
 		p.cancelCtx()
 	}
@@ -577,6 +573,11 @@ func (p *peer) writeClose(code int, reason string, timeout time.Duration) bool {
 		return false
 	}
 	p.closeSent.Store(true)
+	// A closing peer gets no answer, and MaxAckDelay must not cut the handshake.
+	// After the frame, since an ack check can hold ackMu as long as a transaction.
+	p.ackMu.Lock()
+	p.dropAcksLocked()
+	p.ackMu.Unlock()
 	return true
 }
 
@@ -601,16 +602,21 @@ func (p *peer) setReadDeadline(t time.Time) error {
 }
 
 // closeWith closes the peer with a code from any goroutine but its read loop,
-// and waits until the read loop ends, which the closing handshake bounds. A peer
-// that cannot take the frame within closeFrameTimeout is closed without it.
+// and waits until the read loop ends. A peer that cannot take the frame within
+// closeFrameTimeout is closed without it, and one whose read loop outlasts the
+// handshake, blocked in a hook, is closed then.
 func (p *peer) closeWith(code int, reason string) {
 	if !p.writeClose(code, reason, closeFrameTimeout) || p.startCloseWait() != nil {
 		p.closeConn()
 		return
 	}
+	stuck := time.NewTimer(closeHandshakeTimeout + closeFrameTimeout)
+	defer stuck.Stop()
 	select {
 	case <-p.done:
 	case <-p.server.shutdownCh:
+		p.closeConn()
+	case <-stuck.C:
 		p.closeConn()
 	}
 }

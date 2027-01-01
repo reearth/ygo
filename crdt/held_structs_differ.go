@@ -156,12 +156,14 @@ func contentDiffers(u, h *Item, ui, hi, n uint64, units *unitReaders) bool {
 		}
 		return false
 	case *ContentAny:
-		return valuesDiffer(x.Vals, hc.(*ContentAny).Vals, ui, hi, n, func(enc *encoding.Encoder, v any) { enc.WriteAny(v) })
+		y := hc.(*ContentAny)
+		return !sameEncoding(NewContentAny(x.Vals[ui:ui+n]...), NewContentAny(y.Vals[hi:hi+n]...))
 	case *ContentJSON:
-		return valuesDiffer(x.Vals, hc.(*ContentJSON).Vals, ui, hi, n, func(enc *encoding.Encoder, v any) { enc.WriteVarString(fmtValToJSON(v)) })
+		y := hc.(*ContentJSON)
+		return !sameEncoding(NewContentJSON(x.Vals[ui:ui+n]...), NewContentJSON(y.Vals[hi:hi+n]...))
 	default:
 		// Every other content is one unit long.
-		return !bytes.Equal(encodedContent(uc), encodedContent(hc))
+		return !sameEncoding(uc, hc)
 	}
 }
 
@@ -174,20 +176,27 @@ func sameUnit(a, b uint16) bool {
 		b == utf8.RuneError && utf16.IsSurrogate(rune(a))
 }
 
-// valuesDiffer is whether n values of us from ui and of hs from hi encode
-// differently.
-func valuesDiffer(us, hs []any, ui, hi, n uint64, write func(*encoding.Encoder, any)) bool {
-	if ui+n > uint64(len(us)) || hi+n > uint64(len(hs)) {
+// sameEncoding is whether a and b, contents of one kind, encode alike, at once
+// or after a decode: a number its own document still holds as a Go integer can
+// be written in another form than one that was received.
+func sameEncoding(a, b Content) bool {
+	x, y := encodedContent(a), encodedContent(b)
+	if bytes.Equal(x, y) {
 		return true
 	}
-	for k := range n {
-		a := encoding.EncodeBytes(func(enc *encoding.Encoder) { write(enc, us[ui+k]) })
-		b := encoding.EncodeBytes(func(enc *encoding.Encoder) { write(enc, hs[hi+k]) })
-		if !bytes.Equal(a, b) {
-			return true
-		}
+	tag := contentTagOf(a)
+	x, errX := reencoded(tag, x)
+	y, errY := reencoded(tag, y)
+	return errX == nil && errY == nil && bytes.Equal(x, y)
+}
+
+// reencoded is encoded, a content of kind tag, decoded and encoded again.
+func reencoded(tag byte, encoded []byte) ([]byte, error) {
+	c, err := decodeContent(encoding.NewDecoder(encoded), newScratchDoc(), tag)
+	if err != nil {
+		return nil, err
 	}
-	return false
+	return encodedContent(c), nil
 }
 
 // encodedContent is c as an item's V1 encoding writes it.

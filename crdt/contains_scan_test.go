@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"bytes"
+	"encoding/hex"
 	"maps"
 	"math/rand"
 	"testing"
@@ -106,4 +107,14 @@ func TestUnit_DocContainsUpdateV1_BuildsNoValues(t *testing.T) {
 		require.True(t, held)
 	})
 	require.Less(t, allocs, 50.0)
+}
+
+// A move whose target clock passes 2^53-1 is refused, as the decoder does.
+func TestUnit_ScanStructEndsV1_RefusesAMoveTargetPastTheClockBound(t *testing.T) {
+	u, err := hex.DecodeString("010102000b0002020280808080808080400200")
+	require.NoError(t, err)
+	_, _, err = decodeStructsV1(newScratchDoc(), u)
+	require.ErrorIs(t, err, ErrInvalidUpdate)
+	_, err = DocContainsUpdateV1(New(), u)
+	require.ErrorIs(t, err, ErrInvalidUpdate)
 }
