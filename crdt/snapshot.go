@@ -80,10 +80,10 @@ func DecodeSnapshot(data []byte) (*Snapshot, error) {
 	// Each entry requires at least 2 bytes (client varuint + clock varuint).
 	// Guard against a crafted count that would force a huge map allocation
 	// before the (then-failing) reads — same protection as DecodeStateVectorV1.
-	if n > uint64(dec.Remaining()/2) || n > maxV2Items {
+	if n > uint64(dec.Remaining()/2) {
 		return nil, ErrInvalidUpdate
 	}
-	sv := make(StateVector, n)
+	sv := make(StateVector, min(n, minItemLimit))
 	for i := uint64(0); i < n; i++ {
 		client, err := dec.ReadVarUint()
 		if err != nil {

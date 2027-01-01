@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.71.1] — 2027-01-01
+
+### Fixed
+
+- **`crdt`: a document of more than 1,048,576 structs can be loaded.** Every
+  decoder refused an update past that count as `ErrInvalidUpdate`, so a large
+  document's own state could not be applied, merged, converted or diffed: a
+  room could not reload it and `provider/client` and the mobile client could not
+  join. An update may now hold as many structs as it has bytes, and 1,048,576
+  whatever its size. The same bound replaces the fixed one on delete ranges and
+  on the values of one array insert, which V2 refused past 1,048,576 (#471).
+- **`crdt`: a state vector or snapshot of more than 1,048,576 clients decodes.**
+- **`crdt`: `CloneDoc` has no struct limit**, since it reads only what it wrote.
+
+### Known limits
+
+- V2 run-length encoding can fit more than 1,048,576 structs in fewer bytes than
+  that, for example two map keys set in turn or many scattered deletions. Such a
+  V2 update is still refused, as its size cannot tell it from a hostile one. The
+  V1 encoding of the same document applies.
+
+### Security
+
+- One V1 message can now make the decoder allocate about 80 times its size while
+  it applies, where the fixed cap stopped it near 160 MiB. Lower
+  `Server.MaxMessageBytes` and `Server.MaxUpdateBytes` (64 MiB by default) if
+  untrusted peers can connect and your documents are small.
+
 ## [1.70.1] — 2027-01-01
 
 ### Fixed

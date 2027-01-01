@@ -210,16 +210,17 @@ func TestUnit_CloneDoc_RetriesWhatAScanBoundHeldBack(t *testing.T) {
 	assert.Equal(t, 16, src.PendingStats().Items)
 }
 
-func TestUnit_CloneDoc_FailsPastTheStructLimit(t *testing.T) {
+func TestUnit_CloneDoc_CarriesMoreStructsThanASmallUpdateMay(t *testing.T) {
 	src := New(WithClientID(1), WithGC(false))
-	structs := make([]*Item, maxV2Items+1)
+	structs := make([]*Item, minItemLimit+1)
 	for i := range structs {
 		structs[i] = &Item{ID: ID{Client: 1, Clock: uint64(i)}, Content: NewContentDeleted(1), Deleted: true}
 	}
 	src.store.clients[1] = structs
-	clone, err := CloneDoc(src)
-	require.ErrorIs(t, err, ErrInvalidUpdate)
-	assert.Nil(t, clone)
+	// Equal structs compress to an update no peer may send.
+	require.ErrorIs(t, ApplyUpdateV2(New(), EncodeStateAsUpdateV2(src, nil), nil), ErrInvalidUpdate)
+	clone := mustClone(t, src)
+	assert.Equal(t, src.StateVector(), clone.StateVector())
 }
 
 func TestUnit_CloneDoc_ItsCapRefusesOnlyWhatComesLater(t *testing.T) {

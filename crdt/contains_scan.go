@@ -5,11 +5,12 @@ package crdt
 // clock after its last struct that is not a skip.
 func scanStructEndsV1(update []byte) (ends StateVector, ds DeleteSet, err error) {
 	s := newPendingScanner(update, false)
+	limit := s.limit()
 	clients := s.uint()
 	if s.err != nil {
 		return nil, DeleteSet{}, wrapUpdateErr(s.err)
 	}
-	if clients > maxV2Items {
+	if clients > limit {
 		return nil, DeleteSet{}, ErrInvalidUpdate
 	}
 	ends = make(StateVector)
@@ -19,7 +20,7 @@ func scanStructEndsV1(update []byte) (ends StateVector, ds DeleteSet, err error)
 		if s.err != nil {
 			return nil, DeleteSet{}, wrapUpdateErr(s.err)
 		}
-		if total += n; total > maxV2Items {
+		if total += n; total > limit {
 			return nil, DeleteSet{}, ErrInvalidUpdate
 		}
 		start, err := readID(s.rest)

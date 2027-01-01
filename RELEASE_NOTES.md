@@ -1,3 +1,21 @@
+## v1.71.1
+
+**Documents of more than 1,048,576 structs load again.** ygo could build such a
+document but refused its state as an invalid update, so a room could not reload
+it and a Go or mobile client could not join. The limit now follows the update's
+size: as many structs as it has bytes, and never fewer than 1,048,576. No API
+changed.
+
+- **Peers on an older ygo still refuse such a state.** Upgrade the clients that
+  join large rooms as well as the server.
+- **Check your message limit.** One hostile V1 message can now allocate about 80
+  times its size while it applies. With the default 64 MiB
+  `Server.MaxMessageBytes` that is about 5 GiB. Lower it, and
+  `Server.MaxUpdateBytes`, if untrusted peers can connect and your documents are
+  small.
+- **V2 keeps a gap.** A V2 update that packs more than 1,048,576 structs into
+  fewer bytes than that is still refused. Store such a document as V1.
+
 ## v1.70.1
 
 Three fixes for edits that never reached some clients.

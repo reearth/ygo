@@ -23,15 +23,16 @@ import (
 // per-struct decode; it is never mutated structurally.
 func decodeStructsV1(scratch *Doc, update []byte) (map[ClientID][]*Item, DeleteSet, error) {
 	dec := encoding.NewDecoder(update)
+	limit := itemLimit(len(update))
 	numClients, err := dec.ReadVarUint()
 	if err != nil {
 		return nil, DeleteSet{}, wrapUpdateErr(err)
 	}
-	if numClients > maxV2Items {
+	if numClients > limit {
 		return nil, DeleteSet{}, ErrInvalidUpdate
 	}
 	// Don't pre-size by numClients: it's attacker-controlled (a tiny update can
-	// claim up to maxV2Items clients), so a size hint would amplify allocation.
+	// claim up to minItemLimit clients), so a size hint would amplify allocation.
 	// The map grows as real groups are read.
 	out := make(map[ClientID][]*Item)
 	total := uint64(0)
@@ -41,7 +42,7 @@ func decodeStructsV1(scratch *Doc, update []byte) (map[ClientID][]*Item, DeleteS
 			return nil, DeleteSet{}, wrapUpdateErr(err)
 		}
 		total += numStructs
-		if total > maxV2Items {
+		if total > limit {
 			return nil, DeleteSet{}, ErrInvalidUpdate
 		}
 		start, err := readID(dec)
