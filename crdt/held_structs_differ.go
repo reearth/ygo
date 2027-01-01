@@ -159,13 +159,13 @@ func contentDiffers(u, h *Item, ui, hi, n uint64, units *unitReaders) bool {
 		return false
 	case *ContentAny:
 		y := hc.(*ContentAny)
-		return !sameAnys(x.Vals[ui:ui+n], y.Vals[hi:hi+n])
+		return !sameContent(NewContentAny(x.Vals[ui:ui+n]...), NewContentAny(y.Vals[hi:hi+n]...))
 	case *ContentJSON:
 		y := hc.(*ContentJSON)
-		return !sameEncoding(NewContentJSON(x.Vals[ui:ui+n]...), NewContentJSON(y.Vals[hi:hi+n]...))
+		return !sameContent(NewContentJSON(x.Vals[ui:ui+n]...), NewContentJSON(y.Vals[hi:hi+n]...))
 	default:
 		// Every other content is one unit long.
-		return !sameEncoding(uc, hc)
+		return !sameContent(uc, hc)
 	}
 }
 
@@ -178,34 +178,34 @@ func sameUnit(a, b uint16) bool {
 		b == utf8.RuneError && utf16.IsSurrogate(rune(a))
 }
 
-// sameEncoding is whether a and b, contents of one kind, encode alike, at once
-// or after a decode: a number its own document still holds as a Go integer can
-// be written in another form than one that was received.
-func sameEncoding(a, b Content) bool {
+// sameContent is whether a and b, contents of one kind, encode alike or hold the
+// same values once decoded. Numbers are compared by value, since a document can
+// write one it made in another form than a peer that received it does: Yjs sends
+// a whole float back as an integer, and -0 in an embed as 0.
+func sameContent(a, b Content) bool {
 	x, y := encodedContent(a), encodedContent(b)
 	if bytes.Equal(x, y) {
 		return true
 	}
 	tag := contentTagOf(a)
-	x, errX := reencoded(tag, x)
-	y, errY := reencoded(tag, y)
-	return errX == nil && errY == nil && bytes.Equal(x, y)
-}
-
-// sameAnys is whether a and b are equal once encoded and decoded. Numbers are
-// compared by value: Yjs sends a float it received as an integer when it is one.
-func sameAnys(a, b []any) bool {
-	x, y := encodedContent(NewContentAny(a...)), encodedContent(NewContentAny(b...))
-	if bytes.Equal(x, y) {
-		return true
-	}
-	tag := contentTagOf(&ContentAny{})
 	c, errC := decodeContent(encoding.NewDecoder(x), newScratchDoc(), tag)
 	d, errD := decodeContent(encoding.NewDecoder(y), newScratchDoc(), tag)
 	if errC != nil || errD != nil {
 		return false
 	}
-	return slices.EqualFunc(c.(*ContentAny).Vals, d.(*ContentAny).Vals, sameAny)
+	switch c := c.(type) {
+	case *ContentAny:
+		return slices.EqualFunc(c.Vals, d.(*ContentAny).Vals, sameAny)
+	case *ContentJSON:
+		return slices.EqualFunc(c.Vals, d.(*ContentJSON).Vals, sameAny)
+	case *ContentEmbed:
+		return sameAny(c.Val, d.(*ContentEmbed).Val)
+	case *ContentFormat:
+		f := d.(*ContentFormat)
+		return c.Key == f.Key && sameAny(c.Val, f.Val)
+	default:
+		return bytes.Equal(encodedContent(c), encodedContent(d))
+	}
 }
 
 // sameAny compares two decoded values.
@@ -260,15 +260,6 @@ func floatOf(v any) (float64, bool) {
 	default:
 		return 0, false
 	}
-}
-
-// reencoded is encoded, a content of kind tag, decoded and encoded again.
-func reencoded(tag byte, encoded []byte) ([]byte, error) {
-	c, err := decodeContent(encoding.NewDecoder(encoded), newScratchDoc(), tag)
-	if err != nil {
-		return nil, err
-	}
-	return encodedContent(c), nil
 }
 
 // encodedContent is c as an item's V1 encoding writes it.

@@ -410,3 +410,26 @@ func TestUnit_SameAny_ComparesNumbersByValue(t *testing.T) {
 		assert.Equal(t, tc.want, sameAny(tc.b, tc.a), "%T %v, %T %v", tc.b, tc.b, tc.a, tc.a)
 	}
 }
+
+// JSON.stringify writes -0 as 0, so Yjs echoes an embed or a format value of -0
+// as 0.
+func TestUnit_HeldStructsDifferV1_NegativeZeroReturnsFromYjsAsZero(t *testing.T) {
+	own := newTestDoc(7)
+	txt := own.GetText("t")
+	zero := math.Copysign(0, -1)
+	own.Transact(func(txn *Transaction) {
+		txt.InsertEmbed(txn, 0, map[string]any{"v": zero}, Attributes{"w": zero})
+	})
+	room := holding(t, EncodeStateAsUpdateV1(own, nil))
+	// Y.encodeStateAsUpdate after Y.applyUpdate of own's state, yjs 13.
+	echoed, err := hex.DecodeString("010307000601017401770130850700077b2276223a307d8607010177046e756c6c00")
+	require.NoError(t, err)
+	assert.False(t, differ(t, own, echoed, 7, 0))
+	assert.False(t, differ(t, room, echoed, 7, 0))
+
+	other := bytes.Replace(echoed, []byte(`{"v":0}`), []byte(`{"v":1}`), 1)
+	assert.True(t, differ(t, room, other, 7, 0), "another embed")
+	other = bytes.Replace(echoed, []byte("\x01w\x010"), []byte("\x01w\x011"), 1)
+	require.NotEqual(t, echoed, other)
+	assert.True(t, differ(t, room, other, 7, 0), "another format value")
+}

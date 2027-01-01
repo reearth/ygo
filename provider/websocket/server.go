@@ -2737,12 +2737,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}()
 		}
-		p.handleDisconnect(ctx)
-		if p.holdsConnSlot && p.closeSent.Load() && !answered {
-			p.lingerClose()
+		if !p.holdsConnSlot {
+			p.handleDisconnect(ctx)
+			_ = ws.Close() // close errors during teardown are expected; not logged
 			return
 		}
-		_ = ws.Close() // close errors during teardown are expected; not logged
+		// Beside the teardown, whose hooks and final store can block.
+		socketClosed := make(chan struct{})
+		go func() {
+			defer close(socketClosed)
+			<-p.writerDone // it may still be sending the close frame
+			if p.closeSent.Load() && !answered {
+				p.lingerClose()
+				return
+			}
+			_ = ws.Close()
+		}()
+		p.handleDisconnect(ctx)
+		<-socketClosed
 	}()
 
 	// A room whose store failed permanently stays registered until its close

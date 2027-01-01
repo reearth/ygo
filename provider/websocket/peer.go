@@ -655,8 +655,8 @@ func (p *peer) closeWith(code int, reason string) {
 // lingerClose ends the connection of a peer that did not answer a close frame
 // in time, without the reset that would discard what it has yet to read: it
 // shuts the write side, then drops input until the peer closes, writeTimeout
-// passes or the server shuts down. The peer has left its room by then. Over TLS
-// CloseWrite sends only close_notify, which ends the stream for the peer too.
+// passes or the server shuts down. Over TLS CloseWrite sends only close_notify,
+// which ends the stream for the peer too.
 func (p *peer) lingerClose() { linger(p.conn.NetConn(), p.server.shutdownCh) }
 
 func linger(nc net.Conn, shutdown <-chan struct{}) {
