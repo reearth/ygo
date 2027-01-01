@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.70.1] — 2027-01-01
+
+### Fixed
+
+- **`provider/websocket`: servers joined by a relay no longer diverge when one
+  relays what another was waiting for.** A server can hold back (park) its own
+  peer's edit until an earlier one arrives. When that earlier edit came through
+  the relay, the server took the whole commit for an echo and never published the
+  edit it had held, so the other servers went without it, and without everything
+  that depends on it. It now publishes any commit that holds more than the relay
+  delivered. Concurrent edits that overwrite each other, such as `YMap.Set` on one
+  key from several servers, also cause extra publishes, which the others already
+  hold and ignore: up to one per other server for each such edit.
+- **`provider/websocket`: a relayed update larger than `MaxUpdateBytes` now
+  reaches the server's own peers.** The room had already applied it, so the peers
+  stayed behind the room until they synced again.
+- **`provider/websocket`: with `Doc.SetParkedOutOfState(true)`, a peer that joins
+  while the room has parked content now gets that content when it lands.** The
+  state the joiner was sent leaves it out, and only the update that filled the gap
+  was sent on. Every peer, the sender included, now gets the commit itself.
+
+Thanks to @sjawhar, whose #417 led to the first two.
+
 ## [1.70.0] — 2027-01-01
 
 ### Added

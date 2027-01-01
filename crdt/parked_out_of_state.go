@@ -9,7 +9,10 @@ package crdt
 // can still apply it.
 //
 // What is parked is kept: a later apply that fills its gap still drains it,
-// and the commit that integrates it carries it in its update. PendingStats
+// and the commit that integrates it carries it in its update. Whoever answers a
+// reader with the state must send it that commit too, not only the update that
+// filled the gap; provider/websocket does, for its peers' and its relay's
+// updates. PendingStats
 // still counts it. A state saved under this setting does not carry it, so a
 // copy loaded from that state does not hold it.
 //

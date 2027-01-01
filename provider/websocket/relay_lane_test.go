@@ -81,7 +81,7 @@ func syncUpdate(t *testing.T, s string) []byte {
 // the room to already exist (it looks the room up and returns
 // ErrRoomNotFound otherwise) and, more importantly, (2) never touches the
 // room's own doc — it only fans already-applied bytes out to already
-// -connected peers (see inject.go's broadcastUpdate). It therefore never
+// -connected peers (see inject.go). It therefore never
 // fires doc.OnUpdate and cannot reach registerRelayObservers' relay
 // subscription at all, no matter how the outbound path is implemented.
 //

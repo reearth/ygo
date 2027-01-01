@@ -5,6 +5,7 @@
 package websocket
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -699,7 +700,12 @@ func (s *Server) registerRelayObservers(r *room, name string, st *relayState) {
 
 	unsubDoc := r.doc.OnUpdate(func(update []byte, origin any) {
 		if origin == sentinel {
-			return // echo guard: this change arrived via the relay
+			if r.onlyRelayed(update, origin) {
+				return // echo guard: this change arrived via the relay
+			}
+			// The commit also landed content parked here, which the other nodes
+			// may lack. A node that holds it commits nothing, so no echo loops.
+			origin = nil
 		}
 		// Copy the update: the slice handed to OnUpdate observers may alias
 		// internal buffers, and the observer must not block — it enqueues onto
@@ -1038,8 +1044,9 @@ func (s *Server) teardownRelayRoom(r *room, name string) {
 
 // Inject applies a remote change delivered by the relay. It satisfies
 // cluster.Sink. KindSync updates are applied to the room's doc with the relay
-// sentinel origin (so the local doc.OnUpdate observer does NOT re-publish them)
-// and rebroadcast to local peers via BroadcastUpdate, unless the room already
+// sentinel origin (so the local doc.OnUpdate observer does NOT re-publish them,
+// unless they land content parked here, which the other nodes may lack)
+// and sent to local peers, whatever their size, unless the room already
 // held all of the update; one that fails partway fans out only what it left in
 // the room (crdt.ApplyUpdateV1Landed). KindAwareness updates are merged into the room's
 // awareness with the sentinel origin; the awareness fan-out to peers is driven
@@ -1089,12 +1096,10 @@ func (s *Server) Inject(ctx context.Context, in cluster.Inbound) error {
 		if held {
 			return nil
 		}
-		// Rebroadcast to locally-connected peers. broadcastUpdate re-validates
-		// and frames; it does not re-apply to the doc (already applied above).
-		// fireHook=false: OnInject governs LOCALLY-originated writes; firing it
-		// here could veto the fan-out after the doc was already mutated above,
-		// silently diverging this node from the cluster (FIX H).
-		return s.broadcastUpdate(ctx, in.Room, in.Data, false)
+		// Not BroadcastUpdate: the room already holds the update, so neither
+		// OnInject, MaxUpdateBytes nor a cancelled ctx may keep it from the peers.
+		rm.writeUpdate(in.Data)
+		return ctx.Err()
 
 	case cluster.KindAwareness:
 		rm, _, err := s.getOrCreateRoom(ctx, in.Room)
@@ -1138,66 +1143,93 @@ func (s *Server) broadcastAwarenessToPeers(rm *room, awBytes []byte) {
 	}
 }
 
-// relayedApply is what a relayed apply in progress delivered, under the origin
-// its commits carry. Published for the length of the apply and read only on the
-// goroutine that published it: crdt.IDSet is not goroutine-safe.
-type relayedApply struct {
-	origin  any
-	inserts *crdt.IDSet
-	deletes *crdt.IDSet
+// delivery is an update being applied to a room and the origin its commits
+// carry.
+type delivery struct {
+	origin any
+	update []byte
+
+	once             sync.Once
+	inserts, deletes *crdt.IDSet
+}
+
+// holds reports whether a commit, the update an OnUpdate observer was handed
+// with its origin, holds nothing but what d delivered. It can hold more:
+// content parked in the room, such as a peer's update that waited for what d
+// supplies, integrates in d's commit. Content IDs that do not decode, in either
+// update, are not held.
+func (d *delivery) holds(update []byte, origin any) bool {
+	if d == nil || origin != d.origin {
+		return false
+	}
+	// The usual case, and the cheap one.
+	if bytes.Equal(update, d.update) {
+		return true
+	}
+	ids, err := crdt.ContentIDsFromUpdateV1(update)
+	if err != nil {
+		return false
+	}
+	d.once.Do(func() {
+		if delivered, err := crdt.ContentIDsFromUpdateV1(d.update); err == nil {
+			// Clients sorts and merges each set in place, so doing it here
+			// leaves the sets read-only.
+			delivered.Inserts.Clients()
+			delivered.Deletes.Clients()
+			d.inserts, d.deletes = delivered.Inserts, delivered.Deletes
+		}
+	})
+	return idSetWithin(ids.Inserts, d.inserts) && idSetWithin(ids.Deletes, d.deletes)
 }
 
 // applyRelayed applies an update the relay delivered, with the relay's origin,
-// returning what landed when it fails partway.
-// Under Server.PersistLocalOnly it first records what the update delivers, for
-// onlyRelayed. An update whose content IDs do not decode is recorded as
-// nothing, so its commit is stored, as is one applied without a relay sentinel
-// to tell its commits apart.
+// returning what landed when it fails partway. It records the update for
+// onlyRelayed, unless there is no relay sentinel to tell its commits apart.
 //
 // Nothing is locked across the apply: the apply runs the room's observers, and
 // one of those can reach Inject for this room again, which a lock held here
 // would deadlock. A concurrent or nested apply may therefore replace the
 // record; onlyRelayed says why that is safe.
 func (r *room) applyRelayed(data []byte) (landed []byte, held bool, err error) {
-	origin := roomRelaySentinel(r)
-	if r.persistLocalOnly && origin != nil {
-		if ids, idErr := crdt.ContentIDsFromUpdateV1(data); idErr == nil {
-			// Clients sorts and merges each set in place, so doing it here
-			// leaves the published record read-only.
-			ids.Inserts.Clients()
-			ids.Deletes.Clients()
-			rec := &relayedApply{origin: origin, inserts: ids.Inserts, deletes: ids.Deletes}
-			r.relayed.Store(rec)
-			// Clear only our own record: an apply that replaced it clears its
-			// own, and nothing may outlive the apply that published it.
-			defer r.relayed.CompareAndSwap(rec, nil)
-		}
+	rec := &delivery{origin: roomRelaySentinel(r), update: data}
+	if rec.origin != nil {
+		r.relayed.Store(rec)
+		// Clear only our own record: an apply that replaced it clears its
+		// own, and nothing may outlive the apply that published it.
+		defer r.relayed.CompareAndSwap(rec, nil)
 	}
-	return crdt.ApplyUpdateV1Held(r.doc, data, origin)
+	defer r.sendDrained(rec)()
+	return crdt.ApplyUpdateV1Held(r.doc, data, rec.origin)
 }
 
-// onlyRelayed reports whether a commit, the update the persistence observer
-// was handed with its origin, holds nothing but what a relayed apply in
-// progress delivered. Such content was stored by the server it arrived on. A
-// relayed commit can hold more: content this server parked, such as a peer's
-// update that waited for what the relayed one supplied, integrates in it, and
-// only this server holds that.
+// onlyRelayed reports whether a commit holds nothing but what a relayed apply
+// in progress delivered. Such content was published, and stored, by the server
+// it arrived on; the rest may be held by this server alone.
 //
 // Which in-flight record the commit matches does not matter. Containment is
 // itself the proof: the content is in an update the relay carried, so a server
-// published it, and a server stores every commit it publishes.
+// published it, and a server stores every commit it publishes, which it decides
+// before publishing: loadRoom registers the persistence observer first. A commit whose
+// record was replaced and cleared is published and stored once more, which the
+// other servers, already holding it, do not repeat.
 func (r *room) onlyRelayed(update []byte, origin any) bool {
-	// By identity, as the echo guard compares: a sentinel from an attach that
-	// has since been replaced is not the one this apply stamped.
-	delivered := r.relayed.Load()
-	if delivered == nil || origin != delivered.origin {
-		return false
+	return r.relayed.Load().holds(update, origin)
+}
+
+// sendDrained, for a room that leaves its parked content out of its state
+// (crdt.Doc.SetParkedOutOfState), sends every peer each commit of the apply of
+// d that lands more than d delivered, until the returned function is called. A
+// peer that joined while that content was parked was never sent it. The sender
+// of d may be such a peer, so it gets the commit too.
+func (r *room) sendDrained(d *delivery) (stop func()) {
+	if !r.doc.ParkedOutOfState() {
+		return func() {}
 	}
-	ids, err := crdt.ContentIDsFromUpdateV1(update)
-	if err != nil {
-		return false
-	}
-	return idSetWithin(ids.Inserts, delivered.inserts) && idSetWithin(ids.Deletes, delivered.deletes)
+	return r.doc.OnUpdate(func(update []byte, origin any) {
+		if origin == d.origin && !d.holds(update, origin) {
+			r.writeUpdate(update)
+		}
+	})
 }
 
 // idSetWithin reports whether every ID in a is also in b. A nil set is empty.

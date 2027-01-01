@@ -1,3 +1,32 @@
+## v1.70.1
+
+Three fixes for edits that never reached some clients.
+
+**Who is affected:**
+
+- **Servers joined by a relay** (`AttachRelay`), when updates of one client reach
+  the cluster through two servers out of order, as after a client reconnects to
+  another server. Server A held back the later edit until the earlier one came
+  through the relay, then applied both but published neither. Clients on the other
+  servers never saw the later edit, nor anything typed after it, until the room
+  was reloaded from a shared store.
+- **Rooms that use `Doc.SetParkedOutOfState(true)`**, when a client joins while
+  the room holds an edit back. The client got the earlier edit when it arrived but
+  not the one that had waited for it.
+- **Servers joined by a relay that set `MaxUpdateBytes`**: a relayed update over
+  the limit was applied to the room but not sent to its clients. It now is.
+
+There is no new API or setting, and the wire format is the same. Deploy the fix to
+every server of a cluster: the server that held the edit back is the one that has
+to publish it. A room that already diverged is not repaired by the upgrade alone;
+it is once its clients reconnect and send what the server lacks.
+
+Expect more relay messages when servers write the same map key at the same moment:
+each server now also publishes the deletes it makes, which the others already hold.
+In a worst-case test, where every server set one key at once, 3 servers made about
+2.4 times as many publishes as edits, and 5 servers 2.6 times. Ordinary edits cost
+what they did.
+
 ## v1.70.0
 
 **Who should upgrade:** servers that close peers with a code, and anyone who uses
