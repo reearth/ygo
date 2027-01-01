@@ -118,8 +118,8 @@ type UndoManager struct {
 	captures uint64
 
 	// stackMu, taken after mu with nothing locked under it, guards the stacks
-	// and their items' deletions for deletedByStacks: that runs under the doc
-	// lock, which callbacks holding mu may take.
+	// and their items' deletions for deletedByStacks, which runs under the doc
+	// lock.
 	stackMu sync.Mutex
 	// snaps holds the pops whose stack item is being applied; guarded by
 	// stackMu.
@@ -171,6 +171,10 @@ func NewUndoManager(doc *Doc, scope []SharedType, opts ...UndoManagerOption) *Un
 // pushed onto the undo stack (isRedo=false) or the redo stack (isRedo=true).
 // Use this to attach cursor metadata (e.g. selection before/after) to each
 // stack item via item.Meta.
+//
+// fn runs with no UndoManager lock held, so it may call back into the manager
+// or edit the document. Callbacks from concurrent transactions may overlap, so
+// fn must synchronise any state of its own.
 func (u *UndoManager) OnStackItemAdded(fn func(*StackItem, bool)) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -280,8 +284,9 @@ func (u *UndoManager) pop(redo bool) bool {
 			u.redoStack = append(u.redoStack, inverse)
 		}
 		u.stackMu.Unlock()
-		u.fireOnStackItemAdded(inverse, !redo)
+		fns := u.onStackItemAdded
 		u.mu.Unlock()
+		fireStackItemAdded(fns, inverse, !redo)
 		return true
 	}
 }
@@ -357,7 +362,6 @@ func (u *UndoManager) captureTransaction(txn *Transaction) {
 	}
 
 	u.mu.Lock()
-	defer u.mu.Unlock()
 
 	now := time.Now()
 	merge := len(u.undoStack) > 0 && !u.lastTxnTime.IsZero() && now.Sub(u.lastTxnTime) <= u.captureTimeout
@@ -377,11 +381,14 @@ func (u *UndoManager) captureTransaction(txn *Transaction) {
 	clear(u.redoStack)
 	u.redoStack = u.redoStack[:0]
 	u.stackMu.Unlock()
-	if !merge {
-		u.fireOnStackItemAdded(item, false)
-	}
 	u.lastTxnTime = now
 	u.captures++
+	fns := u.onStackItemAdded
+	u.mu.Unlock()
+	// As in Yjs, the stacks are settled before the event fires.
+	if !merge {
+		fireStackItemAdded(fns, item, false)
+	}
 }
 
 // applyStackItem executes the inverse of item as a new local transaction and
@@ -989,10 +996,11 @@ func cloneDeleteSet(ds DeleteSet) DeleteSet {
 	return out
 }
 
-// fireOnStackItemAdded calls all registered OnStackItemAdded callbacks.
-// Must be called with u.mu held.
-func (u *UndoManager) fireOnStackItemAdded(item *StackItem, redo bool) {
-	for _, fn := range u.onStackItemAdded {
+// fireStackItemAdded calls fns, which the caller read under u.mu and must
+// invoke with the lock released: a callback may use the manager that fired it
+// or edit its document, and u.mu is not reentrant.
+func fireStackItemAdded(fns []func(*StackItem, bool), item *StackItem, redo bool) {
+	for _, fn := range fns {
 		fn(item, redo)
 	}
 }
