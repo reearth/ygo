@@ -681,12 +681,13 @@ type room struct {
 	answers   stateAnswers
 
 	// persistLocalOnly is Server.PersistLocalOnly as it stood when the room
-	// loaded, set before ready closes. Under it, Inject puts what a relayed
-	// update delivers in relayed for the length of its apply, so the
-	// persistence observer can tell a commit made only of relayed content (not
-	// stored) from one that also integrated content this server alone holds.
+	// loaded, set before ready closes.
 	persistLocalOnly bool
-	relayed          atomic.Pointer[relayedApply]
+	// relayed is the relayed update being applied, if any, so the relay and
+	// persistence observers can tell a commit made only of relayed content
+	// (neither published nor, under persistLocalOnly, stored) from one that
+	// also integrated content this server alone holds.
+	relayed atomic.Pointer[delivery]
 
 	// ready is closed exactly once, by the goroutine that created the room, when
 	// the off-lock load (LoadDoc + decode + OnLoadDocument) has finished — whether
@@ -1375,8 +1376,8 @@ type Server struct {
 	//
 	// A relayed apply that also integrates content only this server holds, such
 	// as a peer's update parked until the relayed one supplied what it depends
-	// on, is still stored, so an edit is stored once in the common case rather
-	// than once always. Leave it false when each server has a store of its own,
+	// on, is still stored (and published), so an edit is stored once in the
+	// common case rather than once always. Leave it false when each server has a store of its own,
 	// since that store needs every edit. Every relay-attached server sharing
 	// the store needs persistence configured: one without it stores nothing
 	// itself, and its peers no longer store what it publishes.
@@ -1398,9 +1399,9 @@ type Server struct {
 	// for failed writes.
 	//
 	// Telling a relayed commit from one that drained local content costs a
-	// decode of the relayed update and one of the commit. Read when a room
-	// loads; ignored without persistence or a relay, and under StoredAck, whose
-	// answers may rest only on what this server stored itself.
+	// decode of both, skipped when their bytes are the same, as an ordinary
+	// edit's are. Read when a room loads; ignored without persistence or a relay, and under
+	// StoredAck, whose answers may rest only on what this server stored itself.
 	PersistLocalOnly bool
 
 	// CompactEvery, when > 0, asks a CompactableAdapter to Compact a room after
@@ -2446,6 +2447,7 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 		}
 		s.startPersistenceWorker(r, name)
 	}
+	// Registered after the persistence observer, which onlyRelayed relies on.
 	// Wire relay observers (doc.OnUpdate + awareness.OnUpdate) so local changes
 	// are published to other nodes. Registered AFTER the bootstrap decode (so the
 	// loaded state is not re-relayed) but BEFORE close(ready) — since no consumer

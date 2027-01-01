@@ -115,17 +115,13 @@ func TestIDSetWithinMatchesMembership(t *testing.T) {
 func TestOnlyRelayedStoresWhatItCannotVouchFor(t *testing.T) {
 	origin := &relayOriginSentinel{}
 	update := textUpdate(t, "hello")
-	ids, err := crdt.ContentIDsFromUpdateV1(update)
-	if err != nil {
-		t.Fatalf("ContentIDsFromUpdateV1: %v", err)
-	}
 
 	r := &room{}
 	if r.onlyRelayed(update, origin) {
 		t.Fatal("no apply in progress: the commit must be stored")
 	}
 
-	r.relayed.Store(&relayedApply{origin: origin, inserts: ids.Inserts, deletes: ids.Deletes})
+	r.relayed.Store(&delivery{origin: origin, update: update})
 	if !r.onlyRelayed(update, origin) {
 		t.Fatal("the apply delivered exactly this commit: it must be skipped")
 	}
@@ -141,9 +137,8 @@ func TestOnlyRelayedStoresWhatItCannotVouchFor(t *testing.T) {
 	}
 }
 
-// applyRelayed publishes no record for an update it cannot decode, so the
-// commits of that apply are stored.
-func TestApplyRelayedPublishesNoRecordForUndecodableUpdate(t *testing.T) {
+// No record outlives its apply, a failed one included.
+func TestApplyRelayedClearsItsRecord(t *testing.T) {
 	r := &room{doc: crdt.New(), persistLocalOnly: true, relayState: &relayState{sentinel: &relayOriginSentinel{}}}
 	if _, _, err := r.applyRelayed([]byte{0xff, 0xff, 0xff, 0xff}); err == nil {
 		t.Fatal("want an apply error for an undecodable update")

@@ -334,6 +334,7 @@ func (p *peer) applyToRoom(update []byte) (crdt.AppliedUpdate, error) {
 		rm.applying--
 		rm.mu.Unlock()
 	}()
+	defer rm.sendDrained(&delivery{origin: p, update: update})()
 	opts := crdt.ApplyOptions{MaxIntegrateScan: p.server.MaxIntegrateScan}
 	var res crdt.AppliedUpdate
 	var err error

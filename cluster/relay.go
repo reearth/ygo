@@ -12,7 +12,9 @@
 // observer publishes the same change back → A injects → …), inbound updates are
 // applied to the local CRDT doc / awareness with a sentinel origin value. The
 // per-room observers that drive Publish compare the update's origin against that
-// sentinel by pointer identity and drop matches. This mirrors how
+// sentinel by pointer identity and drop matches, except a document commit that
+// also holds content the relay did not deliver, such as a local peer's update
+// that was waiting for it, which goes out with a nil origin. This mirrors how
 // websocket.Server.Apply tags its own writes (see provider/websocket/inject.go).
 // The sentinel never crosses the wire — Outbound.Origin is observer-local
 // metadata only.

@@ -119,7 +119,7 @@ http.Handle("/yjs/{room}", srv)
 When a remote change arrives, the relay calls `srv.Inject(ctx, Inbound)`:
 
 - `KindSync` → applied to the room's doc with the relay sentinel origin, then
-  rebroadcast to local peers via `BroadcastUpdate`, unless the room already
+  sent to local peers, past `MaxUpdateBytes` too, unless the room already
   held all of the update (an update the room parks still goes out). An update
   that fails partway rebroadcasts only what it left in the room, the structs
   that integrated and those that parked, and `Inject` returns the apply's error.
@@ -234,8 +234,17 @@ ygo breaks this with an **origin sentinel**, the same pointer-identity trick
    `Publish` compare the change's origin against the sentinel **by pointer
    identity** and **drop matches** — a relay-injected change is never
    re-published.
+4. A document commit can hold more than the relay delivered: an edit from one of
+   this node's own peers may have been waiting for it (parked), and the other
+   nodes may lack that edit. Such a commit is published, with a nil origin. So is one
+   that made a delete of its own, as when two concurrent `YMap.Set` calls meet.
 
-So a change crosses the cluster exactly once. Re-injection of a node's own
+A node publishes such a commit only when it lands something new to it, and a node
+that already holds the content commits nothing, so no loop forms. Some of these
+publishes are redundant: if the relay itself delivers out of order, every node
+that parked the later edits publishes them when the gap fills, and when many
+nodes set one map key at the same moment, each publishes the deletes it made.
+Re-injection of a node's own
 change (if a relay happens to echo it back) is harmless: CRDT updates are
 idempotent/commutative, and because it now carries the sentinel origin it is not
 re-published. The sentinel is process-local and **never crosses the wire** —

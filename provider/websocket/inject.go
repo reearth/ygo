@@ -169,6 +169,10 @@ func (s *Server) effectiveMaxUpdateBytes() int {
 // peers joining after the broadcast receive the server's stale state
 // via sync step 2.
 //
+// On a room with crdt.Doc.SetParkedOutOfState, broadcast what the room's
+// OnUpdate reports for that apply instead of the applied update: it also holds
+// any parked content the apply landed, which peers may lack.
+//
 // The update is checked first by decoding it into a scratch document; bytes
 // that do not decode return ErrInvalidUpdate. The check does not apply
 // MaxPendingItems: decoded without the room's state, an incremental update
@@ -182,18 +186,6 @@ func (s *Server) effectiveMaxUpdateBytes() int {
 //
 // The context bounds the wait for a room that is still loading.
 func (s *Server) BroadcastUpdate(ctx context.Context, room string, update []byte) error {
-	return s.broadcastUpdate(ctx, room, update, true)
-}
-
-// broadcastUpdate is the implementation behind BroadcastUpdate. fireHook
-// controls whether the OnInject policy hook runs: public BroadcastUpdate (and
-// thus all existing callers) passes true, preserving the documented behaviour.
-// The relay Inject path passes false: an inbound relay update has already been
-// applied to the local doc, so letting OnInject veto the fan-out would mutate
-// this node's doc while peers never receive it — silently diverging this node
-// from the cluster (FIX H). OnInject is for LOCALLY-originated server writes
-// (rate limits / content policy), not for replaying remote cluster traffic.
-func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte, fireHook bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -212,12 +204,12 @@ func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte
 	// malformed, peers would reject them anyway; catching at the
 	// server boundary surfaces caller bugs eagerly. This is the bundled
 	// stores' check, with no pending cap: the room's document has already
-	// applied the update (callers apply first, and Inject applies before it
-	// rebroadcasts), so refusing here would only keep it from the peers.
+	// applied the update (callers apply first), so refusing here would only
+	// keep it from the peers.
 	if err := updatecheck.ValidateV1(update); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidUpdate, err)
 	}
-	if fireHook && s.OnInject != nil {
+	if s.OnInject != nil {
 		if err := s.OnInject(ctx, InjectInfo{
 			Room:       room,
 			Op:         OpBroadcastUpdate,
@@ -232,10 +224,8 @@ func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte
 	if !ok {
 		return ErrRoomNotFound
 	}
-	// Gate on the room's load barrier (#182). For the public BroadcastUpdate path
-	// this waits until the off-lock load finished; for the relay Inject path the
-	// room was already obtained via getOrCreateRoom (ready closed), so this is a
-	// no-op. A room whose load failed was removed from s.rooms and is treated as
+	// Wait until the room's off-lock load finished. A room whose load failed was
+	// removed from s.rooms and is treated as
 	// not found. The wait holds no lock, so it cannot stall other rooms.
 	select {
 	case <-rm.ready:
