@@ -639,7 +639,7 @@ metrics.PendingDeleteRanges.Set(float64(stats.DeleteRanges))
 
 ### Document size
 
-Nothing caps how large a document grows, but you can watch it without encoding it after each update. From `OnAfterTransaction`, `Doc.PendingStats().Items + Doc.StructCount()` is the number of structs the document holds, parked ones included. For the encoded size, add up the updates `OnCommit` reports plus an allowance for each new struct, and encode the state only when that estimate passes your limit. The update lengths alone are not enough: deleting every second character of a 2,000-character run sends 8.9 KB of updates and leaves a 13.8 KB state. `ExampleDoc_StructCount` in [`example_size_limit_test.go`](crdt/example_size_limit_test.go) does both. To refuse an update before it lands, see [Refusing an update by its result](#refusing-an-update-by-its-result).
+Nothing caps how large a document grows, but you can watch it without encoding it after each update. From `OnAfterTransaction`, `Doc.PendingStats().Items + Doc.StructCount()` is the number of structs the document holds, parked ones included. For the encoded size, add up the updates `OnCommit` reports plus an allowance for each new struct, and encode the state only when that estimate passes your limit. The update lengths alone are not enough: typing 2,000 characters at once and then deleting every second one, one at a time, sends 8.9 KB of updates and leaves a 13.8 KB state. `ExampleDoc_StructCount` in [`example_size_limit_test.go`](crdt/example_size_limit_test.go) does both. To refuse an update before it lands, see [Refusing an update by its result](#refusing-an-update-by-its-result).
 
 ### Resource limits
 
@@ -718,6 +718,7 @@ Some limits can only be checked on the document an update leaves: a few bytes th
 
 - **Cost**: a second copy of each edited document and a second apply of each update. After a refusal the shadow is thrown away, so the next update clones the document again: about 4 ms for 10,000 structs and 35 ms for 100,000, measured on one machine. Your own check, such as rendering the document, comes on top.
 - **Other writers**: `Server.Apply` and relayed updates do not pass through the hook. The example keeps the shadow in step with them but cannot refuse them, so run the same limit on every node. Two edits accepted on two nodes at once can still pass the limit together.
+- **Parked content**: an edit that waits for one the room lacks is judged when the missing edit arrives, and it is the peer that sends the missing edit that is refused. A hostile peer can use this to have another refused.
 - **The sender**: its document still holds the refused edit, and everything it types next builds on it. The hook closes its connection, and the application should then replace the client's document with the room's. A client that reconnects with the old document sends the refused edit again.
 
 ### Peer lifecycle hooks

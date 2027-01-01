@@ -22,14 +22,23 @@ import (
 type resultLimit struct {
 	size func(*crdt.Doc) int
 	max  int
-	scan int // the server's MaxIntegrateScan
+	srv  *ygws.Server
 
 	mu    sync.Mutex
-	rooms map[string]*shadowRoom
+	rooms map[*crdt.Doc]*shadowRoom
+}
+
+func newResultLimit(srv *ygws.Server, size func(*crdt.Doc) int, max int) *resultLimit {
+	l := &resultLimit{size: size, max: max, srv: srv, rooms: map[*crdt.Doc]*shadowRoom{}}
+	srv.OnPeerUpdate = l.onPeerUpdate
+	srv.OnUnloadDocument = func(_ context.Context, room string) { l.forget(room) }
+	return l
 }
 
 type shadowRoom struct {
-	doc *crdt.Doc
+	name   string
+	doc    *crdt.Doc
+	follow sync.Once
 	// turn is held from the check to the end of the apply, so that no other
 	// peer's update is judged without this one.
 	turn sync.Mutex
@@ -39,34 +48,41 @@ type shadowRoom struct {
 	shadow *crdt.Doc
 }
 
-// room returns the shadow of the room's document, a new one when the room was
-// unloaded and loaded again.
+// room returns the one shadowRoom of a room's document.
 func (l *resultLimit) room(name string, doc *crdt.Doc) *shadowRoom {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if r := l.rooms[name]; r != nil && r.doc == doc {
-		return r
+	r := l.rooms[doc]
+	if r == nil {
+		r = &shadowRoom{name: name, doc: doc}
+		l.rooms[doc] = r
 	}
-	r := &shadowRoom{doc: doc}
-	// Server.Apply and relayed updates skip OnPeerUpdate; this keeps the shadow
-	// in step with them. A peer's own update comes back here too, as a no-op.
-	doc.OnUpdate(func(update []byte, _ any) {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if r.shadow != nil && crdt.ApplyUpdateV1(r.shadow, update, nil) != nil {
-			r.shadow = nil
-		}
+	l.mu.Unlock()
+	// Outside l.mu, since OnUpdate waits for the document's lock. Server.Apply
+	// and relayed updates skip OnPeerUpdate; this keeps the shadow in step with
+	// them. A peer's own update comes back here too, as a no-op.
+	r.follow.Do(func() {
+		doc.OnUpdate(func(update []byte, _ any) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.shadow != nil && crdt.ApplyUpdateV1(r.shadow, update, nil) != nil {
+				r.shadow = nil
+			}
+		})
 	})
-	l.rooms[name] = r
 	return r
 }
 
-// forget drops the room's shadow. A room loaded again meanwhile only has its
-// shadow cloned once more.
+// forget drops the shadows of the room's unloaded documents. The room may
+// already be loaded again, with a new document, whose shadow stays.
 func (l *resultLimit) forget(name string) {
+	live := l.srv.GetDoc(name)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.rooms, name)
+	for doc, r := range l.rooms {
+		if r.name == name && doc != live {
+			delete(l.rooms, doc)
+		}
+	}
 }
 
 func (l *resultLimit) onPeerUpdate(info ygws.PeerUpdateInfo, apply func() error) error {
@@ -76,14 +92,21 @@ func (l *resultLimit) onPeerUpdate(info ygws.PeerUpdateInfo, apply func() error)
 	if err := l.try(r, info.Update); err != nil {
 		return err
 	}
+	applied := false
+	defer func() {
+		if !applied {
+			r.drop() // the room took none of the update, or a part
+		}
+	}()
 	err := apply()
-	if err != nil {
-		r.drop() // the room took none of the update, or a part
-	}
+	applied = err == nil
 	return err
 }
 
-// try applies update to the shadow and checks what it leaves.
+// try applies update to the shadow and checks what it leaves. An update the
+// shadow cannot apply is left to the room, which answers it as it would
+// without the hook; what lands of one that MaxIntegrateScan stops partway is
+// not checked.
 func (l *resultLimit) try(r *shadowRoom, update []byte) (err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -107,9 +130,9 @@ func (l *resultLimit) try(r *shadowRoom, update []byte) (err error) {
 		}
 	}
 	before := l.size(r.shadow)
-	opts := crdt.ApplyOptions{MaxIntegrateScan: l.scan}
+	opts := crdt.ApplyOptions{MaxIntegrateScan: l.srv.MaxIntegrateScan}
 	if _, _, err := crdt.ApplyUpdateV1With(r.shadow, update, nil, opts); err != nil {
-		return err
+		return nil
 	}
 	// An update that shrinks a document already past the limit is let through.
 	if after := l.size(r.shadow); after > l.max && after > before {
@@ -130,11 +153,17 @@ func (r *shadowRoom) drop() {
 // listSize is the length of the document's ordered list as Markdown.
 func listSize(doc *crdt.Doc) int {
 	start, _ := doc.GetMap("list").Get("start")
-	first, _ := start.(int64)
+	var first float64
+	switch n := start.(type) {
+	case int64:
+		first = float64(n)
+	case float64: // Yjs sends an integer past 31 bits as a float
+		first = n
+	}
 	size := 0
 	for i, item := range doc.GetArray("items").ToSlice() {
 		text, _ := item.(string)
-		size += len(strconv.FormatInt(first+int64(i), 10)) + len(". ") + len(text) + len("\n")
+		size += len(strconv.FormatFloat(first+float64(i), 'f', -1, 64)) + len(". ") + len(text) + len("\n")
 	}
 	return size
 }
@@ -146,9 +175,7 @@ func listSize(doc *crdt.Doc) int {
 // clone of the document before the next update.
 func ExampleServer_refuseByResult() {
 	srv := ygws.NewServer()
-	limit := &resultLimit{size: listSize, max: 10_000, scan: srv.MaxIntegrateScan, rooms: map[string]*shadowRoom{}}
-	srv.OnPeerUpdate = limit.onPeerUpdate
-	srv.OnUnloadDocument = func(_ context.Context, room string) { limit.forget(room) }
+	newResultLimit(srv, listSize, 10_000)
 	srv.RoomIdleTimeout = time.Minute // keeps the room for the last lines below
 
 	ts := httptest.NewServer(srv)

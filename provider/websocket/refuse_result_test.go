@@ -23,15 +23,14 @@ import (
 
 func textSize(doc *crdt.Doc) int { return len(doc.GetText("t").ToString()) }
 
-func limitedServer(t *testing.T, limit *resultLimit) (*ygws.Server, *httptest.Server) {
+func limitedServer(t *testing.T, max int) (*resultLimit, *ygws.Server, *httptest.Server) {
 	t.Helper()
-	limit.rooms = map[string]*shadowRoom{}
 	srv := ygws.NewServer()
 	srv.RoomIdleTimeout = time.Minute
-	srv.OnPeerUpdate = limit.onPeerUpdate
+	limit := newResultLimit(srv, textSize, max)
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)
-	return srv, ts
+	return limit, srv, ts
 }
 
 // typed returns the updates of one client typing each of texts at the end.
@@ -49,8 +48,7 @@ func typed(client crdt.ClientID, texts ...string) [][]byte {
 // The shadow stays equal to the room while peers, Server.Apply and the relay
 // write at once, and the room never passes the limit through a peer.
 func TestInteg_RefuseByResult_ShadowFollowsRoom(t *testing.T) {
-	limit := &resultLimit{size: textSize, max: 1 << 20}
-	srv, ts := limitedServer(t, limit)
+	limit, srv, ts := limitedServer(t, 1<<20)
 	var wg sync.WaitGroup
 	for c := crdt.ClientID(1); c <= 4; c++ {
 		conn := dial(t, ts, "r")
@@ -103,8 +101,7 @@ func TestInteg_RefuseByResult_ShadowFollowsRoom(t *testing.T) {
 // A refused update changes neither the room nor what another peer receives,
 // and updates after it are still judged.
 func TestInteg_RefuseByResult_RefusedReachesNobody(t *testing.T) {
-	limit := &resultLimit{size: textSize, max: 10}
-	srv, ts := limitedServer(t, limit)
+	_, srv, ts := limitedServer(t, 10)
 	watcher := dial(t, ts, "r")
 	got := crdt.New()
 	drainHandshake(t, watcher, got)
@@ -136,8 +133,7 @@ func TestInteg_RefuseByResult_RefusedReachesNobody(t *testing.T) {
 
 // A peer's update that lands content a relay parked is judged with it.
 func TestInteg_RefuseByResult_CountsRelayParkedContent(t *testing.T) {
-	limit := &resultLimit{size: textSize, max: 10}
-	srv, ts := limitedServer(t, limit)
+	_, srv, ts := limitedServer(t, 10)
 	conn := dial(t, ts, "r")
 	sendUpdate(t, conn, typed(2, "a")[0]) // the shadow exists from here on
 	require.Eventually(t, func() bool {
@@ -156,4 +152,45 @@ func TestInteg_RefuseByResult_CountsRelayParkedContent(t *testing.T) {
 	}
 	require.True(t, gws.IsCloseError(err, 4401), "%v", err)
 	assert.Equal(t, 1, textSize(srv.GetDoc("r")))
+}
+
+// An update the room cannot apply does not close its peer, as without the
+// hook, and the next one is judged against the room again.
+func TestInteg_RefuseByResult_UnappliableKeepsPeer(t *testing.T) {
+	_, srv, ts := limitedServer(t, 10)
+	conn := dial(t, ts, "r")
+	sendUpdate(t, conn, []byte{1, 1, 1})
+	sendUpdate(t, conn, typed(1, "ab")[0])
+	require.Eventually(t, func() bool {
+		d := srv.GetDoc("r")
+		return d != nil && textSize(d) == 2
+	}, 5*time.Second, time.Millisecond)
+}
+
+// A late unload notification leaves a loaded room's shadow alone and drops
+// those of documents no longer loaded.
+func TestInteg_RefuseByResult_ForgetKeepsTheLoadedRoom(t *testing.T) {
+	limit, srv, ts := limitedServer(t, 10)
+	sendUpdate(t, dial(t, ts, "r"), typed(1, "ab")[0])
+	require.Eventually(t, func() bool {
+		d := srv.GetDoc("r")
+		return d != nil && textSize(d) == 2
+	}, 5*time.Second, time.Millisecond)
+	live := limit.room("r", srv.GetDoc("r"))
+	limit.room("r", crdt.New())
+	limit.forget("r")
+	assert.Len(t, limit.rooms, 1)
+	assert.Same(t, live, limit.room("r", srv.GetDoc("r")))
+}
+
+func TestUnit_ListSize_ReadsEveryIntegerYjsSends(t *testing.T) {
+	for _, start := range []any{int64(3_000_000_000), float64(3_000_000_000)} {
+		doc := crdt.New()
+		list, items := doc.GetMap("list"), doc.GetArray("items")
+		doc.Transact(func(txn *crdt.Transaction) {
+			list.Set(txn, "start", start)
+			items.Push(txn, []any{"item"})
+		})
+		assert.Equal(t, len("3000000000. item\n"), listSize(doc), "%T", start)
+	}
 }
