@@ -55,6 +55,8 @@ type peer struct {
 	identity          any           // ConnectionConfig.Identity, handed to OnPeerUpdate; set and read on the read loop
 	hocuspocusFraming bool          // #104: docName-prefixed framing for this connection
 	inputClosed       atomic.Bool   // set before the server closes, or starts to close, the connection while the read loop runs; the read loop drops input from then on
+	closeWait         bool          // the closing handshake set the read deadline; under wmu
+	holdsConnSlot     bool          // ServeHTTP releases the MaxConnections slot, once the socket is closed
 	closeSent         atomic.Bool   // a close frame was written to the peer; see lingerClose
 	// askedForRest is set from a SyncStep1 sent after a trip of
 	// Server.MaxIntegrateScan until the peer's next SyncStep2.
@@ -531,103 +533,93 @@ func (p *peer) enqueueClose(code int, reason string) {
 	}()
 }
 
-// closeHandshakeTimeout is how long a peer that has been sent a close frame
-// has to answer with its own before the server ends the connection anyway.
-// Writing the close frame returns once it is in the socket's send buffer, so a
-// peer that is slow to read, such as a browser applying a large state, first
-// reads everything queued ahead of it in the buffers at both ends. Until the
-// read loop ends, the peer keeps its place in its room, so one that never
-// answers must not keep it long: five seconds holds such a peer for half of
-// what one write may take (writeTimeout). A peer still reading what came
-// before the frame when they pass still receives it, since the connection then
-// ends without a reset (lingerClose).
+// closeHandshakeTimeout is how long a peer sent a close frame has to answer with
+// its own. The peer keeps its place in its room until then, so this is short; a
+// peer still reading what came before the frame is then lingered (lingerClose).
 const closeHandshakeTimeout = 5 * time.Second
 
-// sendCloseFrame writes the queued WS close control frame and leaves the
-// connection to the closing handshake (RFC 6455, section 1.4): the read loop,
-// which drops input from enqueueClose on, reads until the peer's close frame
-// arrives or closeHandshakeTimeout passes, and its teardown then ends the
-// connection (lingerClose). Closing right after the frame lost it whenever the
-// peer had sent frames the server had not read: a socket closed with input
-// unread, or that input reaches after the close, is reset, and the reset
-// discards what the peer had not yet received, the close frame among it. A
-// close frame already sent for a cancel cause (closeForCause) begins the same
-// handshake. With no close frame to send, or one that cannot be written, the
-// connection is closed at once. Called only from the writer goroutine (via
-// runWriter) or the enqueueClose full-queue fallback.
+// sendCloseFrame writes the queued close frame and leaves the connection to the
+// closing handshake (RFC 6455, section 1.4): the read loop drops input until the
+// peer's close frame arrives or closeHandshakeTimeout passes. Closing the socket
+// at once would reset it if the peer is still sending, and the reset discards
+// the frame. Called only from runWriter or enqueueClose's full-queue fallback.
 func (p *peer) sendCloseFrame() {
 	p.wmu.Lock()
 	code, reason := p.closeCode, p.closeReason
 	p.wmu.Unlock()
-	if code == 0 {
-		_ = p.conn.Close()
-		return
-	}
-	err := p.conn.WriteControl(gws.CloseMessage,
-		gws.FormatCloseMessage(code, reason),
-		time.Now().Add(writeTimeout))
-	if err == nil || errors.Is(err, gws.ErrCloseSent) {
-		p.closeSent.Store(true)
-		err = p.conn.SetReadDeadline(time.Now().Add(closeHandshakeTimeout))
-	}
-	if err != nil {
-		_ = p.conn.Close()
+	if code == 0 || !p.writeClose(code, reason, writeTimeout) || p.startCloseWait() != nil {
+		p.closeConn()
 	}
 }
 
-// closeForCause sends the peer the close frame for a cancel cause (see
-// Server.ServeHTTP) and waits out the closing handshake, as sendCloseFrame
-// leaves its close to it: until the read loop ends on the peer's close frame,
-// closeHandshakeTimeout passes, or the server shuts down. It reports whether
-// the read loop's teardown ends the connection, as it does once the frame is
-// written and the wait ends on the read loop or on the timer, which ends the
-// read loop; the caller closes the connection otherwise. It runs on the
-// connection's own context-watcher goroutine, so the wait holds up no caller.
-// The frame goes out at once, ahead of the queued frames, which are never
-// written after it (see writeToConn), and nothing is queued for the peer from
-// here on (see closingLocked). The read loop drops the peer's input from here
-// on too, since WriteControl can wait on a writer stuck on a peer that has
-// stopped reading. A frame that cannot be written within closeFrameTimeout
-// ends the wait at once. The wait is a timer, not sendCloseFrame's read
-// deadline, because this runs beside the read loop, which clears its read
-// deadline on a peer's first frame.
-func (p *peer) closeForCause(code int, reason string) bool {
+// writeClose writes a close frame ahead of any queued frame, unless one was
+// already sent, and reports whether the closing handshake has begun. From the
+// call on nothing is queued for the peer and its input is dropped. Callers hold
+// neither wmu nor ackMu.
+func (p *peer) writeClose(code int, reason string, timeout time.Duration) bool {
 	p.inputClosed.Store(true)
 	p.wmu.Lock()
 	if p.closeCode == 0 {
 		p.closeCode, p.closeReason = code, reason
 	}
+	p.closeHeldLocked()
 	p.wmu.Unlock()
+	// A closing peer gets no answer, and MaxAckDelay must not cut the handshake.
+	p.ackMu.Lock()
+	p.dropAcksLocked()
+	p.ackMu.Unlock()
+	if p.cancelCtx != nil {
+		p.cancelCtx()
+	}
 	err := p.conn.WriteControl(gws.CloseMessage,
-		gws.FormatCloseMessage(code, reason),
-		time.Now().Add(closeFrameTimeout))
+		gws.FormatCloseMessage(code, reason), time.Now().Add(timeout))
 	if err != nil && !errors.Is(err, gws.ErrCloseSent) {
 		return false
 	}
 	p.closeSent.Store(true)
-	timer := time.NewTimer(closeHandshakeTimeout)
-	defer timer.Stop()
+	return true
+}
+
+// startCloseWait gives the peer closeHandshakeTimeout to answer; the read
+// loop's own deadlines no longer apply (setReadDeadline).
+func (p *peer) startCloseWait() error {
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
+	p.closeWait = true
+	return p.conn.SetReadDeadline(time.Now().Add(closeHandshakeTimeout))
+}
+
+// setReadDeadline sets the read loop's deadline unless the closing handshake
+// has set its own, which another goroutine can do at any time.
+func (p *peer) setReadDeadline(t time.Time) error {
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
+	if p.closeWait {
+		return nil
+	}
+	return p.conn.SetReadDeadline(t)
+}
+
+// closeWith closes the peer with a code from any goroutine but its read loop,
+// and waits until the read loop ends, which the closing handshake bounds. A peer
+// that cannot take the frame within closeFrameTimeout is closed without it.
+func (p *peer) closeWith(code int, reason string) {
+	if !p.writeClose(code, reason, closeFrameTimeout) || p.startCloseWait() != nil {
+		p.closeConn()
+		return
+	}
 	select {
 	case <-p.done:
-		return true
 	case <-p.server.shutdownCh:
-		return false
-	case <-timer.C:
-		return p.conn.SetReadDeadline(time.Now()) == nil
+		p.closeConn()
 	}
 }
 
-// lingerClose ends the connection of a peer that was sent a close frame and
-// did not answer it within the closing handshake, without resetting it. The
-// frame can still wait in the socket's buffers behind what was written before
-// it, and a socket closed while the peer still sends is reset, which discards
-// all of that, the frame among it: the peer, still reading, then reads a reset
-// and no close code. So the write side is shut first, which sends what the
-// buffers hold and then the end of the stream, and what the peer still sends
-// is read and dropped until it closes its side, writeTimeout passes or the
-// server shuts down. The peer has left its room by then (handleDisconnect), so
-// it holds only its socket meanwhile. A connection that cannot be half-closed
-// is closed at once.
+// lingerClose ends the connection of a peer that did not answer a close frame
+// in time, without the reset that would discard what it has yet to read: it
+// shuts the write side, then drops input until the peer closes, writeTimeout
+// passes or the server shuts down. The peer has left its room by then. Over TLS
+// CloseWrite sends only close_notify, which ends the stream for the peer too.
 func (p *peer) lingerClose() {
 	nc := p.conn.NetConn()
 	half, ok := nc.(interface{ CloseWrite() error })
@@ -650,12 +642,27 @@ func (p *peer) lingerClose() {
 	_ = nc.Close()
 }
 
+// readFailed notes why the read loop ended. For a frame over the read limit
+// gorilla has already written the close frame, 1009.
+func (p *peer) readFailed(err error) (answered bool) {
+	if errors.Is(err, gws.ErrReadLimit) {
+		p.inputClosed.Store(true)
+		p.closeSent.Store(true)
+	}
+	var closed *gws.CloseError
+	return errors.As(err, &closed)
+}
+
+// closing reports whether a close frame is queued for the peer or was sent.
+func (p *peer) closing() bool {
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
+	return p.closingLocked() || p.closeSent.Load()
+}
+
 // closingLocked reports, with wmu held, whether a close frame is queued for the
-// peer or has been sent to it. No data frame is queued for a closing peer: each
-// enqueue site asks this first, so nothing is queued to be dropped later. RFC
-// 6455 (section 5.5.1) lets an endpoint send no data frame after its Close
-// frame, and frames queued during the closing handshake would fill the queue
-// and close the connection as a slow peer's before the peer had answered.
+// peer or was sent. Nothing more is queued then: RFC 6455 (section 5.5.1) allows
+// no data frame after it, and the frames would close the peer as a slow one.
 func (p *peer) closingLocked() bool {
 	return p.closeCode != 0
 }
@@ -811,7 +818,7 @@ func (p *peer) handleDisconnect(ctx context.Context) {
 		if rm.peerSem != nil {
 			rm.peerSem.Release(1)
 		}
-		if sem := p.server.connSemaphore(); sem != nil {
+		if sem := p.server.connSemaphore(); sem != nil && !p.holdsConnSlot {
 			sem.Release(1)
 		}
 
@@ -1142,10 +1149,11 @@ func (p *peer) broadcast(data []byte, excludeSelf bool) {
 
 // write enqueues a raw binary message for delivery to this peer via the
 // per-peer writer goroutine. H2: skips the write if the peer has already
-// been marked closed, or is closing (closingLocked). If the queue is full the peer is disconnected:
-// a dropped handshake reply (sendSync / sendAwareness) leaves the remote
-// peer hung waiting for a response it will never receive. Closing the
-// connection forces a reconnect-and-resync, matching the broadcast contract.
+// been marked closed, or is closing (closingLocked). If the queue is full the
+// peer is disconnected: a dropped handshake reply (sendSync / sendAwareness)
+// leaves the remote peer hung waiting for a response it will never receive.
+// Closing the connection forces a reconnect-and-resync, matching the broadcast
+// contract.
 // A frame over Server.PeerWriteQueueBytes closes it too (see enqueueLocked).
 func (p *peer) write(data []byte) {
 	p.wmu.Lock()
@@ -1264,12 +1272,8 @@ func (p *peer) writeToConn(data []byte) bool {
 	}
 	if err := p.conn.WriteMessage(gws.BinaryMessage, data); err != nil {
 		if errors.Is(err, gws.ErrCloseSent) {
-			// The close frame went out ahead of this frame, from enqueueClose's
-			// full-queue fallback or for a cancel cause (closeForCause), and
-			// gorilla writes nothing after it. What is still queued is dropped
-			// now rather than held until the handshake ends; a closing peer is
-			// queued nothing more (closingLocked), and handleDisconnect closes
-			// writeCh, which ends this loop.
+			// The close frame overtook the queue. Drop the rest now rather than
+			// hold it until handleDisconnect closes writeCh.
 			p.server.log().Debug("close frame sent ahead of queued frames; dropping them", "room", p.roomName)
 			for range p.writeCh {
 			}

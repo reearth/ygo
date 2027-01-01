@@ -2728,9 +2728,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	answered := false
 	defer func() {
 		close(p.done) // H1: unblock the context-watcher goroutine
+		// A lingering socket still counts towards MaxConnections.
+		p.holdsConnSlot = p.closing()
+		if p.holdsConnSlot {
+			defer func() {
+				if sem := s.connSemaphore(); sem != nil {
+					sem.Release(1)
+				}
+			}()
+		}
 		p.handleDisconnect(ctx)
 		if p.closeSent.Load() && !answered {
-			// The peer may still be reading what came before the close frame.
 			p.lingerClose()
 			return
 		}
@@ -2750,10 +2758,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		select {
 		case <-ctx.Done():
-			// A cause naming a close code is sent to the peer, with the closing
-			// handshake, and the read loop's teardown then ends the connection
-			// (closeForCause).
-			if code, reason, ok := causeClose(context.Cause(ctx)); ok && p.closeForCause(code, reason) {
+			// A cause naming a close code is sent to the peer before the socket
+			// closes.
+			if code, reason, ok := causeClose(context.Cause(ctx)); ok {
+				p.closeWith(code, reason)
 				return
 			}
 			p.closeConn()
@@ -2784,38 +2792,35 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// deadline; downstream slow-peer protection is handled by the writeCh
 	// disconnect-on-overflow path (see #19) and gorilla/websocket's pong
 	// handling. See #47.
-	if err := ws.SetReadDeadline(time.Now().Add(s.handshakeTimeout())); err != nil {
+	if err := p.setReadDeadline(time.Now().Add(s.handshakeTimeout())); err != nil {
 		return
 	}
 	firstMessage := true
 	for {
 		_, msg, err := ws.NextReader()
 		if err != nil {
-			var closed *gws.CloseError
-			answered = errors.As(err, &closed)
+			answered = p.readFailed(err)
 			break
 		}
 		if p.inputClosed.Load() {
-			// A close is queued or sent: nothing more from this peer lands.
-			// Its input is dropped as it is read, through io.Discard's small
-			// pooled buffer: until the peer's close frame ends the loop, a peer
-			// could otherwise make the server hold a frame as large as
-			// MaxMessageBytes for nothing. continue, not break: the deferred
-			// teardown would drop the queued close frame or race the one being
-			// sent.
+			// Continue, not break, so the deferred teardown neither drops the
+			// queued close frame nor races the one being sent. Discarded in small
+			// pieces, so the wait never holds a whole frame.
 			if _, err := io.Copy(io.Discard, msg); err != nil {
+				answered = p.readFailed(err)
 				break
 			}
 			continue
 		}
 		data, err := io.ReadAll(msg)
 		if err != nil {
+			answered = p.readFailed(err)
 			break
 		}
 		if firstMessage {
 			// Clear the handshake deadline; subsequent reads can take as long
 			// as the WebSocket protocol's own pong-timeout machinery allows.
-			if err := ws.SetReadDeadline(time.Time{}); err != nil {
+			if err := p.setReadDeadline(time.Time{}); err != nil {
 				return
 			}
 			firstMessage = false

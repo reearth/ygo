@@ -229,6 +229,7 @@ func requireCloseWhileSendingAfter(t *testing.T, conn *gws.Conn, pause time.Dura
 // close frame, with its code and reason. The server writes the room's state
 // and then the close while the peer reads nothing (requireCloseWhileSending).
 func TestInteg_CloseHandshake_APeerStillSendingReceivesTheCloseCode(t *testing.T) {
+	t.Parallel()
 	ts := refusingServer(t, textState(192<<10), nil)
 	conn := dialSmallReceiveBuffer(t, ts, "room")
 
@@ -251,6 +252,7 @@ func TestInteg_CloseHandshake_APeerStillSendingReceivesTheCloseCode(t *testing.T
 // (requireCloseWhileSendingAfter). A browser applying a large state, or one on
 // a slow link, reaches the frame that late.
 func TestInteg_CloseHandshake_APeerStillReadingWhenTheWaitEndsReceivesTheCloseCode(t *testing.T) {
+	t.Parallel()
 	ts := refusingServer(t, textState(192<<10), nil)
 	conn := dialSmallReceiveBuffer(t, ts, "room")
 
@@ -264,6 +266,7 @@ func TestInteg_CloseHandshake_APeerStillReadingWhenTheWaitEndsReceivesTheCloseCo
 // connection open: the server closes it once the closing handshake's wait of
 // five seconds has passed.
 func TestInteg_CloseHandshake_APeerThatNeverAnswersIsClosed(t *testing.T) {
+	t.Parallel()
 	ts := refusingServer(t, nil, nil)
 	conn := dial(t, ts, "room")
 	conn.SetCloseHandler(func(int, string) error { return nil }) // sends no close in reply
@@ -294,6 +297,7 @@ func requireServerCloses(t *testing.T, conn *gws.Conn) {
 // write queue and close the connection as a slow peer's before the peer had
 // answered.
 func TestInteg_CloseHandshake_RoomTrafficDoesNotCloseAPeerBeingClosed(t *testing.T) {
+	t.Parallel()
 	const queueSize = 4
 	var logs serverLog
 	ts := refusingServer(t, nil, func(srv *ygws.Server) {
@@ -345,6 +349,7 @@ func TestInteg_CloseHandshake_RoomTrafficDoesNotCloseAPeerBeingClosed(t *testing
 // server keeps a peer whose queue is full (SlowPeerResync) where the default
 // would close it as a slow one.
 func TestInteg_CloseHandshake_APeerWithAFullQueueReceivesTheCloseCode(t *testing.T) {
+	t.Parallel()
 	const queueSize = 256
 	ts := refusingServer(t, textState(8<<20), func(srv *ygws.Server) {
 		srv.PeerWriteQueueSize = queueSize
@@ -433,6 +438,7 @@ func liveHeap() uint64 {
 // close frame an embedder's cancel cause asks for (Server.ServeHTTP), with its
 // code and reason, as it receives the close for a refused update.
 func TestInteg_CloseHandshake_APeerStillSendingReceivesTheCauseCloseCode(t *testing.T) {
+	t.Parallel()
 	ts, cancels := causeServer(t, textState(192<<10))
 	conn := dialSmallReceiveBuffer(t, ts, "room")
 	cancel := <-cancels
@@ -449,6 +455,7 @@ func TestInteg_CloseHandshake_APeerStillSendingReceivesTheCauseCloseCode(t *test
 // A peer that never answers the close frame for a cancel cause with its own
 // does not hold its connection open either.
 func TestInteg_CloseHandshake_APeerThatNeverAnswersTheCauseCloseIsClosed(t *testing.T) {
+	t.Parallel()
 	ts, cancels := causeServer(t, nil)
 	conn := dial(t, ts, "room")
 	cancel := <-cancels
