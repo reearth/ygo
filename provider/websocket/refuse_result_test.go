@@ -1,0 +1,159 @@
+package websocket_test
+
+import (
+	"bytes"
+	"context"
+	"math/rand"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	gws "github.com/gorilla/websocket"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/reearth/ygo/cluster"
+	"github.com/reearth/ygo/crdt"
+	ygws "github.com/reearth/ygo/provider/websocket"
+	ygsync "github.com/reearth/ygo/sync"
+)
+
+// Tests for the pattern ExampleServer_refuseByResult shows.
+
+func textSize(doc *crdt.Doc) int { return len(doc.GetText("t").ToString()) }
+
+func limitedServer(t *testing.T, limit *resultLimit) (*ygws.Server, *httptest.Server) {
+	t.Helper()
+	limit.rooms = map[string]*shadowRoom{}
+	srv := ygws.NewServer()
+	srv.RoomIdleTimeout = time.Minute
+	srv.OnPeerUpdate = limit.onPeerUpdate
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	return srv, ts
+}
+
+// typed returns the updates of one client typing each of texts at the end.
+func typed(client crdt.ClientID, texts ...string) [][]byte {
+	doc := crdt.New(crdt.WithClientID(client))
+	var updates [][]byte
+	doc.OnUpdate(func(u []byte, _ any) { updates = append(updates, u) })
+	text := doc.GetText("t")
+	for _, s := range texts {
+		doc.Transact(func(txn *crdt.Transaction) { text.Insert(txn, text.Len(), s, nil) })
+	}
+	return updates
+}
+
+// The shadow stays equal to the room while peers, Server.Apply and the relay
+// write at once, and the room never passes the limit through a peer.
+func TestInteg_RefuseByResult_ShadowFollowsRoom(t *testing.T) {
+	limit := &resultLimit{size: textSize, max: 1 << 20}
+	srv, ts := limitedServer(t, limit)
+	var wg sync.WaitGroup
+	for c := crdt.ClientID(1); c <= 4; c++ {
+		conn := dial(t, ts, "r")
+		go func() { // drain
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			texts := make([]string, 100)
+			for i := range texts {
+				texts[i] = "ab"
+			}
+			updates := typed(c, texts...)
+			// Out of order, so the room and the shadow both park.
+			rand.New(rand.NewSource(int64(c))).Shuffle(len(updates), func(i, j int) {
+				updates[i], updates[j] = updates[j], updates[i]
+			})
+			for _, u := range updates {
+				msg := append([]byte{0}, ygsync.EncodeUpdate(u)...)
+				if !assert.NoError(t, conn.WriteMessage(gws.BinaryMessage, msg)) {
+					return
+				}
+			}
+		}()
+	}
+	ctx := context.Background()
+	for i, u := range typed(9, "x", "y", "z", "w") {
+		require.NoError(t, srv.Inject(ctx, cluster.Inbound{Room: "r", Kind: cluster.KindSync, Data: u}), i)
+		require.NoError(t, srv.Apply(ctx, "r", func(doc *crdt.Doc, transact func(func(*crdt.Transaction))) {
+			text := doc.GetText("t")
+			transact(func(txn *crdt.Transaction) { text.Insert(txn, 0, "s", nil) })
+		}))
+	}
+	wg.Wait()
+	room := srv.GetDoc("r")
+	require.Eventually(t, func() bool { return textSize(room) == 808 }, 10*time.Second, 5*time.Millisecond)
+	r := limit.room("r", room)
+	require.Eventually(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.shadow != nil && bytes.Equal(crdt.EncodeStateAsUpdateV1(room, nil), crdt.EncodeStateAsUpdateV1(r.shadow, nil))
+	}, 5*time.Second, 5*time.Millisecond)
+}
+
+// A refused update changes neither the room nor what another peer receives,
+// and updates after it are still judged.
+func TestInteg_RefuseByResult_RefusedReachesNobody(t *testing.T) {
+	limit := &resultLimit{size: textSize, max: 10}
+	srv, ts := limitedServer(t, limit)
+	watcher := dial(t, ts, "r")
+	got := crdt.New()
+	drainHandshake(t, watcher, got)
+
+	u := typed(1, "12345678", "90abc")
+	author := dial(t, ts, "r")
+	sendUpdate(t, author, u[0])
+	sendUpdate(t, author, u[1])
+	_ = author.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var err error
+	for err == nil {
+		_, _, err = author.ReadMessage()
+	}
+	require.True(t, gws.IsCloseError(err, 4401), "%v", err)
+
+	other := dial(t, ts, "r")
+	sendUpdate(t, other, typed(2, "zz")[0])
+	for textSize(got) != 10 {
+		kind, payload := readOne(t, watcher, 5*time.Second)
+		if kind == 0 {
+			_, err := ygsync.ApplySyncMessage(got, payload, nil)
+			require.NoError(t, err)
+		}
+	}
+	room := srv.GetDoc("r")
+	assert.Equal(t, crdt.EncodeStateAsUpdateV1(room, nil), crdt.EncodeStateAsUpdateV1(got, nil))
+	assert.Zero(t, room.PendingStats().Items)
+}
+
+// A peer's update that lands content a relay parked is judged with it.
+func TestInteg_RefuseByResult_CountsRelayParkedContent(t *testing.T) {
+	limit := &resultLimit{size: textSize, max: 10}
+	srv, ts := limitedServer(t, limit)
+	conn := dial(t, ts, "r")
+	sendUpdate(t, conn, typed(2, "a")[0]) // the shadow exists from here on
+	require.Eventually(t, func() bool {
+		d := srv.GetDoc("r")
+		return d != nil && textSize(d) == 1
+	}, 5*time.Second, time.Millisecond)
+
+	u := typed(1, "b", "0123456789")
+	require.NoError(t, srv.Inject(context.Background(), cluster.Inbound{Room: "r", Kind: cluster.KindSync, Data: u[1]}))
+	require.Equal(t, 1, srv.GetDoc("r").PendingStats().Items)
+	sendUpdate(t, conn, u[0])
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var err error
+	for err == nil {
+		_, _, err = conn.ReadMessage()
+	}
+	require.True(t, gws.IsCloseError(err, 4401), "%v", err)
+	assert.Equal(t, 1, textSize(srv.GetDoc("r")))
+}
