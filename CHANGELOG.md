@@ -5,6 +5,52 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.70.0] — 2027-01-01
+
+### Added
+
+- **`crdt`: `HeldStructsDifferV1(doc, update, client, from)` tells a second
+  writer from a resend.** When two documents write under one client ID, an apply
+  skips the second one's edits at clocks the first already used, without an
+  error. This reports whether an update differs from what the document holds at
+  the same clocks. Call it after the apply. It does not repair the clash, and it
+  cannot see one in content already deleted. By @sjawhar (#416), for the client ID
+  part of #482.
+
+### Changed
+
+- **`provider/websocket`: a close with a code can take longer to finish.** A peer
+  that does not answer the close frame stays in its room for up to 5 s, and its
+  socket, its `MaxConnections` slot and its `ServeHTTP` call can last about 10 s
+  more. `Shutdown` and a forced `CloseRoom` do not wait for it.
+- **`crdt`: `UndoManager.OnStackItemAdded` callbacks can run at the same time**
+  when transactions run concurrently, since they no longer run under the
+  manager's lock. They also see the stacks settled, as in Yjs: an edit that
+  clears the redo stack has cleared it by then.
+
+### Fixed
+
+- **`provider/websocket`: a peer that is still sending receives the close
+  code.** The server closed the socket right after the close frame, and input
+  that arrived then reset the connection and discarded the frame. The peer saw
+  1006, which clients answer by reconnecting, even where the code tells them to
+  stop. The server now waits for the peer's own close frame, as RFC 6455 asks.
+  This covers refusals from `OnPeerUpdate`, failed authentication, malformed sync
+  messages, cancel causes, `AckLimitClose` and permanent store failures. A frame
+  over `MaxMessageBytes` no longer resets the connection either. By @sjawhar
+  (#406).
+- **`crdt`: an `OnStackItemAdded` callback may use its `UndoManager` and edit the
+  document.** Any call to the manager, or an edit to a type in its scope,
+  deadlocked, and every later call on that manager then blocked too (#409, item 2
+  of #408).
+- **`crdt`: checking whether a document holds an update no longer builds the
+  update's values.** `DocContainsUpdateV1`, `DocContainsUpdateV1Seq`, and the held
+  check of `ApplyUpdateV1Held`, `ApplyUpdateV1With` and `ApplyUpdateV1Seq`, decoded
+  it whole. A 63 MiB frame of small maps allocated about 5.8 GiB, and a read-only
+  peer could send one. The check now reads only clocks and deletions, and is 3 to
+  8 times faster on the documents we measured. Thanks to @sjawhar, whose #416
+  pointed at the cost.
+
 ## [1.69.1] — 2026-12-31
 
 ### Fixed
