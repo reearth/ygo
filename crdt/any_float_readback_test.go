@@ -148,3 +148,32 @@ func TestUnit_Tag124_XmlAttributeShowsTheWrittenNumber(t *testing.T) {
 		}
 	}
 }
+
+// A caller's float32 stays a float32 on its writer and reads as a float64 on a
+// replica. Formatting with either type adds nothing on either side.
+func TestUnit_Tag124_Float32WriterAndReplicaAgree(t *testing.T) {
+	const f32 = float32(0.1)
+	for _, version := range tag124UpdateVersions {
+		t.Run(version.name, func(t *testing.T) {
+			writer, replica := newTestDoc(1), newTestDoc(2)
+			m, wt, rt := writer.GetMap("m"), writer.GetText("t"), replica.GetText("t")
+			writer.Transact(func(txn *Transaction) {
+				m.Set(txn, "v", f32)
+				wt.Insert(txn, 0, "abcd", Attributes{"w": f32})
+			})
+			require.NoError(t, version.apply(replica, version.encode(writer, nil), nil))
+
+			held, _ := m.Get("v")
+			assert.Equal(t, any(f32), held)
+			read, _ := replica.GetMap("m").Get("v")
+			assert.Equal(t, any(float64(f32)), read)
+
+			for _, v := range []any{f32, float64(f32)} {
+				writer.Transact(func(txn *Transaction) { wt.Format(txn, 1, 2, Attributes{"w": v}) })
+				replica.Transact(func(txn *Transaction) { rt.Format(txn, 1, 2, Attributes{"w": v}) })
+			}
+			assert.Equal(t, writer.StateVector(), replica.StateVector(), "Format added items")
+			assert.Equal(t, version.encode(writer, nil), version.encode(replica, nil))
+		})
+	}
+}
