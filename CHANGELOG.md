@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`crdt`: a document holding a deleted run longer than 2^31-1 can be cloned and
-  written as V2.** V1 accepts such a run up to 2^53-1, as Yjs does, but the V2
+  written as V2.** V1 accepts such a run up to 2^53, as Yjs does, but the V2
   decoder refused it. So `CloneDoc` failed, and `EncodeStateAsUpdateV2` and
   `UpdateV1ToV2` wrote bytes that ygo could not read back. One forged update of a
   few bytes is enough to put a document in that state.
