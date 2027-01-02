@@ -42,9 +42,12 @@ size: as many structs as it has bytes, and never fewer than 1,048,576.
   `Server.MaxUpdateBytes` to what your documents need, and set
   `Server.MaxIntegrateScan`, which is off by default, to stop an update that is
   slow to integrate.
-- **Do not apply V2 updates from untrusted sources without a small size limit.**
-  One can take about 700 times its size. The bundled providers decode V1 only,
-  so this concerns code that calls the V2 functions itself.
+- **Avoid applying V2 updates from untrusted sources.** As before, a V2 update of
+  a few bytes can claim 1,048,576 structs and take hundreds of MiB, so a size
+  limit alone does not protect you. A larger one can now claim one per byte and
+  take about 700 times its size. If you must, also limit how many you apply at
+  once and the memory of the process. The bundled providers decode V1 only, so
+  this concerns code that calls the V2 functions itself.
 - **V2 keeps a gap.** A V2 update that packs more than 1,048,576 structs into
   fewer bytes than that is still refused. Store such a document as V1.
 
