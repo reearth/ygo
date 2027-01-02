@@ -37,14 +37,22 @@ func requireState(t *testing.T, want []byte, got *Doc) {
 	}
 }
 
-func TestUnit_LargeState_AppliesPastTheSmallUpdateLimit(t *testing.T) {
-	pushed := New(WithClientID(1))
-	arr := pushed.GetArray("a")
+// pushedValues returns a document of one struct of pastItemLimit values.
+func pushedValues() *Doc {
+	doc := New(WithClientID(1))
+	arr := doc.GetArray("a")
 	values := make([]any, pastItemLimit)
 	for i := range values {
 		values[i] = i
 	}
-	pushed.Transact(func(txn *Transaction) { arr.Push(txn, values) })
+	doc.Transact(func(txn *Transaction) { arr.Push(txn, values) })
+	return doc
+}
+
+func TestUnit_LargeState_AppliesPastTheSmallUpdateLimit(t *testing.T) {
+	if testing.Short() || raceEnabled {
+		t.Skip("applies over a million structs; the coverage job runs it")
+	}
 
 	for _, tt := range []struct {
 		name string
@@ -52,7 +60,7 @@ func TestUnit_LargeState_AppliesPastTheSmallUpdateLimit(t *testing.T) {
 	}{
 		{"one writer", prependedBy(1)},
 		{"three writers", prependedBy(3)},
-		{"one struct of many values", pushed},
+		{"one struct of many values", pushedValues()},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			v1, v2 := EncodeStateAsUpdateV1(tt.doc, nil), EncodeStateAsUpdateV2(tt.doc, nil)
@@ -60,6 +68,9 @@ func TestUnit_LargeState_AppliesPastTheSmallUpdateLimit(t *testing.T) {
 				got := New()
 				require.NoError(t, ApplyUpdateV1(got, v1, nil))
 				requireState(t, v1, got)
+				held, err := DocContainsUpdateV1(got, v1)
+				require.NoError(t, err)
+				assert.True(t, held)
 			})
 			t.Run("V2", func(t *testing.T) {
 				got := New()
@@ -87,6 +98,9 @@ func TestUnit_LargeState_AppliesPastTheSmallUpdateLimit(t *testing.T) {
 // The state of a large document must also pass the checks of a receiver that
 // has no room left to park.
 func TestUnit_LargeState_AppliesWithNoRoomToPark(t *testing.T) {
+	if testing.Short() || raceEnabled {
+		t.Skip("applies over a million structs; the coverage job runs it")
+	}
 	src := prependedBy(3)
 	for name, apply := range map[string]struct {
 		update []byte
@@ -99,6 +113,37 @@ func TestUnit_LargeState_AppliesWithNoRoomToPark(t *testing.T) {
 			got := New(WithMaxPendingItems(1))
 			require.NoError(t, apply.fn(got, apply.update, nil))
 			assert.Equal(t, src.StateVector(), got.StateVector())
+		})
+	}
+}
+
+// A struct of many values is read by the checks of the pending cap alone when
+// the update around it parks or spans client groups.
+func TestUnit_LargeState_ManyValuesPassThePendingChecks(t *testing.T) {
+	state := EncodeStateAsUpdateV2(pushedValues(), nil)
+	other := New(WithClientID(2))
+	text := other.GetText("t")
+	other.Transact(func(txn *Transaction) {
+		for range 10 {
+			text.Insert(txn, 0, "x", nil)
+		}
+	})
+	update, err := MergeUpdatesV2(state, EncodeStateAsUpdateV2(other, nil))
+	require.NoError(t, err)
+	for name, u := range map[string][]byte{"one group": state, "two groups": update} {
+		t.Run(name, func(t *testing.T) {
+			dec, err := newV2Decoder(u)
+			require.NoError(t, err)
+			walk := *dec
+			rest := *dec.restDec
+			walk.restDec = &rest
+			_, err = v2StructCount(&walk, true)
+			require.NoError(t, err, "the struct count")
+			got := New()
+			_, err = scanPendingGroupsV2(dec, StateVector{}, 0, nil, nil, 0, nil)
+			require.NoError(t, err, "the first pass")
+			require.NoError(t, ApplyUpdateV2(got, u, nil))
+			assert.Equal(t, pastItemLimit, got.GetArray("a").Len())
 		})
 	}
 }

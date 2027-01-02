@@ -22,16 +22,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Known limits
 
 - V2 run-length encoding can fit more than 1,048,576 structs in fewer bytes than
-  that, for example two map keys set in turn or many scattered deletions. Such a
-  V2 update is still refused, as its size cannot tell it from a hostile one. The
-  V1 encoding of the same document applies.
+  that, for example two map keys set in turn, or an array built by prepending and
+  then cleared. Such a V2 update is still refused, as its size cannot tell it
+  from a hostile one. The V1 encoding of the same document applies.
 
 ### Security
 
-- One V1 message can now make the decoder allocate about 80 times its size while
-  it applies, where the fixed cap stopped it near 160 MiB. Lower
-  `Server.MaxMessageBytes` and `Server.MaxUpdateBytes` (64 MiB by default) if
-  untrusted peers can connect and your documents are small.
+- **A hostile update can use much more memory and time than before.** The fixed
+  cap also bounded what one update could cost. A V1 update can now allocate
+  about 180 times its size, and most of that can stay in the document: 11 GiB
+  for a 64 MiB message. A V2 update can take about 700 times its size; the
+  bundled providers decode V1 only. If untrusted peers can connect, lower
+  `Server.MaxMessageBytes` and `Server.MaxUpdateBytes` (64 MiB by default) to
+  what your documents need, and set `Server.MaxIntegrateScan`, which has no
+  bound by default, to stop an update that is slow to integrate.
 
 ## [1.70.1] — 2027-01-01
 

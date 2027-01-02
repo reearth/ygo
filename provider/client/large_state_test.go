@@ -13,6 +13,9 @@ import (
 // A room whose stored state has more structs than a small update may claim
 // loads, and a client joins it and edits it.
 func TestClient_JoinsAStoredRoomOfOverAMillionStructs(t *testing.T) {
+	if testing.Short() || raceEnabled {
+		t.Skip("applies over a million structs; the coverage job runs it")
+	}
 	const structs = 1<<20 + 1000
 	src := crdt.New(crdt.WithClientID(1))
 	arr := src.GetArray("a")

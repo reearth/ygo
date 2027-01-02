@@ -8,11 +8,15 @@ changed.
 
 - **Peers on an older ygo still refuse such a state.** Upgrade the clients that
   join large rooms as well as the server.
-- **Check your message limit.** One hostile V1 message can now allocate about 80
-  times its size while it applies. With the default 64 MiB
-  `Server.MaxMessageBytes` that is about 5 GiB. Lower it, and
-  `Server.MaxUpdateBytes`, if untrusted peers can connect and your documents are
-  small.
+- **Check your limits if untrusted peers can connect.** One hostile V1 message
+  can now allocate about 180 times its size and keep most of it in the document:
+  11 GiB at the default 64 MiB `Server.MaxMessageBytes`. Lower that and
+  `Server.MaxUpdateBytes` to what your documents need, and set
+  `Server.MaxIntegrateScan`, which is off by default, to stop an update that is
+  slow to integrate.
+- **Do not apply V2 updates from untrusted sources without a small size limit.**
+  One can take about 700 times its size. The bundled providers decode V1 only,
+  so this concerns code that calls the V2 functions itself.
 - **V2 keeps a gap.** A V2 update that packs more than 1,048,576 structs into
   fewer bytes than that is still refused. Store such a document as V1.
 
