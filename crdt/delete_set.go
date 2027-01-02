@@ -273,7 +273,7 @@ func checkParkedDeletes(doc *Doc, b *pendingBudget) error {
 	if after <= limit || after <= before {
 		return nil
 	}
-	return ErrInvalidUpdate
+	return ErrPendingCap
 }
 
 // deleteSetOf reads the delete set of b's V1 or V2 update, where the walk of

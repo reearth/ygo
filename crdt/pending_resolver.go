@@ -284,7 +284,7 @@ func parkWithinUpdatePending(txn *Transaction, pending []*Item) error {
 			}
 		}
 		if s.pending != nil && len(s.pending.items) >= txn.doc.maxPendingItemsLimit() {
-			return ErrInvalidUpdate
+			return ErrPendingCap
 		}
 		if s.pending == nil {
 			s.pending = &pendingUpdate{missing: make(StateVector)}

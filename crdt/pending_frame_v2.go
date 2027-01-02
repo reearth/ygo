@@ -257,7 +257,7 @@ func scanPendingGroupsV2(d *v2Decoder, known StateVector, remaining int, clientR
 				} else if !parked.holds(client, clock, knownClock, end, f.gc) {
 					result.pending++
 					if clients == 1 && result.pending > remaining {
-						return result, ErrInvalidUpdate
+						return result, ErrPendingCap
 					}
 				}
 			}

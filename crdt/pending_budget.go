@@ -128,7 +128,7 @@ func (b *pendingBudget) check() error {
 			return nil
 		}
 		if !result.progressed {
-			return ErrInvalidUpdate
+			return ErrPendingCap
 		}
 	}
 	// An absent dependency cannot be supplied by a later scan. Record compact
@@ -161,7 +161,7 @@ func (b *pendingBudget) check() error {
 				if g.end > known.Clock(g.client) && !b.parked.holds(g.client, g.clock, known.Clock(g.client), g.end, g.gc) {
 					pending++
 					if pending > b.remaining {
-						return ErrInvalidUpdate
+						return ErrPendingCap
 					}
 				}
 				g.next(collect.sum)
@@ -508,7 +508,7 @@ func scanPendingGroupsBounded(s *pendingScanner, known StateVector, remaining in
 						result.permanent++
 					}
 					if result.permanent > remaining {
-						return result, ErrInvalidUpdate
+						return result, ErrPendingCap
 					}
 					blocked = true
 					clock = end
@@ -533,7 +533,7 @@ func scanPendingGroupsBounded(s *pendingScanner, known StateVector, remaining in
 						if clients == 1 && result.pending > remaining {
 							// No other group can fill this group's first blocked head. All
 							// following uncovered non-Skip structs remain permanently pending.
-							return result, ErrInvalidUpdate
+							return result, ErrPendingCap
 						}
 					}
 					if !blocked {

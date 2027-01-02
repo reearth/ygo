@@ -40,6 +40,12 @@ const (
 // ErrInvalidUpdate is returned when a binary update cannot be decoded.
 var ErrInvalidUpdate = errors.New("crdt: invalid update")
 
+// ErrPendingCap, wrapping ErrInvalidUpdate, reports an update refused, before
+// any change, because it would park more structs or delete ranges than
+// WithMaxPendingItems allows. The update itself is valid: it applies once the
+// document holds what it waits for.
+var ErrPendingCap = fmt.Errorf("%w: it would park more than the document allows", ErrInvalidUpdate)
+
 // ErrIntegrateScanBudget, wrapping ErrInvalidUpdate, reports an apply that
 // stopped partway at ApplyOptions.MaxIntegrateScan, keeping what it integrated.
 var ErrIntegrateScanBudget = fmt.Errorf("%w: its conflict scans pass the apply's bound", ErrInvalidUpdate)
