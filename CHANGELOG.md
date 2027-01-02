@@ -19,8 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`provider/websocket`: a peer that closes its connection while a write to it is
-  stuck leaves its room within about a second.** It stayed, with its presence and its connection
-  slot, until the write timed out.
+  stuck leaves its room within about a second.** It stayed, with its presence and
+  its connection slot, until the write timed out.
+- **`crdt`: a document holding a deleted run longer than 2^31-1 can be cloned and
+  written as V2.** V1 accepts such a run up to 2^53, as Yjs does, but the V2
+  decoder refused it. So `CloneDoc` failed, and `EncodeStateAsUpdateV2` and
+  `UpdateV1ToV2` wrote bytes that ygo could not read back. One forged update of a
+  few bytes is enough to put a document in that state.
 
 ### Documentation
 

@@ -38,6 +38,19 @@ cursor stayed visible to others, and its connection counted towards your limits,
 that message timed out, up to 10 seconds later. It now leaves within about a second.
 You do not need to change anything.
 
+### A small forged update could stop a document from being cloned
+
+**Who is affected:** servers that untrusted peers can reach, if they call
+`crdt.CloneDoc`, as the
+[hook that refuses an update by its result](README.md#refusing-an-update-by-its-result)
+does, or store documents as V2.
+
+A forged update of a few bytes can claim to delete billions of characters. ygo
+accepted it, as Yjs does, but could not read it back in V2. `CloneDoc` then failed
+for that document, so the hook could refuse every later edit, honest ones included,
+and a V2 state saved from it did not load. Both now work. Documents and V2 states
+that were affected need no repair: they load after the upgrade.
+
 ### Refusing content by kind
 
 The README now shows [how to refuse content by kind](README.md#refusing-content-by-kind),
