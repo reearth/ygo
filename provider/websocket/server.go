@@ -48,10 +48,7 @@ func (s *Server) safeHook(name string, fn func()) {
 	fn()
 }
 
-// defaultPeerWriteTimeout is the deadline on one WebSocket write when
-// Server.PeerWriteTimeout is not set. A peer that stops reading is detected
-// and disconnected within this window, so a slow reader cannot block the
-// broadcast loop for every other peer.
+// defaultPeerWriteTimeout is used when Server.PeerWriteTimeout is not set.
 const defaultPeerWriteTimeout = 10 * time.Second
 
 // closeFrameTimeout bounds the close frame sent for a cancel cause. A peer that
@@ -1287,22 +1284,9 @@ type Server struct {
 	// disables it. Messages OnPeerSend holds for the peer count against it.
 	PeerWriteQueueBytes int64
 
-	// PeerWriteTimeout is how long one message to a peer may take to send.
-	// Past it the connection is closed without a close frame, so the peer sees
-	// code 1006, and the peer leaves its room. The close frame that ends a
-	// refused peer has the same limit. Zero (the default) or a negative value
-	// uses 10 s.
-	//
-	// It covers the whole message, so a peer that reads steadily is also dropped
-	// when its link needs longer than this for the room's state, and again on
-	// every reconnect. For slow links, set it to the time the slowest one needs
-	// for the largest room state.
-	//
-	// A higher value has costs: a peer that stops reading stays in its room, and
-	// its queue in memory, for up to this long. Broadcasts queue while the
-	// message is sent, so they must fit PeerWriteQueueSize, past which
-	// SlowPeerPolicy applies, and PeerWriteQueueBytes, past which the peer is
-	// closed. Set before serving.
+	// PeerWriteTimeout is how long one message to a peer, such as the room's
+	// whole state, may take to send before the peer is dropped; zero or negative
+	// uses 10 s. Set before serving. The README covers the cost of raising it.
 	PeerWriteTimeout time.Duration
 
 	// SlowPeerPolicy selects the reaction when a peer's broadcast write queue

@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,16 +19,8 @@ import (
 )
 
 // TestInteg_PeerWriteTimeout_DropsASlowReaderAtTheConfiguredDeadline checks
-// that a peer whose write passes Server.PeerWriteTimeout is dropped at that
-// deadline: not before it, and not at the 10 s default. Each deadline plus the
-// margin stays under the default, and the 2.5 s one is past the one-second
-// bound on the close frame for a cancelled request context, so a drop at
-// either of those fails a case.
-//
-// As in TestInteg_WriterExit_TimedOutWriteTearsDownPeer, the client never
-// reads the unbuffered net.Pipe, so the server's first write blocks until its
-// deadline, and the client keeps sending, so only a closed connection ends the
-// peer's read loop.
+// that a peer that reads nothing is dropped at the deadline set, neither before
+// it nor at the 10 s default.
 func TestInteg_PeerWriteTimeout_DropsASlowReaderAtTheConfiguredDeadline(t *testing.T) {
 	t.Parallel()
 	// The margin covers scheduling: the peer is torn down once the write
@@ -118,9 +111,22 @@ func (c pacedConn) Read(b []byte) (int, error) {
 	return c.Conn.Read(b[:min(len(b), 32<<10)])
 }
 
+// deadlineConn records the longest write deadline set on a server connection.
+type deadlineConn struct {
+	net.Conn
+	longest *atomic.Int64
+}
+
+func (c deadlineConn) SetWriteDeadline(t time.Time) error {
+	if left := int64(time.Until(t)); left > c.longest.Load() {
+		c.longest.Store(left)
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+
 // TestInteg_PeerWriteTimeout_LetsASteadySlowReaderTakeTheRoomState checks that
-// a reader that never stops, but needs longer than the deadline for the room's
-// state, is cut off under a short deadline and served under a long one.
+// a reader that never stops, but needs longer than a short deadline for the
+// room's state, gets it under one past the 10 s default.
 func TestInteg_PeerWriteTimeout_LetsASteadySlowReaderTakeTheRoomState(t *testing.T) {
 	t.Parallel()
 	const stateBytes = 512 << 10 // 1.6 s at the reader's pace
@@ -150,11 +156,12 @@ func TestInteg_PeerWriteTimeout_LetsASteadySlowReaderTakeTheRoomState(t *testing
 			ts.Start()
 			defer ts.Close()
 
+			var longest atomic.Int64
 			dialer := pipeDialer(ln)
-			pipe := dialer.NetDial
-			dialer.NetDial = func(network, addr string) (net.Conn, error) {
-				conn, err := pipe(network, addr)
-				return pacedConn{conn}, err
+			dialer.NetDial = func(_, _ string) (net.Conn, error) {
+				server, client := net.Pipe()
+				ln.ch <- deadlineConn{server, &longest}
+				return pacedConn{client}, nil
 			}
 			conn, _, err := dialer.Dial("ws://pipe/slow-link-room", nil)
 			require.NoError(t, err)
@@ -176,6 +183,7 @@ func TestInteg_PeerWriteTimeout_LetsASteadySlowReaderTakeTheRoomState(t *testing
 				served = len(msg) >= stateBytes
 			}
 			require.Equal(t, c.served, served, "read ended with %v", err)
+			require.InDelta(t, c.timeout, longest.Load(), float64(c.timeout)/10, "the deadline set on the connection")
 		})
 	}
 }

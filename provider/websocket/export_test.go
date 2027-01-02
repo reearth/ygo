@@ -77,9 +77,7 @@ func MemoryPersistenceBackoffState(m *MemoryPersistence, room string) (failures 
 	return l.failures, l.retryAt
 }
 
-// DefaultPeerWriteTimeout is the deadline writeToConn sets on each write
-// when Server.PeerWriteTimeout is unset. Test-only: a test that bounds a
-// teardown bounds it against the number the server uses, not a copy of it.
+// DefaultPeerWriteTimeout is the write deadline when Server.PeerWriteTimeout is unset.
 const DefaultPeerWriteTimeout = defaultPeerWriteTimeout
 
 // PeerQueuedBytes reports the bytes charged to room's peers and its peer

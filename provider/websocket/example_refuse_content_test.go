@@ -1,6 +1,7 @@
 package websocket_test
 
 import (
+	"context"
 	"fmt"
 	"net/http/httptest"
 	"strings"
@@ -63,6 +64,11 @@ func ExampleServer_refuseByContent() {
 
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx) // also stops the sweeper RoomIdleTimeout starts
+	}()
 	conn, _, err := gws.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/doc", nil)
 	if err != nil {
 		panic(err)

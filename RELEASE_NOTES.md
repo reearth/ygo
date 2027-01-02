@@ -17,8 +17,8 @@ connection needs for your largest document:
 server.PeerWriteTimeout = time.Minute
 ```
 
-- A client that stops reading now stays in its room for up to that long, so do not
-  set it much higher than you need.
+- A client that stops reading is dropped only once a message to it has been stuck for
+  that long, so do not set it much higher than you need.
 - Edits by others queue while the document is being sent. A busy room may also need
   a larger `Server.PeerWriteQueueSize` (default 512 messages).
 
