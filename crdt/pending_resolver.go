@@ -263,7 +263,9 @@ func resolvePendingWaiters(txn *Transaction, pending []*Item) []*Item {
 // parkWithinUpdatePending parks what the update could not integrate, minus
 // clocks the queue already holds, as Yjs merges its pending structs, and
 // charges only those to the persistent cap, as a last guard behind the apply's
-// check.
+// check. It returns ErrInvalidUpdate, not ErrPendingCap, which promises an
+// unchanged document: only a struct of no length, which that check does not
+// count, gets here.
 func parkWithinUpdatePending(txn *Transaction, pending []*Item) error {
 	s := txn.doc.store
 	// The cover is built before the park adds to it, from the queue as it was.

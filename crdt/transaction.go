@@ -99,9 +99,10 @@ type Transaction struct {
 	// parkedItems are the structs this transaction parked; a failed apply's
 	// landed update carries the ones still parked, as the update it was handed does.
 	parkedItems []*Item
-	// parkedDeletes are the delete ranges this transaction parked, waiting for
-	// the structs they delete; a failed apply's landed update carries them too.
-	parkedDeletes DeleteSet
+	// parkedDeletes are the delete sets this transaction parked; a failed
+	// apply's landed update carries them too. They may share ranges with the
+	// decoded set, so nothing may change them.
+	parkedDeletes []DeleteSet
 }
 
 // changedStore reports whether t changed the store, parking included, which
@@ -120,10 +121,7 @@ func (t *Transaction) changesDoc() bool {
 // noteParkedDeletes records ds, which this transaction parked.
 func (t *Transaction) noteParkedDeletes(ds DeleteSet) {
 	t.parked = true
-	if t.parkedDeletes.clients == nil {
-		t.parkedDeletes = newDeleteSet()
-	}
-	t.parkedDeletes.Merge(ds)
+	t.parkedDeletes = append(t.parkedDeletes, ds)
 }
 
 // Ctx returns the context associated with this transaction. Transactions
@@ -148,8 +146,7 @@ func (t *Transaction) Ctx() context.Context {
 // that). A deleted type is no longer among its Parent's children or values,
 // which is how a caller drops those; a created type is, so leaving those out
 // needs the caller to know what existed before. It never names an internal
-// placeholder (a root not yet opened by name, or a nested type of an unknown
-// class).
+// placeholder (a root not yet opened by name).
 //
 // It reads only the committed transaction, so it is safe in OnAfterTransaction;
 // see Parent for walking from an entry. Each call returns a new slice.

@@ -659,7 +659,6 @@ func applyV2TxnWithin(txn *Transaction, update []byte, limit uint64) (retErr err
 		return ErrInvalidUpdate
 	}
 
-	var pending []*Item
 	if numClients > 1 {
 		// Fail before integrating anything: a later malformed group must not
 		// leave earlier, superseded groups applied; the walk also counts the
@@ -670,7 +669,6 @@ func applyV2TxnWithin(txn *Transaction, update []byte, limit uint64) (retErr err
 	} else {
 		budget.setSuperseded(nil)
 	}
-	superseded := budget.superseded
 	// The pending cap refuses an update before the apply changes anything, for
 	// its items (checkBeforeApply) or its delete ranges (checkParkedDeletes),
 	// both reading the update through the apply's one budget.
@@ -681,174 +679,14 @@ func applyV2TxnWithin(txn *Transaction, update []byte, limit uint64) (retErr err
 		return err
 	}
 	*dec.restDec = peek
-	applying = true
 
-	totalStructs := uint64(0)
-	for i := uint64(0); i < numClients; i++ {
-		numStructs, err := dec.restDec.ReadVarUint()
-		if err != nil {
-			return wrapUpdateErr(err)
-		}
-		totalStructs += numStructs
-		if totalStructs > limit {
-			return ErrInvalidUpdate
-		}
-		client, err := dec.readClient()
-		if err != nil {
-			return wrapUpdateErr(err)
-		}
-		clock, err := dec.restDec.ReadVarUint()
-		if err != nil {
-			return wrapUpdateErr(err)
-		}
-
-		existingEnd := sv.Clock(client)
-		drop := superseded.has(i)
-
-		for j := uint64(0); j < numStructs; j++ {
-			info, err := dec.readInfo()
-			if err != nil {
-				return wrapUpdateErr(err)
-			}
-
-			contentType := info & 0x1F
-
-			var item *Item
-			var contentLen int
-
-			switch contentType {
-			case 0: // GC (garbage collected)
-				l, err := dec.readLen()
-				if err != nil {
-					return wrapUpdateErr(err)
-				}
-				// Bounded before the replaced-group check, as every struct is,
-				// so apply refuses what the merge decoders refuse.
-				itemEnd, err := structEnd(clock, uint64(l))
-				if err != nil {
-					return err
-				}
-				if drop {
-					clock = itemEnd
-					continue
-				}
-				// Decode the GC struct into the same placeholder Item the V1
-				// decoder builds (update.go decodeItem, tag 0), so it flows
-				// through the identical clock-accounting, park and offset logic
-				// below instead of short-circuiting past it. As in Yjs, a GC
-				// struct adds nothing to the transaction's delete set.
-				//
-				// Short-circuiting once left nothing occupying the range in the
-				// client's struct list, and existingEnd never advanced, so every
-				// later struct from this client looked like a
-				// same-client clock gap and was parked in the permanent pending
-				// queue — waiting for a predecessor that was already in this
-				// same update. The V1 path has always appended the placeholder,
-				// and its comment names this exact failure ("so subsequent items
-				// in the group are not falsely gapped").
-				item = &Item{
-					ID:      ID{Client: client, Clock: clock},
-					Content: NewContentDeleted(l),
-					Deleted: true,
-				}
-				contentLen = l
-
-			case 10: // Skip struct: withheld clocks; advance the cursor only (see V1 decodeAndPark)
-				l, err := dec.restDec.ReadVarUint()
-				if err != nil {
-					return wrapUpdateErr(err)
-				}
-				if clock, err = structEnd(clock, l); err != nil {
-					return err
-				}
-				continue
-
-			default:
-				// Regular item
-				var derr error
-				item, contentLen, derr = decodeItemV2(dec, txn.doc, client, clock, info)
-				if derr != nil {
-					return wrapUpdateErr(derr)
-				}
-				if drop {
-					if clock, err = structEnd(clock, uint64(contentLen)); err != nil {
-						return err
-					}
-					continue
-				}
-			}
-
-			itemEnd, err := structEnd(clock, uint64(contentLen))
-			if err != nil {
-				return err
-			}
-			if itemEnd <= existingEnd {
-				clock = itemEnd
-				continue
-			}
-
-			offset := 0
-			if clock < existingEnd {
-				offset = int(existingEnd - clock)
-			}
-
-			// A predecessor may be deferred until a later client group in this
-			// same message. Resolve the bounded update before charging items to
-			// the cross-update pending limit.
-			if clock > existingEnd {
-				pending = append(pending, item)
-				clock = itemEnd
-				continue
-			}
-
-			// GC placeholders have no parent — add them straight to the store
-			// without linked-list integration, and advance existingEnd so the
-			// following structs in this group are not falsely gapped. Mirrors
-			// the V1 decoder (update.go). This is the half of #231's fix that
-			// keeps the client's struct list contiguous.
-			if item.Parent == nil && item.Deleted {
-				if offset > 0 {
-					item.ID.Clock += uint64(offset)
-					item.Content = item.Content.Splice(offset)
-				}
-				txn.doc.store.Append(item)
-				// A deferred move whose target is in this GC struct stops waiting.
-				txn.doc.store.resolvePendingMoves(txn, item.ID.Client)
-				existingEnd = itemEnd
-				clock = itemEnd
-				continue
-			}
-
-			// Items whose parent can't be resolved yet (cross-client
-			// reference to a group not yet decoded) are deferred.
-			if item.Parent == nil {
-				pending = append(pending, item)
-				clock = itemEnd
-				continue
-			}
-
-			// Defer if the right origin references a not-yet-integrated clock:
-			// V2 decodes client groups descending, so a higher-clientID item can
-			// reach here before its lower-clientID right neighbour exists. Without
-			// this the item integrates at the wrong position (permanent
-			// divergence, review finding C-2). Mirrors the V1 guard in update.go;
-			// only at offset==0 (a split's origins are necessarily satisfied).
-			if offset == 0 && item.OriginRight != nil &&
-				item.OriginRight.Clock >= txn.doc.store.NextClock(item.OriginRight.Client) {
-				pending = append(pending, item)
-				clock = itemEnd
-				continue
-			}
-
-			if offset == 0 && item.Origin != nil {
-				item.Left = txn.doc.store.getItemCleanEnd(txn, item.Origin.Client, item.Origin.Clock)
-			}
-
-			item.integrate(txn, offset)
-			existingEnd = itemEnd // track progress so subsequent items in the group are not falsely gapped
-			clock = itemEnd
-		}
+	var buf [8]*Item // a keystroke's structs need no allocation
+	items, err := decodeItemsV2(txn.doc, dec, sv, numClients, budget.superseded, buf[:0])
+	if err != nil {
+		return wrapUpdateErr(err)
 	}
+	applying = true
+	pending := integrateDecoded(txn, items, sv)
 
 	if err := resolveWithinUpdatePending(txn, pending); err != nil {
 		return err
@@ -856,15 +694,72 @@ func applyV2TxnWithin(txn *Transaction, update []byte, limit uint64) (retErr err
 
 	// Decode delete set
 	ds, err := decodeDeleteSetV2(dec)
-	if err != nil {
-		return wrapUpdateErr(err)
-	}
-	if unresolvableDs := ds.applyToPartial(txn); len(unresolvableDs.clients) > 0 {
-		txn.doc.store.parkDeletes(unresolvableDs)
-		txn.noteParkedDeletes(unresolvableDs)
-	}
+	return applyDecodedDeleteSet(txn, ds, err)
+}
 
-	return nil
+// decodeItemsV2 is decodeItems for a V2 update, whose limit dec carries.
+func decodeItemsV2(doc *Doc, dec *v2Decoder, sv StateVector, numClients uint64, superseded groupSet, items []*Item) ([]*Item, error) {
+	totalStructs := uint64(0)
+	for i := uint64(0); i < numClients; i++ {
+		numStructs, err := dec.restDec.ReadVarUint()
+		if err != nil {
+			return nil, err
+		}
+		totalStructs += numStructs
+		if totalStructs > dec.limit {
+			return nil, ErrInvalidUpdate
+		}
+		client, err := dec.readClient()
+		if err != nil {
+			return nil, err
+		}
+		clock, err := dec.restDec.ReadVarUint()
+		if err != nil {
+			return nil, err
+		}
+		held, drop := sv.Clock(client), superseded.has(i)
+		for j := uint64(0); j < numStructs; j++ {
+			info, err := dec.readInfo()
+			if err != nil {
+				return nil, err
+			}
+			var item *Item // nil for a Skip
+			var length uint64
+			switch info & 0x1F {
+			case 0: // GC: the placeholder item decodeItem builds
+				l, err := dec.readLen()
+				if err != nil {
+					return nil, err
+				}
+				length = uint64(l)
+				item = &Item{
+					ID:      ID{Client: client, Clock: clock},
+					Content: NewContentDeleted(l),
+					Deleted: true,
+				}
+			case 10: // Skip
+				if length, err = dec.restDec.ReadVarUint(); err != nil {
+					return nil, err
+				}
+			default:
+				var l int
+				if item, l, err = decodeItemV2(dec, doc, client, clock, info); err != nil {
+					return nil, err
+				}
+				if err := checkTypeRef(item.Content); err != nil {
+					return nil, err
+				}
+				length = uint64(l)
+			}
+			if clock, err = structEnd(clock, length); err != nil {
+				return nil, err
+			}
+			if !drop && item != nil && clock > held {
+				items = append(items, item)
+			}
+		}
+	}
+	return items, nil
 }
 
 func decodeItemV2(dec *v2Decoder, doc *Doc, client ClientID, clock uint64, info byte) (*Item, int, error) {
@@ -953,31 +848,11 @@ func decodeItemV2(dec *v2Decoder, doc *Doc, client ClientID, clock uint64, info 
 		Content:     content,
 	}
 
-	// Infer parent (and parentSub) from origin when not explicitly encoded.
-	// A keyed item written after the same key (LWW) has an origin and so no
-	// on-wire parentSub; it inherits the key from its left/origin neighbour.
-	// Without this the item integrates with an empty key and is dropped from
-	// the parent's itemMap → silent loss on V2. (#YMap-wire)
 	if item.Parent == nil {
-		if origin != nil {
-			if oi := doc.store.Find(*origin); oi != nil {
-				item.Parent = oi.Parent
-				if item.ParentSub == nil {
-					item.ParentSub = oi.ParentSub
-				}
-			}
-		} else if originRight != nil {
-			if ori := doc.store.Find(*originRight); ori != nil {
-				item.Parent = ori.Parent
-				if item.ParentSub == nil {
-					item.ParentSub = ori.ParentSub
-				}
-			}
-		}
+		inheritParent(doc.store, item)
 	}
 
-	// item.Parent may be nil when origin items belong to a client group not
-	// yet decoded in this update. The caller retries these after all groups.
+	// item.Parent may still be nil when it comes from a struct of this update.
 	return item, content.Len(), nil
 }
 
@@ -1168,46 +1043,57 @@ func decodeTypeContentV2(dec *v2Decoder, doc *Doc, typeRef byte) (*abstractType,
 	}
 }
 
-func decodeDeleteSetV2(dec *v2Decoder) (DeleteSet, error) {
-	ds := newOrderedDeleteSet()
+// decodeDeleteSetV2 is decodeDeleteSet for V2, with the same result after an error.
+func decodeDeleteSetV2(dec *v2Decoder) (ds DeleteSet, err error) {
+	defer func() {
+		for c := range ds.clients {
+			ds.sortAndCompact(c)
+		}
+	}()
 	n, err := dec.restDec.ReadVarUint()
 	if err != nil {
-		return ds, err
+		return newOrderedDeleteSet(), err
 	}
-	if n > dec.limit {
-		return ds, ErrInvalidUpdate
+	// A counting first pass sizes every list once, as in decodeDeleteSet; it reads
+	// the rest decoder, which is restored after it unless the pass added nothing.
+	rest, cur := *dec.restDec, dec.dsCurrVal
+	tally := rangeTally{room: int(min(n, uint64(dec.restDec.Remaining()/4)))}
+	scanErr := readDeleteSetV2(dec, n, tally.count)
+	if len(tally.clients) == 0 {
+		return newOrderedDeleteSet(), scanErr
 	}
-	for i := uint64(0); i < n; i++ {
+	*dec.restDec, dec.dsCurrVal = rest, cur
+	tally.merge()
+	ds = tally.deleteSet()
+	err = readDeleteSetV2(dec, n, func(client ClientID, r DeleteRange, _ bool) {
+		ds.appendDecoded(client, r, &tally)
+	})
+	return ds, err
+}
+
+// readDeleteSetV2 is readDeleteSet for V2.
+func readDeleteSetV2(dec *v2Decoder, n uint64, add func(client ClientID, r DeleteRange, first bool)) error {
+	for range n {
 		dec.resetDsCurVal()
 		clientU, err := dec.restDec.ReadVarUint()
 		if err != nil {
-			return ds, err
+			return err
 		}
 		numRanges, err := dec.restDec.ReadVarUint()
 		if err != nil {
-			return ds, err
+			return err
 		}
-		if numRanges > dec.limit {
-			return ds, ErrInvalidUpdate
-		}
-		client := ClientID(clientU)
-		for j := uint64(0); j < numRanges; j++ {
+		for j := range numRanges {
 			clock, err := dec.readDsClock()
 			if err != nil {
-				return ds, err
+				return err
 			}
 			length, err := dec.readDsLen()
 			if err != nil {
-				return ds, err
+				return err
 			}
-			if _, seen := ds.clients[client]; !seen {
-				ds.order = append(ds.order, client) // Yjs applies a delete set in its encoded order
-			}
-			ds.clients[client] = append(ds.clients[client], DeleteRange{Clock: clock, Len: length})
+			add(ClientID(clientU), DeleteRange{Clock: clock, Len: length}, j == 0)
 		}
 	}
-	for c := range ds.clients {
-		ds.sortAndCompact(c)
-	}
-	return ds, nil
+	return nil
 }

@@ -268,7 +268,7 @@ func scanPendingGroupsV1(update []byte, known StateVector, remaining int, client
 				} else if !parked.holds(client, clock, knownClock, end, f.gc) {
 					result.pending++
 					if clients == 1 && result.pending > remaining {
-						return result, ErrInvalidUpdate
+						return result, ErrPendingCap
 					}
 				}
 			}

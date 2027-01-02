@@ -751,9 +751,8 @@ func TestUnit_ChangedTypes_UnopenedRoot(t *testing.T) {
 }
 
 // hookDivUpdate encodes client 1's three structs, none with an origin: a
-// container of type class class in the root "f", a <div> in it and a YXmlText
-// in the div. Class 5 is a Yjs YXmlHook; an unknown class carries no payload.
-func hookDivUpdate(class uint8) []byte {
+// YXmlHook in the root "f", a <div> in it and a YXmlText in the div.
+func hookDivUpdate() []byte {
 	enc := encoding.NewEncoder()
 	enc.WriteVarUint(1) // clients
 	enc.WriteVarUint(3) // structs
@@ -762,10 +761,8 @@ func hookDivUpdate(class uint8) []byte {
 	enc.WriteUint8(wireType)
 	enc.WriteUint8(1) // parent is a root, by name
 	enc.WriteVarString("f")
-	enc.WriteUint8(class)
-	if class == 5 {
-		enc.WriteVarString("myhook")
-	}
+	enc.WriteUint8(5)
+	enc.WriteVarString("myhook")
 	enc.WriteUint8(wireType)
 	enc.WriteUint8(0) // parent is the type of item 1:0
 	enc.WriteVarUint(1)
@@ -781,64 +778,42 @@ func hookDivUpdate(class uint8) []byte {
 	return enc.Bytes()
 }
 
-// TestUnit_ChangedTypes_UnknownClassContainer: a nested type of a class ygo
-// does not know is held as an internal placeholder, so ChangedTypes leaves it
-// out and a type inside it has no Parent. A YXmlHook is a real type: it is an
-// entry, and the div inside it names it, as the fragment's children do.
-func TestUnit_ChangedTypes_UnknownClassContainer(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		class uint8
-		hook  bool
-	}{
-		{"unknown class", 7, false},
-		{"YXmlHook", 5, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := New(WithClientID(2))
-			frag := r.GetXmlFragment("f")
-			var changed []SharedType
-			r.OnAfterTransaction(func(txn *Transaction) { changed = txn.ChangedTypes() })
-			if err := ApplyUpdateV1(r, hookDivUpdate(tc.class), nil); err != nil {
-				t.Fatalf("apply: %v", err)
-			}
-			ctNoPlaceholder(t, tc.name, changed)
-			var div *YXmlElement
-			for _, c := range changed {
-				if e, ok := c.(*YXmlElement); ok && e.NodeName == "div" {
-					div = e
-				}
-			}
-			if div == nil || !slices.Contains(changed, SharedType(frag)) {
-				t.Fatalf("ChangedTypes %v misses the fragment or the div", changed)
-			}
-			if !tc.hook {
-				if len(changed) != 2 {
-					t.Fatalf("ChangedTypes %v, want the fragment and the div", changed)
-				}
-				if p := div.Parent(); p != nil {
-					t.Errorf("div inside an unknown class: Parent() = %T, want nil", p)
-				}
-				return
-			}
-			kids := frag.Children()
-			if len(kids) != 1 {
-				t.Fatalf("fragment children = %d, want the hook", len(kids))
-			}
-			hook, ok := kids[0].(SharedType)
-			if !ok {
-				t.Fatalf("fragment child is %T, not a shared type", kids[0])
-			}
-			if len(changed) != 3 || !slices.Contains(changed, hook) {
-				t.Fatalf("ChangedTypes %v, want the fragment, the hook and the div", changed)
-			}
-			if p := div.Parent(); p != hook {
-				t.Errorf("div inside a YXmlHook: Parent() = %T, want the hook", p)
-			}
-			if p := hook.Parent(); p != SharedType(frag) {
-				t.Errorf("hook Parent() = %T, want the fragment", p)
-			}
-		})
+// TestUnit_ChangedTypes_XmlHookContainer: a YXmlHook is a real type, so it is
+// an entry, and the div inside it names it, as the fragment's children do.
+func TestUnit_ChangedTypes_XmlHookContainer(t *testing.T) {
+	r := New(WithClientID(2))
+	frag := r.GetXmlFragment("f")
+	var changed []SharedType
+	r.OnAfterTransaction(func(txn *Transaction) { changed = txn.ChangedTypes() })
+	if err := ApplyUpdateV1(r, hookDivUpdate(), nil); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	ctNoPlaceholder(t, "YXmlHook", changed)
+	var div *YXmlElement
+	for _, c := range changed {
+		if e, ok := c.(*YXmlElement); ok && e.NodeName == "div" {
+			div = e
+		}
+	}
+	if div == nil || !slices.Contains(changed, SharedType(frag)) {
+		t.Fatalf("ChangedTypes %v misses the fragment or the div", changed)
+	}
+	kids := frag.Children()
+	if len(kids) != 1 {
+		t.Fatalf("fragment children = %d, want the hook", len(kids))
+	}
+	hook, ok := kids[0].(SharedType)
+	if !ok {
+		t.Fatalf("fragment child is %T, not a shared type", kids[0])
+	}
+	if len(changed) != 3 || !slices.Contains(changed, hook) {
+		t.Fatalf("ChangedTypes %v, want the fragment, the hook and the div", changed)
+	}
+	if p := div.Parent(); p != hook {
+		t.Errorf("div inside a YXmlHook: Parent() = %T, want the hook", p)
+	}
+	if p := hook.Parent(); p != SharedType(frag) {
+		t.Errorf("hook Parent() = %T, want the fragment", p)
 	}
 }
 

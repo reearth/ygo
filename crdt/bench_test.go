@@ -289,6 +289,52 @@ func BenchmarkApplyUpdateV2_Bulk(b *testing.B) {
 	}
 }
 
+// BenchmarkApplyUpdateV1_Small applies a one-keystroke V1 update, a single
+// one-character struct, to a fresh document on every iteration.
+func BenchmarkApplyUpdateV1_Small(b *testing.B) {
+	src, _ := buildTextDocBulk(1)
+	benchApplyUpdate(b, EncodeStateAsUpdateV1(src, nil), ApplyUpdateV1)
+}
+
+// BenchmarkApplyUpdateV2_Small is BenchmarkApplyUpdateV1_Small in V2.
+func BenchmarkApplyUpdateV2_Small(b *testing.B) {
+	src, _ := buildTextDocBulk(1)
+	benchApplyUpdate(b, EncodeStateAsUpdateV2(src, nil), ApplyUpdateV2)
+}
+
+// BenchmarkApplyUpdateV1_ManyStructs applies a V1 update of 20,000
+// one-character structs from one client, typed backwards so none merge, to a
+// fresh document on every iteration.
+func BenchmarkApplyUpdateV1_ManyStructs(b *testing.B) {
+	benchApplyUpdate(b, EncodeStateAsUpdateV1(manyStructsDoc(), nil), ApplyUpdateV1)
+}
+
+// BenchmarkApplyUpdateV2_ManyStructs is BenchmarkApplyUpdateV1_ManyStructs in V2.
+func BenchmarkApplyUpdateV2_ManyStructs(b *testing.B) {
+	benchApplyUpdate(b, EncodeStateAsUpdateV2(manyStructsDoc(), nil), ApplyUpdateV2)
+}
+
+func manyStructsDoc() *Doc {
+	doc := newTestDoc(1)
+	text := doc.GetText("t")
+	doc.Transact(func(txn *Transaction) {
+		for range 20_000 {
+			text.Insert(txn, 0, "x", nil)
+		}
+	})
+	return doc
+}
+
+func benchApplyUpdate(b *testing.B, update []byte, apply func(*Doc, []byte, any) error) {
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if err := apply(newTestDoc(2), update, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // BenchmarkMergeUpdatesV1 encodes 10 small V1 updates (100 chars each) and
 // then merges them into a single update on each iteration.
 func BenchmarkMergeUpdatesV1(b *testing.B) {
@@ -312,6 +358,42 @@ func BenchmarkMergeUpdatesV1(b *testing.B) {
 			b.Fatal(err)
 		}
 		_ = merged
+	}
+}
+
+// BenchmarkEncodeStateVectorFromUpdate reads the state vector of 10 clients'
+// merged updates (100 chars each).
+func BenchmarkEncodeStateVectorFromUpdate(b *testing.B) {
+	var v1, v2 [][]byte
+	for i := 0; i < 10; i++ {
+		doc, _ := buildTextDocWithClient(uint64(i+1), 100)
+		v1 = append(v1, EncodeStateAsUpdateV1(doc, nil))
+		v2 = append(v2, EncodeStateAsUpdateV2(doc, nil))
+	}
+	merged1, err := MergeUpdatesV1(v1...)
+	if err != nil {
+		b.Fatal(err)
+	}
+	merged2, err := MergeUpdatesV2(v2...)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, bc := range []struct {
+		name   string
+		update []byte
+		encode func([]byte) ([]byte, error)
+	}{
+		{"V1", merged1, EncodeStateVectorFromUpdate},
+		{"V2", merged2, EncodeStateVectorFromUpdateV2},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := bc.encode(bc.update); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 
