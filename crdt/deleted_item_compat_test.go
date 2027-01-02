@@ -33,8 +33,8 @@ func TestCompat_DeletedItem_StoreTransactionAndSnapshotMatchYjs(t *testing.T) {
 	for _, fx := range fixtures {
 		for _, format := range []string{"v1", "v2"} {
 			t.Run(fx.Name+"/"+format, func(t *testing.T) {
-				if fx.Length > math.MaxInt32 {
-					t.Skip("the decoders refuse spans past 2^31-1 until lengths are uint64")
+				if fx.Length > math.MaxInt {
+					t.Skip("a length is an int, 32 bits wide here")
 				}
 				doc := New(WithClientID(99), WithGC(fx.GC))
 				require.NoError(t, ApplyUpdateV1(doc, mustHex(t, fx.Prior), nil))

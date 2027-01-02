@@ -297,10 +297,9 @@ func (d *v2Decoder) readLen() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	// Guard against silent wrap: uint64 values larger than MaxInt32 would
-	// produce a negative int on 32-bit platforms and a misleading huge value
-	// on 64-bit platforms that bypasses downstream bounds checks.
-	if v > math.MaxInt32 {
+	// As long as V1 takes (a struct from clock 0 may end at 2^53), within the
+	// platform's int.
+	if v > maxSafeInteger+1 || v > math.MaxInt {
 		return 0, ErrInvalidUpdate
 	}
 	return int(v), nil
