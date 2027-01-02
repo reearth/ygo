@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"bytes"
+	"math"
 	"strings"
 	"unicode/utf8"
 
@@ -89,6 +90,12 @@ func (c *ContentDeleted) Splice(offset int) Content {
 	right := &ContentDeleted{c.length - offset}
 	c.length = offset
 	return right
+}
+
+// joins reports whether the lengths of c and next add up within an int, which
+// is 32 bits wide on some platforms.
+func (c *ContentDeleted) joins(next *ContentDeleted) bool {
+	return c.length <= math.MaxInt-next.length
 }
 
 // ContentString holds a run of UTF-8 text from a single client.
@@ -430,13 +437,21 @@ func (c *ContentMove) Splice(_ int) Content { panic("crdt: ContentMove is not sp
 // contentSkip is a decode-only placeholder for V1 skip structs (tag 10).
 // Skip structs represent clock ranges the sender intentionally omits.
 // They are consumed during decoding and never stored in the document.
-type contentSkip struct{ length int }
+type contentSkip struct{ length uint64 }
 
-func (s *contentSkip) Len() int          { return s.length }
+func (s *contentSkip) Len() int          { return int(s.length) } // structLen gives it whole
 func (s *contentSkip) IsCountable() bool { return false }
 func (s *contentSkip) Copy() Content     { return &contentSkip{s.length} }
 func (s *contentSkip) Splice(_ int) Content {
 	panic("crdt: contentSkip is not splittable")
+}
+
+// structLen is c's length in clocks, which for a skip can be past a 32-bit int.
+func structLen(c Content) uint64 {
+	if s, ok := c.(*contentSkip); ok {
+		return s.length
+	}
+	return uint64(c.Len())
 }
 
 // writeSubdocOpts writes a subdocument's opts after its guid as Yjs

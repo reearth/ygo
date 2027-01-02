@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.72.1] — 2027-01-02
+
+### Fixed
+
+- **`crdt`: 32-bit builds no longer misread a struct longer than 2^31-1.** The V1
+  decoder cut the length to 32 bits, so a deleted run of 2^32+5 was read as 5, and
+  one of 2^31 as negative. It now returns `ErrInvalidUpdate`, as the V2 decoder
+  does. A skip that long keeps its full length. Deleted runs and GC structs are
+  no longer joined into one longer than 2^31-1, which gave the document a wrong
+  state vector and made `CloneDoc` fail. 64-bit builds are not affected.
+
 ## [1.72.0] — 2027-01-02
 
 ### Added

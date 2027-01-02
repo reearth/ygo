@@ -57,7 +57,7 @@ func decodeStructsV1(scratch *Doc, update []byte) (map[ClientID][]*Item, DeleteS
 			if err != nil {
 				return nil, DeleteSet{}, wrapUpdateErr(err)
 			}
-			if clock, err = structEnd(clock, uint64(item.Content.Len())); err != nil {
+			if clock, err = structEnd(clock, structLen(item.Content)); err != nil {
 				return nil, DeleteSet{}, err
 			}
 			// Skip structs are clock-range placeholders, not content. Drop them

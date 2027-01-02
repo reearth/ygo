@@ -67,6 +67,27 @@ jobs:
       - name: CGo-free build (pure Go)
         run: CGO_ENABLED=0 go build ./persistence/sqlite/... ./cmd/ygo-server/...
 
+  # An int is 32 bits wide here, and struct lengths on the wire are not. The
+  # runner executes 386 binaries natively; -race does not support 386.
+  test-32bit:
+    name: Test (32-bit)
+    runs-on: ubuntu-latest
+    env:
+      GOARCH: "386"
+      CGO_ENABLED: "0"
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: "1.23"
+          cache: true
+      - run: go vet ./...
+      - run: go test -timeout 180s ./crdt ./encoding ./sync ./awareness ./internal/...
+
   # mobile/ is its own module: golang.org/x/mobile, which gomobile bind needs in
   # the module graph, requires a newer Go than the root module's floor.
   mobile:
