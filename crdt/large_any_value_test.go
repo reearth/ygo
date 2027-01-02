@@ -11,6 +11,9 @@ import (
 
 // A value of any size a document takes must load again, however it is nested.
 func TestUnit_LargeAnyValue_LoadsAgain(t *testing.T) {
+	if testing.Short() || raceEnabled {
+		t.Skip("slow under the race detector; the coverage job runs it")
+	}
 	const n = 150_000
 	list, object := make([]any, n), make(map[string]any, n)
 	for i := range n {
