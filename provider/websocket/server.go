@@ -48,10 +48,11 @@ func (s *Server) safeHook(name string, fn func()) {
 	fn()
 }
 
-// writeTimeout is applied to every individual WebSocket write. A peer that
-// stops reading will be detected and disconnected within this window, preventing
-// a slow-reader from blocking the broadcast loop for all other peers.
-const writeTimeout = 10 * time.Second
+// defaultPeerWriteTimeout is the deadline on one WebSocket write when
+// Server.PeerWriteTimeout is not set. A peer that stops reading is detected
+// and disconnected within this window, so a slow reader cannot block the
+// broadcast loop for every other peer.
+const defaultPeerWriteTimeout = 10 * time.Second
 
 // closeFrameTimeout bounds the close frame sent for a cancel cause. A peer that
 // cannot take a control frame this quickly is not reading anyway.
@@ -177,6 +178,14 @@ func (s *Server) peerWriteQueueSize() int {
 		return s.PeerWriteQueueSize
 	}
 	return defaultPeerWriteQueueSize
+}
+
+// peerWriteTimeout returns the configured per-write deadline or the default.
+func (s *Server) peerWriteTimeout() time.Duration {
+	if s.PeerWriteTimeout > 0 {
+		return s.PeerWriteTimeout
+	}
+	return defaultPeerWriteTimeout
 }
 
 // SlowPeerPolicy selects how the server reacts when a peer's broadcast write
@@ -1277,6 +1286,23 @@ type Server struct {
 	// alone lets one peer pin many full-state frames; zero or negative
 	// disables it. Messages OnPeerSend holds for the peer count against it.
 	PeerWriteQueueBytes int64
+
+	// PeerWriteTimeout is how long one message to a peer may take to send.
+	// Past it the connection is closed without a close frame, so the peer sees
+	// code 1006, and the peer leaves its room. Zero (the default) or a negative
+	// value uses 10 s.
+	//
+	// It covers the whole message, so a peer that reads steadily is also dropped
+	// when its link needs longer than this for the room's state, and again on
+	// every reconnect. For slow links, set it to the time the slowest one needs
+	// for the largest room state. A close frame sent after queued messages has
+	// the same limit, and one sent ahead of them keeps its own of one second.
+	//
+	// A higher value has costs: a peer that stops reading stays in its room, and
+	// its queue in memory, for up to this long. Broadcasts queue while the
+	// message is sent, so PeerWriteQueueSize and PeerWriteQueueBytes must hold
+	// them, or SlowPeerPolicy applies. Set before serving.
+	PeerWriteTimeout time.Duration
 
 	// SlowPeerPolicy selects the reaction when a peer's broadcast write queue
 	// overflows: SlowPeerDisconnect (default) closes the connection; SlowPeerResync

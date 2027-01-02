@@ -248,7 +248,7 @@ ygo bundles its own WebSocket and HTTP providers as first-party packages with a 
 | **Update broadcast** | ✅ | ✅ | — |
 | **Awareness handling** | ✅ | ✅ | — |
 | **Auth message (type 2)** | ❌ Not handled — unknown message type | ✅ Silently ignored (`case msgAuth`) | ygo matches y-websocket JS behavior |
-| **Broadcast strategy** | ✅ Per-peer tokio sink task via `broadcast::channel` (buffered, capacity 32) | ✅ Per-peer goroutine with 10-second write deadline | Both avoid serial blocking on slow peers |
+| **Broadcast strategy** | ✅ Per-peer tokio sink task via `broadcast::channel` (buffered, capacity 32) | ✅ Per-peer goroutine with a write deadline (`Server.PeerWriteTimeout`, default 10 s) | Both avoid serial blocking on slow peers |
 | **Max connections (server-wide)** | ❌ No limit | ✅ `Server.MaxConnections` — returns 503 before upgrade | **ygo ahead** |
 | **Max peers per room** | ❌ No limit | ✅ `Server.MaxPeersPerRoom` — returns 503 before upgrade | **ygo ahead** |
 | **Graceful shutdown** | ❌ No drain — dropping `BroadcastGroup` terminates abruptly | ✅ `Server.Shutdown(ctx)` closes all peers and waits for goroutines to drain | **ygo ahead** |

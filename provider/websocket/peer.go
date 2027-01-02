@@ -543,6 +543,9 @@ func (p *peer) enqueueClose(code int, reason string) {
 // peer still reading what came before the frame is then lingered (lingerClose).
 const closeHandshakeTimeout = 5 * time.Second
 
+// lingerTimeout is how long lingerClose waits for the peer to close.
+const lingerTimeout = 10 * time.Second
+
 // sendCloseFrame writes the queued close frame and leaves the connection to the
 // closing handshake (RFC 6455, section 1.4): the read loop drops input until the
 // peer's close frame arrives or closeHandshakeTimeout passes. Closing the socket
@@ -552,7 +555,7 @@ func (p *peer) sendCloseFrame() {
 	p.wmu.Lock()
 	code, reason := p.closeCode, p.closeReason
 	p.wmu.Unlock()
-	if code == 0 || !p.writeClose(code, reason, writeTimeout) || p.startCloseWait() != nil {
+	if code == 0 || !p.writeClose(code, reason, p.server.peerWriteTimeout()) || p.startCloseWait() != nil {
 		p.closeConn()
 	}
 }
@@ -655,7 +658,7 @@ func (p *peer) closeWith(code int, reason string) {
 
 // lingerClose ends the connection of a peer that did not answer a close frame
 // in time, without the reset that would discard what it has yet to read: it
-// shuts the write side, then drops input until the peer closes, writeTimeout
+// shuts the write side, then drops input until the peer closes, lingerTimeout
 // passes or the server shuts down. Over TLS CloseWrite sends only close_notify,
 // which ends the stream for the peer too.
 func (p *peer) lingerClose() { linger(p.conn.NetConn(), p.server.shutdownCh) }
@@ -681,7 +684,7 @@ func linger(nc net.Conn, shutdown <-chan struct{}) {
 	if !ok || half.CloseWrite() != nil {
 		return
 	}
-	if nc.SetReadDeadline(time.Now().Add(writeTimeout)) == nil {
+	if nc.SetReadDeadline(time.Now().Add(lingerTimeout)) == nil {
 		_, _ = io.Copy(io.Discard, nc)
 	}
 }
@@ -1301,7 +1304,7 @@ func (p *peer) writeToConn(data []byte) bool {
 			enc.WriteRaw(data)
 		})
 	}
-	if err := p.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+	if err := p.conn.SetWriteDeadline(time.Now().Add(p.server.peerWriteTimeout())); err != nil {
 		p.server.log().Debug("set write deadline failed; closing", "room", p.roomName, "err", err)
 		p.closeConn()
 		return false
