@@ -302,18 +302,27 @@ func BenchmarkApplyUpdateV2_Small(b *testing.B) {
 	benchApplyUpdate(b, EncodeStateAsUpdateV2(src, nil), ApplyUpdateV2)
 }
 
-// BenchmarkApplyUpdateV1_Large applies a V1 update of 200,000 one-character
-// structs from one client, twice the default pending cap, to a fresh document
-// on every iteration.
-func BenchmarkApplyUpdateV1_Large(b *testing.B) {
-	src, _ := buildTextDoc(200_000)
-	benchApplyUpdate(b, EncodeStateAsUpdateV1(src, nil), ApplyUpdateV1)
+// BenchmarkApplyUpdateV1_ManyStructs applies a V1 update of 20,000
+// one-character structs from one client, typed backwards so none merge, to a
+// fresh document on every iteration.
+func BenchmarkApplyUpdateV1_ManyStructs(b *testing.B) {
+	benchApplyUpdate(b, EncodeStateAsUpdateV1(manyStructsDoc(), nil), ApplyUpdateV1)
 }
 
-// BenchmarkApplyUpdateV2_Large is BenchmarkApplyUpdateV1_Large in V2.
-func BenchmarkApplyUpdateV2_Large(b *testing.B) {
-	src, _ := buildTextDoc(200_000)
-	benchApplyUpdate(b, EncodeStateAsUpdateV2(src, nil), ApplyUpdateV2)
+// BenchmarkApplyUpdateV2_ManyStructs is BenchmarkApplyUpdateV1_ManyStructs in V2.
+func BenchmarkApplyUpdateV2_ManyStructs(b *testing.B) {
+	benchApplyUpdate(b, EncodeStateAsUpdateV2(manyStructsDoc(), nil), ApplyUpdateV2)
+}
+
+func manyStructsDoc() *Doc {
+	doc := newTestDoc(1)
+	text := doc.GetText("t")
+	doc.Transact(func(txn *Transaction) {
+		for range 20_000 {
+			text.Insert(txn, 0, "x", nil)
+		}
+	})
+	return doc
 }
 
 func benchApplyUpdate(b *testing.B, update []byte, apply func(*Doc, []byte, any) error) {
