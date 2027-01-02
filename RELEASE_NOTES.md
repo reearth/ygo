@@ -12,6 +12,11 @@ document then told its peers it held edits it did not, and `crdt.CloneDoc` could
 Such a run is now refused when it is too long for the platform, and two runs are joined
 only when the result fits.
 
+Three other numbers in an update were cut short in the same way: the length in an array
+move, and the key number and string length in a V2 update. A forged one could leave a
+document that no longer loaded, or one with different content than its peers. They are
+now read as on a 64-bit build.
+
 **What to do:** upgrade. A document that was already damaged is not repaired: replace it
 with a copy from a peer or a backup.
 

@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does. A skip that long keeps its full length. Deleted runs and GC structs are
   no longer joined into one longer than 2^31-1, which gave the document a wrong
   state vector and made `CloneDoc` fail. 64-bit builds are not affected.
+- **`crdt`: 32-bit builds no longer cut three other numbers in an update to 32
+  bits.** A move with a target length of 2^31 left a document whose own state could
+  not be loaded, and one of 2^32+1 gave a different order than on 64-bit builds.
+  In V2 updates, a key clock of 2^32 was taken for the first key, and a string
+  length of 2^32+1 was read as 1. All three now give the same document as on
+  64-bit builds.
 
 ## [1.72.0] — 2027-01-02
 

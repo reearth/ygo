@@ -1,6 +1,7 @@
 package crdt
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"testing"
@@ -125,4 +126,87 @@ func TestUnit_LongStructV1_SkipPastInt(t *testing.T) {
 	again := New()
 	require.NoError(t, ApplyUpdateV1(again, merged, nil))
 	require.Equal(t, uint64(length), again.store.pending.items[0].ID.Clock)
+}
+
+// TestUnit_Move_TargetLenPastInt checks that a move whose target length is more
+// than an int holds moves the whole target, and that the document reloads.
+func TestUnit_Move_TargetLenPastInt(t *testing.T) {
+	src := New(WithClientID(9))
+	arr := src.GetArray("a")
+	src.Transact(func(txn *Transaction) { arr.Push(txn, []any{"x", "y", "z"}) })
+	run := EncodeStateAsUpdateV1(src, nil)
+
+	mover := New(WithClientID(5))
+	require.NoError(t, ApplyUpdateV1(mover, run, nil))
+	moved := mover.GetArray("a")
+	mover.Transact(func(txn *Transaction) { moved.Move(txn, 0, 3) })
+	moveV1 := EncodeStateAsUpdateV1(mover, src.StateVector())
+	moveV2 := EncodeStateAsUpdateV2(mover, src.StateVector())
+
+	for _, tc := range []struct {
+		length uint64
+		want   []any
+	}{
+		{1, []any{"y", "z", "x"}},
+		{1 << 31, []any{"x", "y", "z"}},
+		{1<<32 + 1, []any{"x", "y", "z"}},
+		{1<<32 + 2, []any{"x", "y", "z"}},
+	} {
+		// Both formats end with the target length and an empty delete set.
+		forge := func(update []byte) []byte {
+			head, ok := bytes.CutSuffix(update, []byte{1, 0})
+			require.True(t, ok)
+			return append(bytes.Clone(head), encoding.EncodeBytes(func(enc *encoding.Encoder) {
+				enc.WriteVarUint(tc.length)
+				enc.WriteVarUint(0)
+			})...)
+		}
+		for name, apply := range map[string]func(*Doc) error{
+			"V1": func(doc *Doc) error { return ApplyUpdateV1(doc, forge(moveV1), nil) },
+			"V2": func(doc *Doc) error { return ApplyUpdateV2(doc, forge(moveV2), nil) },
+		} {
+			t.Run(fmt.Sprintf("%s/length %d", name, tc.length), func(t *testing.T) {
+				doc := New()
+				require.NoError(t, ApplyUpdateV1(doc, run, nil))
+				require.NoError(t, apply(doc))
+				require.Equal(t, tc.want, doc.GetArray("a").ToSlice())
+				requireReloads(t, doc)
+			})
+		}
+	}
+}
+
+// TestUnit_KeyClockV2_PastInt checks that a key clock more than an int holds
+// reads a new key, and is not taken for a key already read.
+func TestUnit_KeyClockV2_PastInt(t *testing.T) {
+	for _, keyClock := range []int64{1, 1 << 31, 1 << 32} {
+		t.Run(fmt.Sprint(keyClock), func(t *testing.T) {
+			enc := newV2Encoder()
+			enc.restEnc.WriteVarUint(1) // clients
+			enc.restEnc.WriteVarUint(3) // structs
+			enc.writeClient(9)
+			enc.restEnc.WriteVarUint(0)
+			enc.writeInfo(wireFormat)
+			enc.writeParentInfo(true)
+			enc.writeString("body")
+			enc.writeKey("bold")
+			enc.restEnc.WriteAny(true)
+			enc.writeInfo(wireFormat | flagHasOrigin)
+			enc.writeLeftID(ID{Client: 9, Clock: 0})
+			enc.keyClockEnc.Write(keyClock)
+			enc.writeString("italic")
+			enc.restEnc.WriteAny(true)
+			enc.writeInfo(wireString | flagHasOrigin)
+			enc.writeLeftID(ID{Client: 9, Clock: 1})
+			enc.writeString("hi")
+			enc.restEnc.WriteVarUint(0) // delete set
+
+			doc := New()
+			require.NoError(t, ApplyUpdateV2(doc, enc.toBytes(), nil))
+			require.Equal(t, StateVector{9: 4}, doc.StateVector())
+			require.Equal(t, []Delta{{
+				Op: DeltaOpInsert, Insert: "hi", Attributes: Attributes{"bold": true, "italic": true},
+			}}, doc.GetText("body").ToDelta())
+		})
+	}
 }

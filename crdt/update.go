@@ -1425,7 +1425,7 @@ func decodeContent(dec *encoding.Decoder, doc *Doc, tag byte) (Content, error) {
 			return nil, err
 		}
 		target := &ID{Client: ClientID(clientU), Clock: clock}
-		return NewContentMove(target, int(targetLen)), nil
+		return NewContentMove(target, moveTargetLen(targetLen)), nil
 
 	default:
 		return nil, unknownTagErr(false, tag)
@@ -1593,6 +1593,12 @@ func readDeletedLen(dec *encoding.Decoder) (int, error) {
 		err = ErrInvalidUpdate
 	}
 	return int(n), err
+}
+
+// moveTargetLen is a move's target length as an int. No item is longer than an
+// int holds, so a length past it covers the whole target either way.
+func moveTargetLen(n uint64) int {
+	return int(min(n, math.MaxInt))
 }
 
 // structEnd is the clock after a struct or range of length n at clock,
