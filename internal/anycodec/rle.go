@@ -227,7 +227,7 @@ func (d *StringDecoder) ReadUnits() (uint64, error) {
 		return 0, err
 	}
 	// The same walk as AdvanceUTF16, with ASCII taken a byte at a time.
-	units, pos, counted := int(l), d.bytePos, 0
+	units, pos, counted := poolUnits(d.str, l), d.bytePos, 0
 	for counted < units && pos < len(d.str) {
 		if d.str[pos] < utf8.RuneSelf {
 			pos++
@@ -249,9 +249,15 @@ func (d *StringDecoder) ReadUnits() (uint64, error) {
 // ReadStringChunk advances a pool cursor by UTF-16 units without copying data.
 func ReadStringChunk(str string, bytePos *int, units uint64) string {
 	start := *bytePos
-	end := AdvanceUTF16(str, start, int(units))
+	end := AdvanceUTF16(str, start, poolUnits(str, units))
 	*bytePos = end
 	return str[start:end]
+}
+
+// poolUnits is units as an int, which is 32 bits wide on some platforms. A
+// string has no more UTF-16 units than bytes, so the cap loses nothing.
+func poolUnits(str string, units uint64) int {
+	return int(min(units, uint64(len(str))))
 }
 
 // AdvanceUTF16 returns the byte offset reached by advancing `units` UTF-16 code

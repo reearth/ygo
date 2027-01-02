@@ -552,7 +552,7 @@ func RunGC(doc *Doc) {
 				prevCD, _ = prev.Content.(*ContentDeleted)
 			}
 			itemCD, itemIsCD := item.Content.(*ContentDeleted)
-			if prevCD == nil || !itemIsCD {
+			if prevCD == nil || !itemIsCD || !prevCD.joins(itemCD) {
 				kept = append(kept, item)
 				continue
 			}

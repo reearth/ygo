@@ -1,3 +1,25 @@
+## v1.72.1
+
+On 32-bit builds, a small forged update can no longer corrupt a document.
+
+**Who is affected:** programs built for a 32-bit platform, such as `GOARCH=386` or
+`arm`, that take updates from peers they do not trust. 64-bit builds are not affected
+and do not need this release.
+
+An update of a few bytes can claim to delete billions of characters. On a 32-bit build,
+ygo cut that number short, or joined two such runs into one of negative length. The
+document then told its peers it held edits it did not, and `crdt.CloneDoc` could fail.
+Such a run is now refused when it is too long for the platform, and two runs are joined
+only when the result fits.
+
+Three other numbers in an update were cut short in the same way: the length in an array
+move, and the key number and string length in a V2 update. A forged one could leave a
+document that no longer loaded, or one with different content than its peers. They are
+now read as on a 64-bit build.
+
+**What to do:** upgrade. A document that was already damaged is not repaired: replace it
+with a copy from a peer or a backup.
+
 ## v1.72.0
 
 You can now give peers on slow links more time to load large rooms, up to the limit

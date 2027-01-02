@@ -690,9 +690,9 @@ func splitItem(txn *Transaction, item *Item, offset int) *Item {
 // and GC.mergeWith rules plus an equal MovedBy, which Yjs does not have.
 func (left *Item) mergeable(right *Item) bool {
 	if leftGC, rightGC := left.isGCOrphan(), right.isGCOrphan(); leftGC || rightGC {
-		_, lok := left.Content.(*ContentDeleted)
-		_, rok := right.Content.(*ContentDeleted)
-		return leftGC && rightGC && lok && rok
+		lc, lok := left.Content.(*ContentDeleted)
+		rc, rok := right.Content.(*ContentDeleted)
+		return leftGC && rightGC && lok && rok && lc.joins(rc)
 	}
 	if left.Right != right || left.Deleted != right.Deleted || left.MovedBy != right.MovedBy ||
 		left.redone != nil || right.redone != nil || // a merged struct would give one redone link to all its units
@@ -701,7 +701,7 @@ func (left *Item) mergeable(right *Item) bool {
 		return false
 	}
 	var ok bool
-	switch left.Content.(type) {
+	switch lc := left.Content.(type) {
 	case *ContentString:
 		_, ok = right.Content.(*ContentString)
 	case *ContentAny:
@@ -709,7 +709,9 @@ func (left *Item) mergeable(right *Item) bool {
 	case *ContentJSON:
 		_, ok = right.Content.(*ContentJSON)
 	case *ContentDeleted:
-		_, ok = right.Content.(*ContentDeleted)
+		var rc *ContentDeleted
+		rc, ok = right.Content.(*ContentDeleted)
+		ok = ok && lc.joins(rc)
 	}
 	// Embeds, formats, types, binaries, docs and moves never merge.
 	return ok

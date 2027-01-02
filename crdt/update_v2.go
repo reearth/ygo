@@ -310,12 +310,11 @@ func (d *v2Decoder) readKey() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	idx := int(keyClock)
-	if idx < 0 {
+	if keyClock < 0 {
 		return "", ErrInvalidUpdate
 	}
-	if idx < len(d.keys) {
-		return d.keys[idx], nil
+	if keyClock < int64(len(d.keys)) { // keyClock can be past a 32-bit int
+		return d.keys[keyClock], nil
 	}
 	key, err := d.stringDec.Read()
 	if err != nil {
@@ -1100,7 +1099,7 @@ func decodeContentV2(dec *v2Decoder, doc *Doc, tag byte) (Content, error) {
 			return nil, err
 		}
 		target := &ID{Client: ClientID(clientU), Clock: clock}
-		return NewContentMove(target, int(targetLen)), nil
+		return NewContentMove(target, moveTargetLen(targetLen)), nil
 
 	default:
 		return nil, unknownTagErr(true, tag)

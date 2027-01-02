@@ -66,3 +66,30 @@ func TestUnit_StringDecoder_ReadUnitsCountsWhatReadDecodes(t *testing.T) {
 		})
 	}
 }
+
+// A length past the pool, also one past a 32-bit int, reads the rest of it.
+func TestUnit_StringDecoder_LengthPastInt(t *testing.T) {
+	for _, length := range []uint64{6, 1 << 31, 1<<32 + 1} {
+		enc := encoding.NewEncoder()
+		enc.WriteVarString("bodyhéllo")
+		var lens encoding.UintOptRleEncoder
+		lens.Write(4)
+		lens.Write(length)
+		data := append(enc.Bytes(), lens.Bytes()...)
+
+		dec, err := anycodec.NewStringDecoder(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = dec.Read(); err != nil {
+			t.Fatal(err)
+		}
+		units := dec
+		if s, err := dec.Read(); err != nil || s != "héllo" {
+			t.Errorf("length %d: Read gave %q, %v", length, s, err)
+		}
+		if n, err := units.ReadUnits(); err != nil || n != 5 {
+			t.Errorf("length %d: ReadUnits gave %d, %v", length, n, err)
+		}
+	}
+}

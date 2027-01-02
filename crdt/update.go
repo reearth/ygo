@@ -861,8 +861,7 @@ func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numC
 			}
 			// Every struct is bounded, a replaced group's too, so apply refuses
 			// what the merge decoders refuse.
-			contentLen := uint64(item.Content.Len())
-			itemEnd, err := structEnd(clock, contentLen)
+			itemEnd, err := structEnd(clock, structLen(item.Content))
 			if err != nil {
 				return nil, err
 			}
@@ -1137,13 +1136,13 @@ func decodeItem(dec *encoding.Decoder, doc *Doc, client ClientID, clock uint64) 
 	// Yjs encodes these as {info=0, VarUint(length)} — no origins, parent,
 	// or content fields. They fill clock gaps in the store.
 	if tag == 0 {
-		length, err := dec.ReadVarUint()
+		length, err := readDeletedLen(dec)
 		if err != nil {
 			return nil, err
 		}
 		return &Item{
 			ID:      ID{Client: client, Clock: clock},
-			Content: NewContentDeleted(int(length)),
+			Content: NewContentDeleted(length),
 			Deleted: true,
 		}, nil
 	}
@@ -1157,7 +1156,7 @@ func decodeItem(dec *encoding.Decoder, doc *Doc, client ClientID, clock uint64) 
 		}
 		return &Item{
 			ID:      ID{Client: client, Clock: clock},
-			Content: &contentSkip{length: int(length)},
+			Content: &contentSkip{length: length},
 		}, nil
 	}
 
@@ -1291,11 +1290,11 @@ func decodeItem(dec *encoding.Decoder, doc *Doc, client ClientID, clock uint64) 
 func decodeContent(dec *encoding.Decoder, doc *Doc, tag byte) (Content, error) {
 	switch tag {
 	case wireDeleted:
-		n, err := dec.ReadVarUint()
+		n, err := readDeletedLen(dec)
 		if err != nil {
 			return nil, err
 		}
-		return NewContentDeleted(int(n)), nil
+		return NewContentDeleted(n), nil
 
 	case wireJSON:
 		n, err := dec.ReadVarUint()
@@ -1426,7 +1425,7 @@ func decodeContent(dec *encoding.Decoder, doc *Doc, tag byte) (Content, error) {
 			return nil, err
 		}
 		target := &ID{Client: ClientID(clientU), Clock: clock}
-		return NewContentMove(target, int(targetLen)), nil
+		return NewContentMove(target, moveTargetLen(targetLen)), nil
 
 	default:
 		return nil, unknownTagErr(false, tag)
@@ -1584,6 +1583,22 @@ func readID(dec *encoding.Decoder) (ID, error) {
 	}
 	clock, err := readClock(dec)
 	return ID{Client: ClientID(client), Clock: clock}, err
+}
+
+// readDeletedLen reads the length of a V1 deleted or GC struct, refused past the
+// platform's int as readLen refuses it in V2.
+func readDeletedLen(dec *encoding.Decoder) (int, error) {
+	n, err := dec.ReadVarUint()
+	if err == nil && n > math.MaxInt {
+		err = ErrInvalidUpdate
+	}
+	return int(n), err
+}
+
+// moveTargetLen is a move's target length as an int. No item is longer than an
+// int holds, so a length past it covers the whole target either way.
+func moveTargetLen(n uint64) int {
+	return int(min(n, math.MaxInt))
 }
 
 // structEnd is the clock after a struct or range of length n at clock,
