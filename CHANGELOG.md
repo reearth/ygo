@@ -63,8 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A hostile update can use much more memory and time than before.** The fixed
   cap also bounded what one update could cost. A V1 update can now allocate
   about 180 times its size, and most of that can stay in the document: 11 GiB
-  for a 64 MiB message. A V2 update can take about 700 times its size; the
-  bundled providers decode V1 only. If untrusted peers can connect, lower
+  for a 64 MiB message. A V2 update past 1 MiB can take about 700 times its size;
+  a smaller one could already claim 1,048,576 structs in a few bytes and take
+  hundreds of MiB, and still can. The bundled providers decode V1 only. If untrusted peers can connect, lower
   `Server.MaxMessageBytes` and `Server.MaxUpdateBytes` (64 MiB by default) to
   what your documents need, and set `Server.MaxIntegrateScan`, which has no
   bound by default, to stop an update that is slow to integrate.
