@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.72.2] — 2027-01-03
+
+### Fixed
+
+- **`provider/websocket`: rooms no longer use `0` as their own awareness client
+  ID.** Each room now generates a random, non-zero 53-bit client ID for its
+  `awareness.Awareness` instance instead of calling `awareness.New(0)`. Previously,
+  any peer could guess and assert presence for client ID `0` (when the
+  per-connection awareness gate was disabled or via relay), leaving it stuck live
+  in the room — skipped by `RemoveExpired` and refused on null or disconnect
+  removal even as the disconnect removal frame was broadcast to peers, causing
+  permanent room/peer divergence (#329).
+
 ## [1.72.1] — 2027-01-02
 
 ### Fixed

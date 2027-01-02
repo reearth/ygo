@@ -2,6 +2,8 @@ package websocket
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -1603,8 +1605,8 @@ type Server struct {
 	// connection is tracked as owning, so disable the gate with a negative
 	// value, not a huge positive one.
 	//
-	// With the gate on, peers cannot assert state for client ID 0, the room's
-	// own awareness client, which no removal from the wire could retire. A
+	// With the gate on, peers cannot assert state for the room's own
+	// awareness client, which no removal from the wire could retire. A
 	// connection's departure removes the IDs it introduced and has not itself
 	// removed; presence it only updated stays with whoever introduced it. If
 	// one of its IDs stops being live without it (another connection's null,
@@ -2160,7 +2162,7 @@ func (s *Server) createRoomPlaceholder(name string, join bool) (*room, bool, err
 	}
 	// The pending cap stays lifted until loadRoom has loaded the stored state.
 	docOpts := []crdt.DocOption{crdt.WithMaxPendingItems(math.MaxInt)}
-	aw := awareness.New(0)
+	aw := awareness.New(newRoomAwarenessClientID())
 	if s.MaxAwarenessBytesPerRoom > 0 {
 		aw.SetMaxBytes(s.MaxAwarenessBytesPerRoom)
 	}
@@ -2196,6 +2198,24 @@ func (s *Server) createRoomPlaceholder(name string, join bool) (*room, bool, err
 	r.mu.Unlock()
 	s.rooms[name] = r
 	return r, true, nil
+}
+
+// newRoomAwarenessClientID returns a cryptographically random, non-zero client
+// ID for a room's own Awareness instance. Staying within the 53-bit VarUint
+// range keeps it representable on the wire if anything inspects or encodes it,
+// while leaving no predictable ID (such as 0) for a peer to assert (#329).
+func newRoomAwarenessClientID() uint64 {
+	const maxSafeClientID = (1 << 53) - 1
+	var b [8]byte
+	for {
+		if _, err := rand.Read(b[:]); err != nil {
+			// crypto/rand.Read returning error is unrecoverable — process is broken.
+			panic(fmt.Errorf("crypto/rand failed: %w", err))
+		}
+		if id := binary.BigEndian.Uint64(b[:]) & maxSafeClientID; id != 0 {
+			return id
+		}
+	}
 }
 
 // releaseInflight drops a room's inflight-join count. Every successful

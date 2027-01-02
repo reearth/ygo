@@ -370,13 +370,18 @@ func TestConnAwarenessCap_ExpiredClientFreesItsSlot(t *testing.T) {
 	waitForLiveID(t, s, idB)
 }
 
-// The room's own awareness client (ID 0) cannot be retired from the wire, so a
-// peer may not claim it: that presence would outlive every removal.
+// The room's own awareness client cannot be retired from the wire, so a peer
+// may not claim it: that presence would outlive every removal.
 func TestConnAwarenessCap_RoomsOwnClientCannotBeClaimed(t *testing.T) {
 	s, ts := newConnCapServer(t, 1)
 	conn := dialRoomInternal(t, ts, "room")
 
-	const localID, idB = 0, 102
+	rm, _, err := s.getOrCreateRoom(context.Background(), "room")
+	require.NoError(t, err)
+	localID := rm.awareness.ClientID()
+	s.releaseInflight(rm)
+
+	const idB = 102
 	sendAwFrame(t, conn, awFrame(liveEntry(localID, 1), liveEntry(idB, 1)))
 
 	waitForLiveID(t, s, idB)
