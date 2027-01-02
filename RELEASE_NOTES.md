@@ -1,3 +1,35 @@
+## v1.72.0
+
+Peers on slow links can now load large rooms.
+
+Nothing changes unless you set the new field, so the upgrade is safe as it is.
+
+**Who should use it:** servers whose users open large documents over slow
+connections. The server gave each message 10 seconds to send, and the whole
+document is one message when a client joins. A client that needed longer was
+disconnected partway, reconnected, and was disconnected again at the same point. In
+our test, a client reading 1 MiB a second got 11 of 14 MiB each time.
+
+**What to do:** set `Server.PeerWriteTimeout` to the time your slowest supported
+connection needs for your largest document:
+
+```go
+server.PeerWriteTimeout = time.Minute
+```
+
+- A client that stops reading now stays in its room for up to that long, so do not
+  set it much higher than you need.
+- Edits by others queue while the document is being sent. A busy room may also need
+  a larger `Server.PeerWriteQueueSize` (default 512 messages).
+
+By @sjawhar (#389).
+
+### Refusing content by kind
+
+The README now shows [how to refuse content by kind](README.md#refusing-content-by-kind),
+such as embeds your editor cannot show, with a complete `OnPeerUpdate` hook that you
+can copy. From a need @sjawhar raised in #393.
+
 ## v1.71.0
 
 Numbers written by Yjs now print correctly on ygo, and very large documents load.

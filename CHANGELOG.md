@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.72.0] — 2027-01-02
+
+### Added
+
+- **`provider/websocket`: `Server.PeerWriteTimeout` sets how long one message to a
+  peer may take to send.** It was fixed at 10 seconds. That covers the whole
+  message, so a peer on a slow link was dropped while it was still reading the
+  room's state, and again on every reconnect. Zero, the default, or a negative
+  value keeps 10 seconds. By @sjawhar (#389).
+
+### Documentation
+
+- **`provider/websocket`: how to refuse content by kind**, such as embeds, before the
+  room applies, stores or relays it: `ExampleServer_refuseByContent` and a README
+  section. The need was raised by @sjawhar (#393).
+
 ## [1.71.0] — 2027-01-02
 
 ### Changed

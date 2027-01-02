@@ -1295,13 +1295,14 @@ type Server struct {
 	// It covers the whole message, so a peer that reads steadily is also dropped
 	// when its link needs longer than this for the room's state, and again on
 	// every reconnect. For slow links, set it to the time the slowest one needs
-	// for the largest room state. A close frame sent after queued messages has
-	// the same limit, and one sent ahead of them keeps its own of one second.
+	// for the largest room state. The close frame that ends a
+	// refused peer has the same limit.
 	//
 	// A higher value has costs: a peer that stops reading stays in its room, and
 	// its queue in memory, for up to this long. Broadcasts queue while the
-	// message is sent, so PeerWriteQueueSize and PeerWriteQueueBytes must hold
-	// them, or SlowPeerPolicy applies. Set before serving.
+	// message is sent, so they must fit PeerWriteQueueSize, past which SlowPeerPolicy
+	// applies, and PeerWriteQueueBytes, past which the peer is closed. Set
+	// before serving.
 	PeerWriteTimeout time.Duration
 
 	// SlowPeerPolicy selects the reaction when a peer's broadcast write queue
