@@ -5,10 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.71.1] — 2027-01-01
+## [1.71.0] — 2027-01-02
+
+### Changed
+
+- **`encoding`, `crdt`: a number read from an update is never a `float32`.** lib0
+  sends a number that fits a 32-bit float in four bytes (Any tag 124), and ygo
+  returned it as a Go `float32`. `ReadAny`, and everything that reads a decoded
+  value, such as `YMap.Get`, `YArray.ToSlice` and text attributes, now return the
+  `float64` that it holds. Code that asserts `v.(float32)` on such a value must
+  use `v.(float64)`. A `float32` you store yourself stays one in the document that
+  stored it, and reads as a `float64` on a replica and after a reload. The bytes
+  ygo writes for a Go value have not changed.
 
 ### Fixed
 
+- **`crdt`: a number Yjs wrote no longer prints as another number.** `ToJSON`, XML
+  attributes and the mobile JSON getters printed the millisecond timestamp
+  1718999973888 as 1719000000000, 26 s off, and 2^40 as 1099511600000. The stored
+  value was right, so documents need no repair. By @sjawhar (#396, closes #289).
 - **`crdt`: a document of more than 1,048,576 structs can be loaded.** Every
   decoder refused an update past that count as `ErrInvalidUpdate`, so a large
   document's own state could not be applied, merged, converted or diffed: a
@@ -18,6 +33,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the values of one array insert, which V2 refused past 1,048,576 (#471).
 - **`crdt`: a state vector or snapshot of more than 1,048,576 clients decodes.**
 - **`crdt`: `CloneDoc` has no struct limit**, since it reads only what it wrote.
+
+### Documentation
+
+- **`provider/websocket`: how to refuse an update by its result**, such as the
+  size of what the document would render to, before the room applies, stores or
+  relays it: `ExampleServer_refuseByResult` and a README section. It uses
+  `OnPeerUpdate` and `CloneDoc`. The need was raised by @sjawhar (#405).
+- **`crdt`: how to watch a document's size as it grows**, parked structs included,
+  without encoding it after each update: `ExampleDoc_StructCount` and a README
+  section. The need was raised by @sjawhar (#394, #395).
 
 ### Known limits
 

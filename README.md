@@ -637,6 +637,10 @@ metrics.PendingItems.Set(float64(stats.Items))
 metrics.PendingDeleteRanges.Set(float64(stats.DeleteRanges))
 ```
 
+### Document size
+
+Nothing caps how large a document grows, but you can watch it without encoding it after each update. From `OnAfterTransaction`, `Doc.PendingStats().Items + Doc.StructCount()` is the number of structs the document holds, parked ones included. The two are read one after the other, so an update applied between them can make the sum briefly wrong: treat it as an estimate. For the encoded size, add up the updates `OnCommit` reports plus an allowance for each new struct, and encode the state only when that estimate passes your limit. The update lengths alone are not enough: typing 2,000 characters at once and then deleting every second one, one at a time, sends 8.9 KB of updates and leaves a 13.8 KB state. `ExampleDoc_StructCount` in [`example_size_limit_test.go`](crdt/example_size_limit_test.go) does both. To refuse an update before it lands, see [Refusing an update by its result](#refusing-an-update-by-its-result).
+
 ### Resource limits
 
 All hard-capped (semaphore-backed for connection counts):
@@ -707,6 +711,15 @@ server.OnPeerUpdate = func(info ygws.PeerUpdateInfo, apply func() error) error {
 **`Identity` names the connection that transmitted the update, not the author of the items inside it.** A reconnecting client answers sync step-1 with a step-2 carrying everything it holds, including items other users authored, and that frame reaches the hook under the reconnecting connection's identity. Treat it as "this connection sent these bytes" — for per-item authorship, read the client IDs in `info.Update`, which are the CRDT's own and are not an authenticated identity either.
 
 Two more limits worth knowing. `OnPeerUpdate` fires only for peers connected to this node: updates relayed in from other cluster nodes, and `Server.Apply`, bypass the hook and carry no identity, so what a single node records is not the whole document's history. And an in-band token accepted by `Server.OnTokenAuth` (or `Server.OnTokenAuthContext`) replaces the connection's `ConnectionConfig` whole — its `Identity`, and also its `ReadOnly` and `AwarenessWhileReadOnly`, which revert to false unless the hook sets them.
+
+### Refusing an update by its result
+
+Some limits can only be checked on the document an update leaves: a few bytes that change an ordered list's start number make every line of its Markdown rendering longer. `OnPeerUpdate` runs before the room applies the update, so the hook can keep a shadow copy of the room's document (`crdt.CloneDoc`), apply each update to the shadow first, and call `apply` only if the result passes. A refused update never reaches the room, its store or another peer. `ExampleServer_refuseByResult` in [`example_refuse_result_test.go`](provider/websocket/example_refuse_result_test.go) is a complete hook that you can copy.
+
+- **Cost**: a second copy of each edited document and a second apply of each update. After a refusal the shadow is thrown away, so the next update clones the document again: about 4 ms for 10,000 structs and 35 ms for 100,000, measured on one machine. Your own check, such as rendering the document, comes on top.
+- **Other writers**: `Server.Apply` and relayed updates do not pass through the hook. The example keeps the shadow in step with them but cannot refuse them, so run the same limit on every node. Two edits accepted on two nodes at once can still pass the limit together.
+- **Parked content**: an edit that waits for one the room lacks is judged when the missing edit arrives, and it is the peer that sends the missing edit that is refused. A hostile peer can use this to have another refused.
+- **The sender**: its document still holds the refused edit, and everything it types next builds on it. The hook closes its connection, and the application should then replace the client's document with the room's. A client that reconnects with the old document sends the refused edit again.
 
 ### Peer lifecycle hooks
 

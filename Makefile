@@ -63,6 +63,7 @@ fixtures:
 	node testutil/gen_fixtures_textformat.js
 	node testutil/gen_fixtures_dupgroups.js
 	node testutil/gen_fixtures_interleaved.js
+	node testutil/gen_fixtures_anynumber.js
 	node testutil/gen_fixtures_clientorder.js
 	node testutil/gen_fixtures_mergestructs.js
 	node testutil/gen_fixtures_redelete.js

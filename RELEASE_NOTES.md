@@ -1,10 +1,38 @@
-## v1.71.1
+## v1.71.0
+
+Numbers written by Yjs now print correctly on ygo, and very large documents load.
+
+**Before you upgrade:** code that asserts `v.(float32)` on a decoded value must
+change, and servers that untrusted peers can reach should check their message
+limits. Both are explained below.
+
+### Numbers
+
+**Who should upgrade:** anyone who reads numbers from Yjs clients, above all
+millisecond timestamps. ygo printed 1718999973888 as 1719000000000, 26 seconds off,
+in `ToJSON`, XML attributes and the mobile JSON getters. `float64` values written
+by Go had the same problem on every replica. The stored values were always right,
+so documents need no repair. By @sjawhar (#396).
+
+**What to change in your code**
+
+- A number read from an update is now a `float64` where it could be a `float32`
+  before. Replace `v.(float32)` with `v.(float64)`, and `case float32` with
+  `case float64`, where you read such values.
+- A `float32` that you store yourself still reads back as a `float32` from the same
+  document, and as a `float64` on a replica or after a reload. So `float32(0.1)`
+  prints `0.1` where it was stored and `0.10000000149011612` elsewhere, as in Yjs.
+  Store a `float64` to get the same text everywhere.
+
+The bytes ygo writes for a Go value are the same, so for this
+change servers and clients can upgrade in any order.
+
+### Large documents
 
 **Documents of more than 1,048,576 structs load again.** ygo could build such a
 document but refused its state as an invalid update, so a room could not reload
 it and a Go or mobile client could not join. The limit now follows the update's
-size: as many structs as it has bytes, and never fewer than 1,048,576. No API
-changed.
+size: as many structs as it has bytes, and never fewer than 1,048,576.
 
 - **Peers on an older ygo still refuse such a state.** Upgrade the clients that
   join large rooms as well as the server.
@@ -19,6 +47,15 @@ changed.
   so this concerns code that calls the V2 functions itself.
 - **V2 keeps a gap.** A V2 update that packs more than 1,048,576 structs into
   fewer bytes than that is still refused. Store such a document as V1.
+
+### New in the docs
+
+From needs @sjawhar raised in #394, #395 and #405:
+
+- [Refusing an update by its result](README.md#refusing-an-update-by-its-result):
+  a complete `OnPeerUpdate` hook that limits what a document may render to.
+- [Document size](README.md#document-size): how to watch a document's structs and
+  encoded size without encoding it after each update.
 
 ## v1.70.1
 
