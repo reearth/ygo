@@ -69,6 +69,7 @@ fixtures:
 	node testutil/gen_fixtures_redelete.js
 	node testutil/gen_fixtures_deleted.js
 	node testutil/gen_fixtures_storedack.js
+	node testutil/gen_fixtures_svfromupdate.js
 
 # mobile/ is its own module (see mobile/README.md); these need Go 1.26+.
 mobile-test:

@@ -428,29 +428,123 @@ func DiffUpdateV1(update []byte, sv StateVector) ([]byte, error) {
 }
 
 // EncodeStateVectorFromUpdate extracts the state vector described by a V1 update
-// — the next clock per client (max struct end) — without integrating it. Useful
-// for computing what a peer is missing directly from an update. (#57)
+// without integrating it: each client's clock is the end of its structs from
+// clock 0 up to the first Skip or gap, as in Yjs. A client the update does not
+// carry from clock 0 has no entry; ParseUpdateMeta reports the range of every
+// client.
 func EncodeStateVectorFromUpdate(update []byte) ([]byte, error) {
-	perClient, _, err := buildMergeStore([][]byte{update}, decodeStructsV1)
+	return encodeStateVectorFromUpdate(update, false)
+}
+
+// encodeStateVectorFromUpdate follows Yjs encodeStateVectorFromUpdate: clients
+// keep the update's order, and consecutive groups of a client are one run.
+func encodeStateVectorFromUpdate(update []byte, v2 bool) ([]byte, error) {
+	type entry struct {
+		client ClientID
+		clock  uint64
+	}
+	var entries []entry
+	var cur entry
+	started, stop := false, false
+	err := walkStructRanges(update, v2, func(client ClientID, clock, end uint64, skip bool) {
+		if !started || client != cur.client {
+			if cur.clock != 0 {
+				entries = append(entries, cur)
+			}
+			cur, stop = entry{client: client}, clock != 0
+			if !started && !stop {
+				cur.clock = end // Yjs counts a Skip that opens the update
+			}
+			started = true
+		}
+		stop = stop || skip
+		if !stop {
+			cur.clock = end
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
-	sv := make(StateVector, len(perClient))
-	for c, items := range perClient {
-		var maxEnd uint64
-		for _, it := range items {
-			if end := it.ID.Clock + uint64(it.Content.Len()); end > maxEnd {
-				maxEnd = end
-			}
-		}
-		sv[c] = maxEnd
+	if cur.clock != 0 {
+		entries = append(entries, cur)
 	}
-	clients := clientsSorted(sv)
 	return encoding.EncodeBytes(func(enc *encoding.Encoder) {
-		enc.WriteVarUint(uint64(len(clients)))
-		for _, c := range clients {
-			enc.WriteVarUint(uint64(c))
-			enc.WriteVarUint(sv[c])
+		enc.WriteVarUint(uint64(len(entries)))
+		for _, e := range entries {
+			enc.WriteVarUint(uint64(e.client))
+			enc.WriteVarUint(e.clock)
 		}
 	}), nil
+}
+
+// ParseUpdateMeta reads a V1 update without applying it and returns, for each
+// client, the clock its first struct starts at (from) and the clock past its
+// last struct (to), as Yjs parseUpdateMeta does. Skips count, so the update may
+// not carry every clock in between. The delete set is not read.
+//
+// For a client sent in several groups, which no Yjs encoder writes, the range
+// spans all of them, where Yjs reports only some.
+func ParseUpdateMeta(update []byte) (from, to StateVector, err error) {
+	return parseUpdateMeta(update, false)
+}
+
+// ParseUpdateMetaV2 is ParseUpdateMeta for a V2 update.
+func ParseUpdateMetaV2(update []byte) (from, to StateVector, err error) {
+	return parseUpdateMeta(update, true)
+}
+
+func parseUpdateMeta(update []byte, v2 bool) (from, to StateVector, err error) {
+	from, to = make(StateVector), make(StateVector)
+	err = walkStructRanges(update, v2, func(client ClientID, clock, end uint64, _ bool) {
+		if start, seen := from[client]; !seen || clock < start {
+			from[client] = clock
+		}
+		to[client] = max(to[client], end)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return from, to, nil
+}
+
+// walkStructRanges calls visit with the clocks of each struct in wire order,
+// Skips included, under the decoders' bounds. It does not read the delete set.
+func walkStructRanges(update []byte, v2 bool, visit func(client ClientID, clock, end uint64, skip bool)) error {
+	s := newPendingScanner(update, v2)
+	if s.err != nil {
+		return wrapUpdateErr(scanReason(s.err))
+	}
+	limit := s.limit()
+	groups := s.uint()
+	if groups > limit {
+		return ErrInvalidUpdate
+	}
+	var total uint64
+	for i := uint64(0); i < groups && s.err == nil; i++ {
+		structs := s.uint()
+		if structs > limit-total {
+			return ErrInvalidUpdate
+		}
+		total += structs
+		client, clock := s.client(), s.uint()
+		if s.err == nil && (client > maxClient || clock > maxSafeInteger) {
+			return ErrInvalidUpdate
+		}
+		for j := uint64(0); j < structs; j++ {
+			length, skip, _, _ := s.item()
+			if s.err != nil {
+				break
+			}
+			end, err := structEnd(clock, length)
+			if err != nil {
+				return err
+			}
+			visit(client, clock, end, skip)
+			clock = end
+		}
+	}
+	if s.err != nil {
+		return wrapUpdateErr(scanReason(s.err))
+	}
+	return nil
 }
