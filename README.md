@@ -171,7 +171,7 @@ go run github.com/reearth/ygo/cmd/ygo-server -store data.db
 With `Server.HocuspocusFraming` set, the server answers every SyncStep2 or Update the client sends under Sync (tag 0) or SyncReply (tag 4) with one SyncStatus (tag 8) frame, in the order the frames arrived, so the `@hocuspocus/provider` unsynced-changes count drops for each update the room applied:
 
 - **1** when the room fully applied the update.
-- **0** when it did not. An update that overflows `MaxPendingItems` is refused before it changes the room. An update that fails to decode partway, or passes `MaxIntegrateScan`, still sends the part that integrated to the other peers.
+- **0** when it did not. An update that overflows `MaxPendingItems` is refused before it changes the room. Nor does one whose structs do not all decode change the room. An update cut inside its delete set, or that passes `MaxIntegrateScan`, still sends the part that applied to the other peers.
 - **Read-only connection:** an Update gets 0, and a SyncStep2 gets 1 only when the room already holds everything in it.
 - **A sync frame that does not decode** gets no SyncStatus: the server closes the connection with 1002 (protocol error) and handles no later frame from it.
 
@@ -727,7 +727,7 @@ Some limits can only be checked on the document an update leaves: a few bytes th
 To keep some kinds of content out of a room, such as embeds your editor cannot show, check each update in `OnPeerUpdate` before you call `apply`. `Doc.ItemsFromUpdateV1` lists the items an update would insert, with the content of each, without changing the document. This needs no copy of the document, so it costs less than checking the result. `ExampleServer_refuseByContent` in [`example_refuse_content_test.go`](provider/websocket/example_refuse_content_test.go) is a complete hook that you can copy.
 
 - **Use it for content only, not to protect a root type.** What an item contains never changes, but where it lands can depend on edits that arrive later, so a hook that checks the type an update writes to can be bypassed. Keep data that only your server may write in a separate document.
-- **Refuse what does not decode**, as the example does. The room can keep the part of a malformed update that comes before the error.
+- **Refuse what does not decode**, as the example does. The room keeps the edits of an update that is cut inside its delete set.
 - **Content the room already holds**: a peer may send it back, but undoing its deletion inserts it again, so the update is refused.
 - **Memory**: the update is decoded before the check, so this does not limit what decoding takes. `Server.MaxMessageBytes` does.
 - **Other writers**: `Server.Apply` and relayed updates do not pass through the hook, so run the same check on every node.

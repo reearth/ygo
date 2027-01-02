@@ -149,9 +149,8 @@ func (t *abstractType) detached() bool {
 // Parent returns the shared type that contains this one, as Yjs `type.parent`
 // does: the YXmlElement a YXmlText is a child of, the YMap a nested YArray is a
 // value of. It returns nil for a root, a detached type, and a type whose
-// container is an internal placeholder (a root not yet opened by name, or a
-// nested type of an unknown class); once that root is opened, it returns the
-// type Get* returned. A deleted type keeps its container, also after GC.
+// container is an internal placeholder (a root not yet opened by name); once
+// that root is opened, it returns the type Get* returned. A deleted type keeps its container, also after GC.
 //
 // Parent does not take the document lock: walking it outside a Transact
 // callback, including in OnAfterTransaction, races any other goroutine that
