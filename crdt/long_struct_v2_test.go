@@ -11,8 +11,7 @@ import (
 )
 
 // TestUnit_LongDeletedStruct_V2 checks that a document holding a deleted or GC
-// struct past 2^31-1, which V1 takes, can be cloned and written as V2. Two GC
-// structs are joined into one on apply.
+// struct past 2^31-1, which V1 takes, can be cloned and written as V2.
 func TestUnit_LongDeletedStruct_V2(t *testing.T) {
 	if math.MaxInt == math.MaxInt32 {
 		t.Skip("a length is an int, 32 bits wide here")
@@ -20,7 +19,7 @@ func TestUnit_LongDeletedStruct_V2(t *testing.T) {
 	for _, tag := range []byte{0, wireDeleted} {
 		for _, clock := range []uint64{0, 5} { // at 5 the struct is parked
 			longest := maxSafeInteger + 1 - clock
-			for _, lengths := range [][]uint64{{1 << 31}, {longest - 1}, {longest}, {1 << 52, longest - 1<<52}} {
+			for _, lengths := range [][]uint64{{1 << 31}, {longest - 1}, {longest}, {1 << 52, longest - 1<<52}} { // the store joins two GC structs
 				t.Run(fmt.Sprintf("tag %d/clock %d/lengths %d", tag, clock, lengths), func(t *testing.T) {
 					update := encoding.EncodeBytes(func(enc *encoding.Encoder) {
 						enc.WriteVarUint(1) // clients

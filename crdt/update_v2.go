@@ -297,8 +297,8 @@ func (d *v2Decoder) readLen() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	// As long as V1 takes: a struct from clock 0 may end at 2^53. An int is
-	// narrower on 32-bit platforms.
+	// As long as V1 takes (a struct from clock 0 may end at 2^53), within the
+	// platform's int.
 	if v > maxSafeInteger+1 || v > math.MaxInt {
 		return 0, ErrInvalidUpdate
 	}
