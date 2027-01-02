@@ -199,7 +199,6 @@ func TestUnit_Any_AllVariants(t *testing.T) {
 		{"int_zero", int64(0)},
 		{"int_positive", int64(42)},
 		{"int_negative", int64(-99)},
-		{"float32", float32(1.5)},
 		{"float64_pi", math.Pi},
 		{"string_empty", ""},
 		{"string_ascii", "hello world"},
@@ -212,6 +211,13 @@ func TestUnit_Any_AllVariants(t *testing.T) {
 		{"map_basic", map[string]any{"key": "val", "n": int64(7)}},
 	}
 
+	t.Run("float32 reads as float64", func(t *testing.T) {
+		e := encoding.NewEncoder()
+		e.WriteAny(float32(1.5))
+		got, err := encoding.NewDecoder(e.Bytes()).ReadAny()
+		require.NoError(t, err)
+		assert.Equal(t, any(float64(1.5)), got)
+	})
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			e := encoding.NewEncoder()
@@ -281,7 +287,8 @@ func TestGolden_Any_Lib0FloatBytes(t *testing.T) {
 		wire := []byte{124, 0x3f, 0xc0, 0x00, 0x00}
 		got, err := encoding.NewDecoder(wire).ReadAny()
 		require.NoError(t, err)
-		assert.InDelta(t, float32(1.5), got, 0)
+		assert.IsType(t, float64(0), got, "lib0 reads tag 124 as a Number")
+		assert.InDelta(t, 1.5, got, 0)
 
 		e := encoding.NewEncoder()
 		e.WriteAny(float32(1.5))
@@ -754,9 +761,9 @@ func TestUnit_Any_FloatSpecials(t *testing.T) {
 		dec := encoding.NewDecoder(got)
 		decoded, err := dec.ReadAny()
 		require.NoError(t, err)
-		f, ok := decoded.(float32)
+		f, ok := decoded.(float64)
 		require.True(t, ok)
-		assert.True(t, math.IsInf(float64(f), 1))
+		assert.True(t, math.IsInf(f, 1))
 	})
 	t.Run("NegInf_narrows_to_float32", func(t *testing.T) {
 		e := encoding.NewEncoder()

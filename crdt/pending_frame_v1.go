@@ -207,11 +207,12 @@ func scanPendingGroupsV1(update []byte, known StateVector, remaining int, client
 	var result pendingPass
 	read := 0
 	f := v1Frame{buf: update}
+	limit := itemLimit(len(update))
 	clients := f.uint()
 	if f.err != nil {
 		return result, f.err
 	}
-	if clients > maxV2Items {
+	if clients > limit {
 		return result, ErrInvalidUpdate
 	}
 	var total uint64
@@ -219,7 +220,7 @@ func scanPendingGroupsV1(update []byte, known StateVector, remaining int, client
 	for i := uint64(0); i < clients && f.err == nil; i++ {
 		n := f.uint()
 		total += n
-		if total > maxV2Items {
+		if total > limit {
 			return result, ErrInvalidUpdate
 		}
 		client, clock := ClientID(f.uint()), f.uint()

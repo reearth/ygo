@@ -175,7 +175,7 @@ func TestUnit_ApplyUpdate_ACappedDocumentRefusesWithTheDecodersReason(t *testing
 	}
 	// A group count, or a group's struct count, past the decoder's limit has no
 	// reason to give.
-	for _, counts := range [][]uint64{{maxV2Items + 1}, {2, maxV2Items + 1, 1, 0}} {
+	for _, counts := range [][]uint64{{minItemLimit + 1}, {2, minItemLimit + 1, 1, 0}} {
 		v1, v2 := encoding.NewEncoder(), newV2Encoder()
 		for _, n := range counts {
 			v1.WriteVarUint(n)

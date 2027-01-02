@@ -11,9 +11,16 @@ import (
 	"github.com/reearth/ygo/internal/anycodec"
 )
 
-// maxV2Items caps the total number of structs decoded from a single V2 update to
-// prevent RLE-compressed pathological inputs from causing unbounded loops or OOM.
-const maxV2Items = uint64(1 << 20) // 1 million items
+// minItemLimit is the count of structs, or of one struct's values, an update of
+// any size may claim. V2 run-lengths let a few bytes claim any count, so size
+// alone cannot bound a small update.
+const minItemLimit = uint64(1 << 20)
+
+// itemLimit is the count an update of size bytes may claim: a larger one may
+// claim as many as it has bytes, so a large document's state is not refused.
+func itemLimit(size int) uint64 {
+	return max(minItemLimit, uint64(size))
+}
 
 // ── V2 encoder state ──────────────────────────────────────────────────────────
 
@@ -142,6 +149,7 @@ type v2Decoder struct {
 
 	keys      []string
 	dsCurrVal uint64
+	limit     uint64 // see itemLimit
 }
 
 func newV2Decoder(data []byte) (*v2Decoder, error) {
@@ -218,6 +226,7 @@ func newV2Decoder(data []byte) (*v2Decoder, error) {
 		typeRefDec:    anycodec.NewUintOptRleDecoder(typeRefBytes),
 		lenDec:        anycodec.NewUintOptRleDecoder(lenBytes),
 		restDec:       encoding.NewDecoder(remaining),
+		limit:         itemLimit(len(data)),
 	}, nil
 }
 
@@ -610,7 +619,12 @@ func nonEmptyRanges(ranges []DeleteRange) []DeleteRange {
 
 // ── V2 decoding ───────────────────────────────────────────────────────────────
 
-func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
+func applyV2Txn(txn *Transaction, update []byte) error {
+	return applyV2TxnWithin(txn, update, itemLimit(len(update)))
+}
+
+// applyV2TxnWithin applies an update that may claim up to limit structs.
+func applyV2TxnWithin(txn *Transaction, update []byte, limit uint64) (retErr error) {
 	// Same panic recovery as applyV1Txn — guard against crafted V2 updates
 	// that force a Splice on non-splittable content types.
 	applying := false
@@ -630,6 +644,8 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 		return err
 	}
 
+	dec.limit = limit
+
 	sv := txn.doc.store.StateVector()
 	initialV2 := *dec
 	budget := newPendingBudget(txn.doc, sv, update, true)
@@ -641,9 +657,7 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 	if err != nil {
 		return wrapUpdateErr(err)
 	}
-	// Guard against pathological inputs that encode huge counts via RLE compression.
-	// No realistic update has more client groups than its byte count.
-	if numClients > maxV2Items {
+	if numClients > limit {
 		return ErrInvalidUpdate
 	}
 
@@ -678,7 +692,7 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 			return wrapUpdateErr(err)
 		}
 		totalStructs += numStructs
-		if totalStructs > maxV2Items {
+		if totalStructs > limit {
 			return ErrInvalidUpdate
 		}
 		client, err := dec.readClient()
@@ -983,18 +997,21 @@ func decodeContentV2(dec *v2Decoder, doc *Doc, tag byte) (Content, error) {
 		if err != nil {
 			return nil, err
 		}
-		if l < 0 || l > int(maxV2Items) {
+		if l < 0 || uint64(l) > dec.limit {
 			return nil, ErrInvalidUpdate
 		}
-		vals := make([]any, l)
-		for i := range vals {
+		// l is only a claim, so it sizes no more than minItemLimit values.
+		vals := make([]any, 0, min(l, int(minItemLimit)))
+		for range l {
 			s, err := dec.readString()
 			if err != nil {
 				return nil, err
 			}
-			if vals[i], err = fmtValFromJSON(s); err != nil {
+			v, err := fmtValFromJSON(s)
+			if err != nil {
 				return nil, err
 			}
+			vals = append(vals, v)
 		}
 		return NewContentJSON(vals...), nil
 
@@ -1046,16 +1063,16 @@ func decodeContentV2(dec *v2Decoder, doc *Doc, tag byte) (Content, error) {
 		if err != nil {
 			return nil, err
 		}
-		if l < 0 || l > int(maxV2Items) {
+		if l < 0 || uint64(l) > dec.limit {
 			return nil, ErrInvalidUpdate
 		}
-		vals := make([]any, l)
-		for i := range vals {
+		vals := make([]any, 0, min(l, int(minItemLimit)))
+		for range l {
 			v, err := dec.readAny()
 			if err != nil {
 				return nil, err
 			}
-			vals[i] = v
+			vals = append(vals, v)
 		}
 		return NewContentAny(vals...), nil
 
@@ -1159,7 +1176,7 @@ func decodeDeleteSetV2(dec *v2Decoder) (DeleteSet, error) {
 	if err != nil {
 		return ds, err
 	}
-	if n > maxV2Items {
+	if n > dec.limit {
 		return ds, ErrInvalidUpdate
 	}
 	for i := uint64(0); i < n; i++ {
@@ -1172,7 +1189,7 @@ func decodeDeleteSetV2(dec *v2Decoder) (DeleteSet, error) {
 		if err != nil {
 			return ds, err
 		}
-		if numRanges > maxV2Items {
+		if numRanges > dec.limit {
 			return ds, ErrInvalidUpdate
 		}
 		client := ClientID(clientU)

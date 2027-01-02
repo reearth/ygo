@@ -333,7 +333,7 @@ func referencePendingBudgetCheck(b pendingBudget) error {
 	for first := true; ; first = false {
 		s := newPendingScanner(b.update, b.v2)
 		clients := s.uint()
-		if clients > maxV2Items {
+		if clients > minItemLimit {
 			return ErrInvalidUpdate
 		}
 		var total uint64
@@ -341,7 +341,7 @@ func referencePendingBudgetCheck(b pendingBudget) error {
 		for i := uint64(0); i < clients && s.err == nil; i++ {
 			n := s.uint()
 			total += n
-			if total > maxV2Items {
+			if total > minItemLimit {
 				return ErrInvalidUpdate
 			}
 			client, clock := s.client(), s.uint()

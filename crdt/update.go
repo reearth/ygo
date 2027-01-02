@@ -387,10 +387,10 @@ func DecodeStateVectorV1(data []byte) (StateVector, error) {
 	}
 	// Each entry requires at least 2 bytes (client varuint + clock varuint).
 	// Guard against a crafted count that would cause a multi-GB map allocation.
-	if n > uint64(len(data)/2) || n > maxV2Items {
+	if n > uint64(len(data)/2) {
 		return nil, ErrInvalidUpdate
 	}
-	sv := make(StateVector, n)
+	sv := make(StateVector, min(n, minItemLimit))
 	for i := uint64(0); i < n; i++ {
 		c, err := dec.ReadVarUint()
 		if err != nil {
@@ -756,7 +756,7 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	if err != nil {
 		return wrapUpdateErr(err)
 	}
-	if numClients > uint64(len(update)/2) || numClients > maxV2Items {
+	if numClients > uint64(len(update)/2) {
 		return ErrInvalidUpdate
 	}
 	// The pending cap refuses an update before the apply changes anything, for
@@ -783,7 +783,7 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	// 1. Decode all items, parking any with future-clock deps or same-client gaps.
 	//    Returns the within-update pending list (items whose parent might resolve
 	//    later in this same update).
-	withinUpdatePending, err := decodeAndPark(txn, dec, sv, numClients, budget.superseded)
+	withinUpdatePending, err := decodeAndPark(txn, dec, sv, numClients, budget.superseded, itemLimit(len(update)))
 	if err != nil {
 		return wrapUpdateErr(err)
 	}
@@ -830,8 +830,9 @@ func drainAfterApply(txn *Transaction, err error) (retErr error) {
 //	    into the returned slice for the within-update retry pass.
 //
 // Groups that a later group for the same client supersedes are decoded and
-// dropped (yjs parity). numClients is the count parsed from the header.
-func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numClients uint64, superseded groupSet) ([]*Item, error) {
+// dropped (yjs parity). numClients is the count parsed from the header, and
+// limit the update's itemLimit.
+func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numClients uint64, superseded groupSet, limit uint64) ([]*Item, error) {
 	var pending []*Item
 
 	totalStructs := uint64(0)
@@ -841,7 +842,7 @@ func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numC
 			return nil, err
 		}
 		totalStructs += numStructs
-		if totalStructs > maxV2Items {
+		if totalStructs > limit {
 			return nil, ErrInvalidUpdate
 		}
 		start, err := readID(dec)
@@ -1497,11 +1498,12 @@ func decodeTypeContent(dec *encoding.Decoder, doc *Doc, typeClass byte) (*abstra
 
 func decodeDeleteSet(dec *encoding.Decoder) (DeleteSet, error) {
 	ds := newOrderedDeleteSet()
+	limit := itemLimit(dec.Remaining())
 	n, err := dec.ReadVarUint()
 	if err != nil {
 		return ds, err
 	}
-	if n > maxV2Items {
+	if n > limit {
 		return ds, ErrInvalidUpdate
 	}
 	for i := uint64(0); i < n; i++ {
@@ -1513,7 +1515,7 @@ func decodeDeleteSet(dec *encoding.Decoder) (DeleteSet, error) {
 		if err != nil {
 			return ds, err
 		}
-		if numRanges > maxV2Items {
+		if numRanges > limit {
 			return ds, ErrInvalidUpdate
 		}
 		client := ClientID(clientU)
@@ -1741,11 +1743,10 @@ func readLegacyAnyVals(dec *encoding.Decoder, n uint64) ([]any, error) {
 	return vals, nil
 }
 
-// jsonNumbers widens lib0 Any's float32 and int64 to float64, recursively.
+// jsonNumbers widens lib0 Any's int64 to float64, recursively. ReadAny returns
+// no float32.
 func jsonNumbers(v any) any {
 	switch x := v.(type) {
-	case float32:
-		return float64(x)
 	case int64:
 		return float64(x)
 	case []any:

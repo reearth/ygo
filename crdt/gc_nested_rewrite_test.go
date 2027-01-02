@@ -67,7 +67,7 @@ func TestUnit_GC_ServerHoldsARewrittenDocumentAsYjsDoes(t *testing.T) {
 
 // RunGC leaves a document whose body is rewritten again and again with one
 // GC struct per rewrite for the children of the deleted blocks, as Yjs does,
-// so it does not grow past maxV2Items structs and become undecodable.
+// so it does not grow past minItemLimit structs and become undecodable.
 func TestUnit_RunGC_CollectsChildrenOfDeletedTypes(t *testing.T) {
 	doc := New(WithClientID(1))
 	frag := doc.GetXmlFragment("body")

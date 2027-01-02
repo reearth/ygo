@@ -293,11 +293,12 @@ func deleteSetOf(b *pendingBudget) (DeleteSet, error) {
 // stands at that would park on a store at sv, an upper bound on what the update
 // parks.
 func parkingRangesBound(s *pendingScanner, sv StateVector) (int, error) {
+	limit := s.limit()
 	clients := s.uint()
 	if s.err != nil {
 		return 0, s.err
 	}
-	if clients > maxV2Items {
+	if clients > limit {
 		return 0, ErrInvalidUpdate
 	}
 	n := 0
@@ -312,7 +313,7 @@ func parkingRangesBound(s *pendingScanner, sv StateVector) (int, error) {
 		if s.err != nil {
 			return 0, s.err
 		}
-		if ranges > maxV2Items {
+		if ranges > limit {
 			return 0, ErrInvalidUpdate
 		}
 		next := sv.Clock(client)

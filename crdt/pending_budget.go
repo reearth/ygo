@@ -204,7 +204,7 @@ func (b *pendingBudget) walkGroups() error {
 func (b *pendingBudget) deleteSetScanner() *pendingScanner {
 	s := &pendingScanner{rest: encoding.NewDecoder(b.deleteSetBytes)}
 	if b.v2 {
-		s.v2 = &v2Decoder{restDec: s.rest}
+		s.v2 = &v2Decoder{restDec: s.rest, limit: b.v2Start.limit}
 	}
 	return s
 }
@@ -282,8 +282,9 @@ type pendingWireBound struct {
 }
 
 func pendingWireBounds(s *pendingScanner, known StateVector, skip groupSet) ([]pendingWireBound, error) {
+	limit := s.limit()
 	n := s.uint()
-	if n > maxV2Items {
+	if n > limit {
 		return nil, ErrInvalidUpdate
 	}
 	bounds := make([]pendingWireBound, 0, int(n))
@@ -291,7 +292,7 @@ func pendingWireBounds(s *pendingScanner, known StateVector, skip groupSet) ([]p
 	for i := uint64(0); i < n && s.err == nil; i++ {
 		items := s.uint()
 		total += items
-		if total > maxV2Items {
+		if total > limit {
 			return nil, ErrInvalidUpdate
 		}
 		client, clock := s.client(), s.uint()
@@ -379,18 +380,19 @@ func (b *pendingBudget) wireContainsDependencies(known StateVector) bool {
 // An unproven census falls back to the validating bounds scan. Returning only
 // the proof keeps decoder copies from escaping through an error interface.
 func pendingWireContainsDependencies(s *pendingScanner, known StateVector) bool {
+	limit := s.limit()
 	clients := s.uint()
 	if clients == 0 {
 		return false
 	}
-	if clients > maxV2Items {
+	if clients > limit {
 		return false
 	}
 	w := pendingWireSummary{clients: clients, minClient: ^uint64(0), minDep: ^uint64(0), minEnd: ^uint64(0), contiguous: true}
 	var total uint64
 	for i := uint64(0); i < clients; i++ {
 		n := s.uint()
-		if n > maxV2Items-total {
+		if n > limit-total {
 			return false
 		}
 		total += n
@@ -468,15 +470,16 @@ type pendingBoundedPass struct {
 
 func scanPendingGroupsBounded(s *pendingScanner, known StateVector, remaining int, collect *pendingCollector, bounds []pendingWireBound, clientRange *pendingClientRange, superseded groupSet) (pendingBoundedPass, error) {
 	var result pendingBoundedPass
+	limit := s.limit()
 	clients := s.uint()
-	if clients > maxV2Items {
+	if clients > limit {
 		return result, ErrInvalidUpdate
 	}
 	var total uint64
 	for i := uint64(0); i < clients && s.err == nil; i++ {
 		n := s.uint()
 		total += n
-		if total > maxV2Items {
+		if total > limit {
 			return result, ErrInvalidUpdate
 		}
 		client, clock := s.client(), s.uint()
@@ -578,6 +581,17 @@ func newPendingScanner(update []byte, v2 bool) *pendingScanner {
 		s.rest = encoding.NewDecoder(update)
 	}
 	return s
+}
+
+// limit is the update's itemLimit, read before anything else is.
+func (s *pendingScanner) limit() uint64 {
+	if s.v2 != nil {
+		return s.v2.limit
+	}
+	if s.rest == nil {
+		return minItemLimit
+	}
+	return itemLimit(s.rest.Remaining())
 }
 
 func (s *pendingScanner) uint() uint64 {
@@ -765,7 +779,7 @@ func (s *pendingScanner) content(tag byte) uint64 {
 		return s.length()
 	case wireJSON, wireAny:
 		n := s.length()
-		if (s.v2 != nil && n > maxV2Items) || (s.v2 == nil && n > uint64(s.rest.Remaining())) {
+		if (s.v2 != nil && n > s.v2.limit) || (s.v2 == nil && n > uint64(s.rest.Remaining())) {
 			s.err = ErrInvalidUpdate
 			return 0
 		}

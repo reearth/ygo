@@ -64,7 +64,7 @@ func v2StructCount(d *v2Decoder, toEnd bool) (int, error) {
 	if s.err != nil {
 		return 0, scanReason(s.err)
 	}
-	if clients > maxV2Items {
+	if clients > d.limit {
 		return 0, ErrInvalidUpdate
 	}
 	var total uint64
@@ -75,7 +75,7 @@ func v2StructCount(d *v2Decoder, toEnd bool) (int, error) {
 		if s.err != nil {
 			return 0, scanReason(s.err)
 		}
-		if total > maxV2Items {
+		if total > d.limit {
 			return 0, ErrInvalidUpdate
 		}
 		if i == clients-1 && !toEnd {
@@ -101,7 +101,7 @@ func v2StructCount(d *v2Decoder, toEnd bool) (int, error) {
 						s.length()
 					}
 					values := s.length()
-					if values > maxV2Items {
+					if values > d.limit {
 						return 0, ErrInvalidUpdate
 					}
 					for range values {

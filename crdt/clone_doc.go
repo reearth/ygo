@@ -15,8 +15,7 @@ import "math"
 //
 // It costs about as much as encoding src's state and applying it, and values
 // have the types an applied update gives them, such as int64 for an int. It
-// fails with ErrInvalidUpdate for a state no update can carry, one of more than
-// 1,048,576 structs.
+// fails with ErrInvalidUpdate for a state no update can carry.
 //
 // Must not be called from inside a Transact callback, nor from a callback that
 // runs under the read lock, such as YArray.ForEach's.
@@ -30,7 +29,7 @@ func CloneDoc(src *Doc, opts ...DocOption) (*Doc, error) {
 	var err error
 	clone.Transact(func(txn *Transaction) {
 		txn.Local = false
-		if err = applyV2Txn(txn, state); err != nil {
+		if err = applyV2TxnWithin(txn, state, math.MaxInt64); err != nil {
 			return
 		}
 		clone.store.parkDeletes(parkedDeletes)

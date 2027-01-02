@@ -1,11 +1,67 @@
-## v1.71.2
+## v1.71.0
 
-**Large arrays and objects inside a value load again.** A map or array value
-holding a plain array or object of more than 100,000 elements could be stored,
-but the document's state was then refused with `nested Any exceeds maximum
-depth`. Yjs has no such limit. No API changed.
+Numbers written by Yjs now print correctly on ygo, and very large documents load.
 
-Peers on an older ygo still refuse such a document, so upgrade them too.
+**Before you upgrade:** code that asserts `v.(float32)` on a decoded value must
+change, and servers that untrusted peers can reach should check their message
+limits. Both are explained below.
+
+### Numbers
+
+**Who should upgrade:** anyone who reads numbers from Yjs clients, above all
+millisecond timestamps. ygo printed 1718999973888 as 1719000000000, 26 seconds off,
+in `ToJSON`, XML attributes and the mobile JSON getters. `float64` values written
+by Go had the same problem on every replica. The stored values were always right,
+so documents need no repair. By @sjawhar (#396).
+
+**What to change in your code**
+
+- A number read from an update is now a `float64` where it could be a `float32`
+  before. Replace `v.(float32)` with `v.(float64)`, and `case float32` with
+  `case float64`, where you read such values.
+- A `float32` that you store yourself still reads back as a `float32` from the same
+  document, and as a `float64` on a replica or after a reload. So `float32(0.1)`
+  prints `0.1` where it was stored and `0.10000000149011612` elsewhere, as in Yjs.
+  Store a `float64` to get the same text everywhere.
+
+The bytes ygo writes for a Go value are the same, so for this
+change servers and clients can upgrade in any order.
+
+### Large documents
+
+**Documents of more than 1,048,576 structs load again.** ygo could build such a
+document but refused its state as an invalid update, so a room could not reload
+it and a Go or mobile client could not join. The limit now follows the update's
+size: as many structs as it has bytes, and never fewer than 1,048,576.
+
+- **Peers on an older ygo still refuse such a state.** Upgrade the clients that
+  join large rooms as well as the server.
+- **Check your limits if untrusted peers can connect.** One hostile V1 message
+  can now allocate about 180 times its size and keep most of it in the document:
+  11 GiB at the default 64 MiB `Server.MaxMessageBytes`. Lower that and
+  `Server.MaxUpdateBytes` to what your documents need, and set
+  `Server.MaxIntegrateScan`, which is off by default, to stop an update that is
+  slow to integrate.
+- **Do not apply V2 updates from untrusted sources without a small size limit.**
+  One can take about 700 times its size. The bundled providers decode V1 only,
+  so this concerns code that calls the V2 functions itself.
+- **V2 keeps a gap.** A V2 update that packs more than 1,048,576 structs into
+  fewer bytes than that is still refused. Store such a document as V1.
+
+### Large arrays and objects inside a value
+
+A map or array value holding a plain array or object of more than 100,000 elements
+could be stored, but the document's state was then refused with `nested Any exceeds
+maximum depth`. It now loads, as in Yjs. Peers on an older ygo still refuse it.
+
+### New in the docs
+
+From needs @sjawhar raised in #394, #395 and #405:
+
+- [Refusing an update by its result](README.md#refusing-an-update-by-its-result):
+  a complete `OnPeerUpdate` hook that limits what a document may render to.
+- [Document size](README.md#document-size): how to watch a document's structs and
+  encoded size without encoding it after each update.
 
 ## v1.70.1
 

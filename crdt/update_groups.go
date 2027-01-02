@@ -103,8 +103,9 @@ func scanGroupClients(update []byte, v2 *v2Decoder, rest encoding.Decoder, visit
 		dec.restDec = nil
 		s.v2, s.rest = &dec, &rest
 	}
+	limit := s.limit()
 	n := s.uint()
-	if n > maxV2Items {
+	if n > limit {
 		return false, 0, 0, nil, ErrInvalidUpdate
 	}
 	ordered = true
@@ -114,7 +115,7 @@ func scanGroupClients(update []byte, v2 *v2Decoder, rest encoding.Decoder, visit
 	for i := uint64(0); i < n && s.err == nil; i++ {
 		items := s.uint()
 		total += items
-		if total > maxV2Items {
+		if total > limit {
 			return false, 0, 0, nil, ErrInvalidUpdate
 		}
 		client := s.client()

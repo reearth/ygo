@@ -193,7 +193,7 @@ func TestUnit_SupersededGroups_StateVectorFromUpdate(t *testing.T) {
 
 // V2 JSON values live in the string column, which the group scan never reads,
 // so a declared JSON length must not cost scan work. Repeated groups force the
-// scan; each item claims maxV2Items values the string column cannot supply.
+// scan; each item claims minItemLimit values the string column cannot supply.
 func TestUnit_SupersededGroups_V2JSONLengthCostsNoScanWork(t *testing.T) {
 	const items = 1 << 12
 	e2 := newV2Encoder()
@@ -206,7 +206,7 @@ func TestUnit_SupersededGroups_V2JSONLengthCostsNoScanWork(t *testing.T) {
 			e2.writeInfo(wireJSON)
 			e2.writeParentInfo(true)
 			e2.writeString("t")
-			e2.writeLen(int(maxV2Items))
+			e2.writeLen(int(minItemLimit))
 		}
 	}
 	encodeDeleteSetV2(e2, newDeleteSet())

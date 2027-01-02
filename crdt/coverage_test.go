@@ -1843,7 +1843,7 @@ func TestUnit_DecodeSnapshot_TruncatedAtDeleteSet(t *testing.T) {
 
 	// DoS guard: empty delete set (0x00) then a state-vector count of ~4.3e9
 	// (varuint FF FF FF FF 0F) with no entry bytes. Must be rejected by the
-	// remaining-bytes/maxV2Items bound rather than attempting a huge allocation.
+	// remaining-bytes/minItemLimit bound rather than attempting a huge allocation.
 	_, err = DecodeSnapshot([]byte{0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F})
 	require.Error(t, err)
 }

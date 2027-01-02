@@ -5,10 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.71.2] — 2027-01-02
+## [1.71.0] — 2027-01-02
+
+### Changed
+
+- **`encoding`, `crdt`: a number read from an update is never a `float32`.** lib0
+  sends a number that fits a 32-bit float in four bytes (Any tag 124), and ygo
+  returned it as a Go `float32`. `ReadAny`, and everything that reads a decoded
+  value, such as `YMap.Get`, `YArray.ToSlice` and text attributes, now return the
+  `float64` that it holds. Code that asserts `v.(float32)` on such a value must
+  use `v.(float64)`. A `float32` you store yourself stays one in the document that
+  stored it, and reads as a `float64` on a replica and after a reload. The bytes
+  ygo writes for a Go value have not changed.
 
 ### Fixed
 
+- **`crdt`: a number Yjs wrote no longer prints as another number.** `ToJSON`, XML
+  attributes and the mobile JSON getters printed the millisecond timestamp
+  1718999973888 as 1719000000000, 26 s off, and 2^40 as 1099511600000. The stored
+  value was right, so documents need no repair. By @sjawhar (#396, closes #289).
+- **`crdt`: a document of more than 1,048,576 structs can be loaded.** Every
+  decoder refused an update past that count as `ErrInvalidUpdate`, so a large
+  document's own state could not be applied, merged, converted or diffed: a
+  room could not reload it and `provider/client` and the mobile client could not
+  join. An update may now hold as many structs as it has bytes, and 1,048,576
+  whatever its size. The same bound replaces the fixed one on delete ranges and
+  on the values of one array insert, which V2 refused past 1,048,576 (#471).
+- **`crdt`: a state vector or snapshot of more than 1,048,576 clients decodes.**
+- **`crdt`: `CloneDoc` has no struct limit**, since it reads only what it wrote.
 - **`crdt`, `encoding`: a value holding an array or object of more than 100,000
   elements loads again.** `YMap.Set` and the array inserts took such a value, but
   every decoder refused it, so the document's own state could not be applied,
@@ -16,6 +40,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   named nesting depth, not the count. The count is now bounded by the bytes left
   in the update, and no more than 100,000 elements are allocated before any is
   read.
+
+### Documentation
+
+- **`provider/websocket`: how to refuse an update by its result**, such as the
+  size of what the document would render to, before the room applies, stores or
+  relays it: `ExampleServer_refuseByResult` and a README section. It uses
+  `OnPeerUpdate` and `CloneDoc`. The need was raised by @sjawhar (#405).
+- **`crdt`: how to watch a document's size as it grows**, parked structs included,
+  without encoding it after each update: `ExampleDoc_StructCount` and a README
+  section. The need was raised by @sjawhar (#394, #395).
+
+### Known limits
+
+- V2 run-length encoding can fit more than 1,048,576 structs in fewer bytes than
+  that, for example two map keys set in turn, or an array built by prepending and
+  then cleared. Such a V2 update is still refused, as its size cannot tell it
+  from a hostile one. The V1 encoding of the same document applies.
+
+### Security
+
+- **A hostile update can use much more memory and time than before.** The fixed
+  cap also bounded what one update could cost. A V1 update can now allocate
+  about 180 times its size, and most of that can stay in the document: 11 GiB
+  for a 64 MiB message. A V2 update can take about 700 times its size; the
+  bundled providers decode V1 only. If untrusted peers can connect, lower
+  `Server.MaxMessageBytes` and `Server.MaxUpdateBytes` (64 MiB by default) to
+  what your documents need, and set `Server.MaxIntegrateScan`, which has no
+  bound by default, to stop an update that is slow to integrate.
 
 ## [1.70.1] — 2027-01-01
 
