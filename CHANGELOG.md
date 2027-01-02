@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.72.0] — 2027-01-02
+
+### Fixed
+
+- **`crdt`: a document holding a deleted run longer than 2^31-1 can be cloned and
+  written as V2.** V1 accepts such a run up to 2^53-1, as Yjs does, but the V2
+  decoder refused it. So `CloneDoc` failed, and `EncodeStateAsUpdateV2` and
+  `UpdateV1ToV2` wrote bytes that ygo could not read back. One forged update of a
+  few bytes is enough to put a document in that state.
+
 ## [1.71.0] — 2027-01-02
 
 ### Changed
