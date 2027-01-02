@@ -1,6 +1,7 @@
 package encoding
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -45,9 +46,38 @@ func TestUnit_SkipAny_ConsumesAndValidatesLikeReadAny(t *testing.T) {
 	enc.WriteUint8(126)
 	_, err := anycodec.Skip(enc.Bytes())
 	require.ErrorIs(t, err, ErrDepthExceeded)
-	enc = NewEncoder()
-	enc.WriteUint8(117)
-	enc.WriteVarUint(maxAnyElements + 1)
-	_, err = anycodec.Skip(enc.Bytes())
-	require.ErrorIs(t, err, ErrDepthExceeded)
+}
+
+// A claimed count is refused unless the bytes left can hold it, and sizes no
+// more than a bounded allocation until its elements are read.
+func TestUnit_Any_CountIsBoundedByTheBytesLeft(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		tag             byte
+		bytesPerElement int
+	}{{"array", 117, 1}, {"object", 118, 2}} {
+		t.Run(tt.name, func(t *testing.T) {
+			const n = 1 << 20
+			claim := func(bytes int) []byte {
+				enc := NewEncoder()
+				enc.WriteUint8(tt.tag)
+				enc.WriteVarUint(n)
+				// Tag 0 is unknown, so only a count let through reaches it.
+				return append(append(enc.Bytes(), 1, 'k'), make([]byte, bytes-2)...)
+			}
+			for name, read := range map[string]func([]byte) error{
+				"ReadAny": func(b []byte) error { _, err := NewDecoder(b).ReadAny(); return err },
+				"Skip":    func(b []byte) error { _, err := anycodec.Skip(b); return err },
+			} {
+				require.ErrorIs(t, read(claim(n*tt.bytesPerElement-1)), ErrUnexpectedEOF, name)
+				data := claim(n * tt.bytesPerElement)
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				err := read(data)
+				runtime.ReadMemStats(&after)
+				require.ErrorIs(t, err, ErrUnknownTag, name)
+				require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(12<<20), name)
+			}
+		})
+	}
 }

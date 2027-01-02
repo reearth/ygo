@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.71.2] — 2027-01-02
+
+### Fixed
+
+- **`crdt`, `encoding`: a value holding an array or object of more than 100,000
+  elements loads again.** `YMap.Set` and the array inserts took such a value, but
+  every decoder refused it, so the document's own state could not be applied,
+  merged or cloned, and a state Yjs wrote with one could not be read. The error
+  named nesting depth, not the count. The count is now bounded by the bytes left
+  in the update, and no more than 100,000 elements are allocated before any is
+  read.
+
 ## [1.70.1] — 2027-01-01
 
 ### Fixed

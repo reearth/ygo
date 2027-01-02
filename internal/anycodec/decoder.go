@@ -234,12 +234,10 @@ func (d *Decoder) ReadVarIntWithSign() (magnitude uint64, negative bool, err err
 const MaxDepth = 100
 const maxAnyDepth = MaxDepth
 
-// MaxElements caps the number of elements allocated for a single array or
-// map inside ReadAny. Without this cap, a crafted payload could claim 1,000,000
-// elements with 1 byte each, passing the d.Remaining() guard but still causing
-// make([]any, n) to allocate ~8 MiB for the slice header alone (N-C2).
-const MaxElements = 100_000
-const maxAnyElements = MaxElements
+// maxAnyPrealloc caps what ReadAny allocates for an array or map before its
+// elements are read, since the count is only a claim until then. A longer one
+// grows as they arrive.
+const maxAnyPrealloc = 100_000
 
 // ErrDepthExceeded is returned when a nested Any value exceeds maxAnyDepth levels.
 var ErrDepthExceeded = errors.New("encoding: nested Any exceeds maximum depth")
@@ -327,26 +325,21 @@ func (d *Decoder) readAny(bigInt func(int64) any, depth int, skip bool) (any, er
 		if err != nil {
 			return nil, err
 		}
-		// Guard against OOM: even if each element needs only 1 byte, a
-		// large n would allocate ~8 MiB for the slice header alone before
-		// any elements are decoded (N-C2).
-		if n > maxAnyElements {
-			return nil, ErrDepthExceeded
-		}
+		// Each element takes at least a byte.
 		if n > uint64(d.Remaining()) {
 			return nil, ErrUnexpectedEOF
 		}
 		var out []any
 		if !skip {
-			out = make([]any, n)
+			out = make([]any, 0, min(n, maxAnyPrealloc))
 		}
-		for i := uint64(0); i < n; i++ {
+		for range n {
 			v, err := d.readAny(bigInt, depth+1, skip)
 			if err != nil {
 				return nil, err
 			}
 			if !skip {
-				out[i] = v
+				out = append(out, v)
 			}
 		}
 		return out, nil
@@ -355,16 +348,13 @@ func (d *Decoder) readAny(bigInt func(int64) any, depth int, skip bool) (any, er
 		if err != nil {
 			return nil, err
 		}
-		// Same OOM guard as the array case (N-C2).
-		if n > maxAnyElements {
-			return nil, ErrDepthExceeded
-		}
-		if n > uint64(d.Remaining()) {
+		// Each entry takes at least two bytes, its key's length and its value.
+		if n > uint64(d.Remaining()/2) {
 			return nil, ErrUnexpectedEOF
 		}
 		var out map[string]any
 		if !skip {
-			out = make(map[string]any, n)
+			out = make(map[string]any, min(n, maxAnyPrealloc))
 		}
 		for range n {
 			var k string

@@ -1,3 +1,12 @@
+## v1.71.2
+
+**Large arrays and objects inside a value load again.** A map or array value
+holding a plain array or object of more than 100,000 elements could be stored,
+but the document's state was then refused with `nested Any exceeds maximum
+depth`. Yjs has no such limit. No API changed.
+
+Peers on an older ygo still refuse such a document, so upgrade them too.
+
 ## v1.70.1
 
 Three fixes for edits that never reached some clients.
