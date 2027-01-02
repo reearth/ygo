@@ -5,6 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.73.0] — 2027-01-03
+
+Carried from #340, #387 and #388, by @sjawhar.
+
+### Added
+
+- **`crdt`: `ErrPendingCap` marks an update refused because too much of it must wait
+  for missing edits** (`WithMaxPendingItems`, `Server.MaxPendingItems`). Such an
+  update leaves the document unchanged, and a retry can succeed once the missing
+  edits arrive. The rest of it is not read, so it can still turn out to be damaged.
+  The error also matches `ErrInvalidUpdate`, as before. (#388)
+- **`crdt`: `ParseUpdateMeta` and `ParseUpdateMetaV2` return the clocks an update
+  starts and ends at for each client**, without applying it, as Yjs
+  `parseUpdateMeta` does. (#387)
+
+### Changed
+
+- **`crdt`: `EncodeStateVectorFromUpdate` and `EncodeStateVectorFromUpdateV2` count
+  only what an update holds from a client's first edit on, without a gap, as Yjs
+  does.** They returned the end of the client's last struct even when earlier ones
+  were missing, so a peer asked for the rest with that state vector was never sent
+  them. A full state gives the same result as before. For the clocks an incremental update ends at, use
+  `ParseUpdateMeta`. (#340)
+- **`crdt`: an update whose structs do not all decode changes nothing, as in Yjs.**
+  The structs before the error could stay in the document and be sent to other
+  peers. (#340)
+- **`crdt`: an update holding a shared type of a kind Yjs does not have is refused
+  with `ErrInvalidUpdate`.** ygo stored it as an array and relayed it to browsers,
+  where Yjs throws on it. The bundled stores still load a room that holds one.
+  (#340)
+- **`crdt`: the errors of an update the pending cap refuses are no longer
+  `ErrInvalidUpdate` itself.** Compare with `errors.Is`, not `==`. (#388)
+
+### Fixed
+
+- **`crdt`: an update cut short inside its delete set keeps the deletions before the
+  cut, as Yjs does.** It kept the insertions and none of the deletions. The apply
+  still returns an error. (#340)
+- **`crdt`: decoding a delete set takes memory in proportion to its size.** A
+  delete set of 1 MiB could allocate up to 100 times that. (#340)
+- **`crdt`: attribution data with clocks or client IDs that add up past 2^64 is
+  refused.** `DecodeIDSet`, `DecodeIDMap`, `DecodeContentIDs` and
+  `DecodeContentMap` wrapped around and named edits the data did not. (#340)
+
 ## [1.72.1] — 2027-01-02
 
 ### Fixed

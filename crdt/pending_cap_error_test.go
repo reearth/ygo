@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"testing"
 
@@ -162,4 +163,22 @@ func TestUnit_PendingCap_IsItsOwnRefusalAndStillAnInvalidUpdate(t *testing.T) {
 			})
 		}
 	})
+}
+
+// ErrPendingCap promises an unchanged document, so the late guard, which a
+// struct of no length reaches after part of the update integrated, does not
+// return it.
+func TestUnit_ErrPendingCap_NotAfterAChange(t *testing.T) {
+	update, err := hex.DecodeString("01050100000284040b06616263646566c4030701020000008202030000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := New(WithMaxPendingItems(3))
+	err = ApplyUpdateV1(doc, update, nil)
+	if !errors.Is(err, ErrInvalidUpdate) || errors.Is(err, ErrPendingCap) {
+		t.Fatalf("err %v, want ErrInvalidUpdate without ErrPendingCap", err)
+	}
+	if doc.PendingStats().Items == 0 {
+		t.Fatal("the update parked nothing, so the test does not reach the late guard")
+	}
 }

@@ -42,8 +42,9 @@ var ErrInvalidUpdate = errors.New("crdt: invalid update")
 
 // ErrPendingCap, wrapping ErrInvalidUpdate, reports an update refused, before
 // any change, because it would park more structs or delete ranges than
-// WithMaxPendingItems allows. The update itself is valid: it applies once the
-// document holds what it waits for.
+// WithMaxPendingItems allows. It can apply once the document holds what it
+// waits for, but the check stops at the cap without reading the rest, which may
+// not decode, so do not retry it without end.
 var ErrPendingCap = fmt.Errorf("%w: it would park more than the document allows", ErrInvalidUpdate)
 
 // ErrIntegrateScanBudget, wrapping ErrInvalidUpdate, reports an apply that

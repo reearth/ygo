@@ -1,3 +1,60 @@
+## v1.73.0
+
+ygo now treats damaged updates as Yjs does, and can tell you when an update was
+refused only because it arrived too early.
+
+**Who is affected:** servers that take updates from peers they do not trust, and code
+that calls `EncodeStateVectorFromUpdate` or `EncodeStateVectorFromUpdateV2`. Stored
+documents load as before.
+
+**Check before you upgrade:**
+
+- **`crdt.EncodeStateVectorFromUpdate` and `EncodeStateVectorFromUpdateV2` can return
+  less for an incremental update.** They used to count edits the update did not contain. If you then asked a
+  peer for everything after that point, the missing edits never came. They now stop at
+  the first missing edit, as Yjs does. For a full document state nothing changes. If you
+  used them to find where an incremental update ends, call `crdt.ParseUpdateMeta`
+  instead.
+- **Compare errors with `errors.Is(err, crdt.ErrInvalidUpdate)`, not `==`.** An update
+  over the pending limit now returns a more specific error that wraps it.
+
+### Tell "too early" from "broken"
+
+An update can depend on edits the document does not have yet. ygo keeps it waiting, up
+to a limit, and refuses it past that. Until now the error was the same as for a damaged
+update. You can now tell them apart:
+
+```go
+err := crdt.ApplyUpdateV1(doc, update, nil)
+switch {
+case errors.Is(err, crdt.ErrPendingCap):
+	// Too many edits before this one are missing: sync with the peer, then
+	// try once more.
+case err != nil:
+	// The update is damaged. Trying again will not help.
+}
+```
+
+ygo stops reading an update once it passes the limit, so one refused this way can also be
+damaged further on. Do not retry it forever.
+
+### A damaged update no longer leaves half of itself behind
+
+If an edit in an update could not be read, the edits before it could still be applied
+and sent to everyone in the room. Now none of it is. An update that is cut short in its
+last part, the list of deletions, still applies what came before the cut, because Yjs
+does too, and browsers would otherwise show something different from the server.
+
+An update that contains a kind of shared type Yjs does not know is refused as well.
+Before, the server accepted it and passed it on to browsers, where it caused an error.
+
+### Less memory for large deletion lists
+
+A forged update of 1 MiB could make the server allocate about 100 MiB while reading its
+deletions. It now takes memory in proportion to the update's size.
+
+By @sjawhar (#340, #387, #388).
+
 ## v1.72.1
 
 On 32-bit builds, a small forged update can no longer corrupt a document.
