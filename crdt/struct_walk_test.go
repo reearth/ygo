@@ -183,13 +183,13 @@ func walkSeparately(t testing.TB, update []byte, v2 bool) separateWalks {
 	frame := func(s *pendingScanner) (w separateWalks) {
 		s.frame = true
 		n := s.uint()
-		if n > maxV2Items {
+		if n > minItemLimit {
 			return separateWalks{}
 		}
 		for i := uint64(0); i < n && s.err == nil; i++ {
 			items := s.uint()
 			w.structs += items
-			if w.structs > maxV2Items {
+			if w.structs > minItemLimit {
 				return separateWalks{}
 			}
 			w.clients = append(w.clients, s.client())
@@ -281,7 +281,7 @@ func checkWalkGroups(t testing.TB, update []byte, v2 bool) (ok bool) {
 		got, gotErr := parkingRangesBound(b.deleteSetScanner(), sv)
 		wantScanner := pendingScanner{rest: encoding.NewDecoder(want.deleteSetBytes)}
 		if v2 {
-			wantScanner.v2 = &v2Decoder{restDec: wantScanner.rest}
+			wantScanner.v2 = &v2Decoder{restDec: wantScanner.rest, limit: itemLimit(len(update))}
 		}
 		bound, boundErr := parkingRangesBound(&wantScanner, sv)
 		if got != bound || (gotErr == nil) != (boundErr == nil) {

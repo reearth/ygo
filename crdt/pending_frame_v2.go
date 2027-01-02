@@ -141,7 +141,7 @@ func (f *v2Frame) content(tag byte) uint64 {
 		return f.text()
 	case wireJSON, wireAny:
 		n := uintInRun(&f.d.lenDec, f)
-		if n > maxV2Items {
+		if n > f.d.limit {
 			f.fail(ErrInvalidUpdate)
 			return 0
 		}
@@ -201,7 +201,7 @@ func scanPendingGroupsV2(d *v2Decoder, known StateVector, remaining int, clientR
 	if f.err != nil {
 		return result, scanReason(f.err)
 	}
-	if clients > maxV2Items {
+	if clients > f.d.limit {
 		return result, ErrInvalidUpdate
 	}
 	var total uint64
@@ -209,7 +209,7 @@ func scanPendingGroupsV2(d *v2Decoder, known StateVector, remaining int, clientR
 	for i := uint64(0); i < clients && f.err == nil; i++ {
 		n := f.uint()
 		total += n
-		if total > maxV2Items {
+		if total > f.d.limit {
 			return result, ErrInvalidUpdate
 		}
 		client, clock := f.client(), f.uint()

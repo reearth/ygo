@@ -23,7 +23,7 @@ func decodeStructsV2(scratch *Doc, update []byte) (map[ClientID][]*Item, DeleteS
 	if err != nil {
 		return nil, DeleteSet{}, wrapUpdateErr(err)
 	}
-	if numClients > maxV2Items {
+	if numClients > dec.limit {
 		return nil, DeleteSet{}, ErrInvalidUpdate
 	}
 	// Don't pre-size by the attacker-controlled numClients (see decodeStructsV1).
@@ -35,7 +35,7 @@ func decodeStructsV2(scratch *Doc, update []byte) (map[ClientID][]*Item, DeleteS
 			return nil, DeleteSet{}, wrapUpdateErr(err)
 		}
 		total += numStructs
-		if total > maxV2Items {
+		if total > dec.limit {
 			return nil, DeleteSet{}, ErrInvalidUpdate
 		}
 		client, err := dec.readClient()

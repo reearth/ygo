@@ -1,6 +1,12 @@
 ## v1.71.0
 
-Numbers written by Yjs now print correctly on ygo.
+Numbers written by Yjs now print correctly on ygo, and very large documents load.
+
+**Before you upgrade:** code that asserts `v.(float32)` on a decoded value must
+change, and servers that untrusted peers can reach should check their message
+limits. Both are explained below.
+
+### Numbers
 
 **Who should upgrade:** anyone who reads numbers from Yjs clients, above all
 millisecond timestamps. ygo printed 1718999973888 as 1719000000000, 26 seconds off,
@@ -18,10 +24,36 @@ so documents need no repair. By @sjawhar (#396).
   prints `0.1` where it was stored and `0.10000000149011612` elsewhere, as in Yjs.
   Store a `float64` to get the same text everywhere.
 
-The bytes ygo writes for a Go value are the same, so servers and clients can upgrade
-in any order.
+The bytes ygo writes for a Go value are the same, so for this
+change servers and clients can upgrade in any order.
 
-**New in the docs**, from needs @sjawhar raised in #394, #395 and #405:
+### Large documents
+
+**Documents of more than 1,048,576 structs load again.** ygo could build such a
+document but refused its state as an invalid update, so a room could not reload
+it and a Go or mobile client could not join. The limit now follows the update's
+size: as many structs as it has bytes, and never fewer than 1,048,576.
+
+- **Peers on an older ygo still refuse such a state.** Upgrade the clients that
+  join large rooms as well as the server.
+- **Check your limits if untrusted peers can connect.** One hostile V1 message
+  can now allocate about 180 times its size and keep most of it in the document:
+  11 GiB at the default 64 MiB `Server.MaxMessageBytes`. Lower that and
+  `Server.MaxUpdateBytes` to what your documents need, and set
+  `Server.MaxIntegrateScan`, which is off by default, to stop an update that is
+  slow to integrate.
+- **Avoid applying V2 updates from untrusted sources.** As before, a V2 update of
+  a few bytes can claim 1,048,576 structs and take hundreds of MiB, so a size
+  limit alone does not protect you. A larger one can now claim one per byte and
+  take about 700 times its size. If you must, also limit how many you apply at
+  once and the memory of the process. The bundled providers decode V1 only, so
+  this concerns code that calls the V2 functions itself.
+- **V2 keeps a gap.** A V2 update that packs more than 1,048,576 structs into
+  fewer bytes than that is still refused. Store such a document as V1.
+
+### New in the docs
+
+From needs @sjawhar raised in #394, #395 and #405:
 
 - [Refusing an update by its result](README.md#refusing-an-update-by-its-result):
   a complete `OnPeerUpdate` hook that limits what a document may render to.

@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.71.0] — 2027-01-01
+## [1.71.0] — 2027-01-02
 
 ### Changed
 
@@ -24,6 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attributes and the mobile JSON getters printed the millisecond timestamp
   1718999973888 as 1719000000000, 26 s off, and 2^40 as 1099511600000. The stored
   value was right, so documents need no repair. By @sjawhar (#396, closes #289).
+- **`crdt`: a document of more than 1,048,576 structs can be loaded.** Every
+  decoder refused an update past that count as `ErrInvalidUpdate`, so a large
+  document's own state could not be applied, merged, converted or diffed: a
+  room could not reload it and `provider/client` and the mobile client could not
+  join. An update may now hold as many structs as it has bytes, and 1,048,576
+  whatever its size. The same bound replaces the fixed one on delete ranges and
+  on the values of one array insert, which V2 refused past 1,048,576 (#471).
+- **`crdt`: a state vector or snapshot of more than 1,048,576 clients decodes.**
+- **`crdt`: `CloneDoc` has no struct limit**, since it reads only what it wrote.
 
 ### Documentation
 
@@ -34,6 +43,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`crdt`: how to watch a document's size as it grows**, parked structs included,
   without encoding it after each update: `ExampleDoc_StructCount` and a README
   section. The need was raised by @sjawhar (#394, #395).
+
+### Known limits
+
+- V2 run-length encoding can fit more than 1,048,576 structs in fewer bytes than
+  that, for example two map keys set in turn, or an array built by prepending and
+  then cleared. Such a V2 update is still refused, as its size cannot tell it
+  from a hostile one. The V1 encoding of the same document applies.
+
+### Security
+
+- **A hostile update can use much more memory and time than before.** The fixed
+  cap also bounded what one update could cost. A V1 update can now allocate
+  about 180 times its size, and most of that can stay in the document: 11 GiB
+  for a 64 MiB message. A V2 update past 1 MiB can take about 700 times its size;
+  a smaller one could already claim 1,048,576 structs in a few bytes and take
+  hundreds of MiB, and still can. The bundled providers decode V1 only. If untrusted peers can connect, lower
+  `Server.MaxMessageBytes` and `Server.MaxUpdateBytes` (64 MiB by default) to
+  what your documents need, and set `Server.MaxIntegrateScan`, which has no
+  bound by default, to stop an update that is slow to integrate.
 
 ## [1.70.1] — 2027-01-01
 
