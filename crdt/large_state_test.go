@@ -13,6 +13,15 @@ import (
 // pastItemLimit is a count that an update of up to 1 MiB may not claim.
 const pastItemLimit = int(minItemLimit) + 1000
 
+// skipLarge leaves these tests to the coverage job: they are slow under the
+// race detector and use one goroutine.
+func skipLarge(t *testing.T) {
+	t.Helper()
+	if testing.Short() || raceEnabled {
+		t.Skip("handles over a million structs")
+	}
+}
+
 // prependedBy returns a document of pastItemLimit structs, one per prepend,
 // with the writers taking turns, so each struct names one of another writer.
 func prependedBy(writers int) *Doc {
@@ -50,9 +59,7 @@ func pushedValues() *Doc {
 }
 
 func TestUnit_LargeState_AppliesPastTheSmallUpdateLimit(t *testing.T) {
-	if testing.Short() || raceEnabled {
-		t.Skip("applies over a million structs; the coverage job runs it")
-	}
+	skipLarge(t)
 
 	for _, tt := range []struct {
 		name string
@@ -98,9 +105,7 @@ func TestUnit_LargeState_AppliesPastTheSmallUpdateLimit(t *testing.T) {
 // The state of a large document must also pass the checks of a receiver that
 // has no room left to park.
 func TestUnit_LargeState_AppliesWithNoRoomToPark(t *testing.T) {
-	if testing.Short() || raceEnabled {
-		t.Skip("applies over a million structs; the coverage job runs it")
-	}
+	skipLarge(t)
 	src := prependedBy(3)
 	for name, apply := range map[string]struct {
 		update []byte
@@ -120,6 +125,7 @@ func TestUnit_LargeState_AppliesWithNoRoomToPark(t *testing.T) {
 // A struct of many values is read by the checks of the pending cap alone when
 // the update around it parks or spans client groups.
 func TestUnit_LargeState_ManyValuesPassThePendingChecks(t *testing.T) {
+	skipLarge(t)
 	state := EncodeStateAsUpdateV2(pushedValues(), nil)
 	other := New(WithClientID(2))
 	text := other.GetText("t")
@@ -149,6 +155,7 @@ func TestUnit_LargeState_ManyValuesPassThePendingChecks(t *testing.T) {
 }
 
 func TestUnit_LargeState_ManyDeleteRanges(t *testing.T) {
+	skipLarge(t)
 	ds := newDeleteSet()
 	for i := range pastItemLimit {
 		ds.clients[1] = append(ds.clients[1], DeleteRange{Clock: uint64(2 * i), Len: 1})
@@ -174,6 +181,7 @@ func TestUnit_LargeState_ManyDeleteRanges(t *testing.T) {
 }
 
 func TestUnit_LargeState_StateVectorOfManyClients(t *testing.T) {
+	skipLarge(t)
 	sv := make(StateVector, pastItemLimit)
 	enc := encoding.NewEncoder()
 	enc.WriteVarUint(uint64(pastItemLimit))
@@ -208,6 +216,7 @@ func runLengthUpdate(structs, pad int) []byte {
 }
 
 func TestUnit_ItemLimit_BoundsWhatAnUpdateClaims(t *testing.T) {
+	skipLarge(t)
 	small := runLengthUpdate(pastItemLimit, 0)
 	require.Less(t, len(small), 100)
 	require.ErrorIs(t, ApplyUpdateV2(New(), small, nil), ErrInvalidUpdate)
