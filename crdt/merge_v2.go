@@ -189,8 +189,8 @@ func DiffUpdateV2(update []byte, sv StateVector) ([]byte, error) {
 	return encodeStructStoreV2(perClient, ds, sv), nil
 }
 
-// EncodeStateVectorFromUpdateV2 is EncodeStateVectorFromUpdate for a V2 update.
-// The state vector itself has one format.
+// EncodeStateVectorFromUpdateV2 is EncodeStateVectorFromUpdate for a V2 update,
+// with the same state vector format.
 func EncodeStateVectorFromUpdateV2(update []byte) ([]byte, error) {
 	return encodeStateVectorFromUpdate(update, true)
 }

@@ -428,10 +428,9 @@ func DiffUpdateV1(update []byte, sv StateVector) ([]byte, error) {
 }
 
 // EncodeStateVectorFromUpdate extracts the state vector described by a V1 update
-// without integrating it: each client's clock is the end of its structs from
-// clock 0 up to the first Skip or gap, as in Yjs. A client the update does not
-// carry from clock 0 has no entry; ParseUpdateMeta reports the range of every
-// client.
+// without integrating it: each client's clock is where its structs from clock 0
+// first stop, as in Yjs, so a client not carried from clock 0 has no entry (see
+// ParseUpdateMeta for every client's range).
 func EncodeStateVectorFromUpdate(update []byte) ([]byte, error) {
 	return encodeStateVectorFromUpdate(update, false)
 }
@@ -477,13 +476,10 @@ func encodeStateVectorFromUpdate(update []byte, v2 bool) ([]byte, error) {
 	}), nil
 }
 
-// ParseUpdateMeta reads a V1 update without applying it and returns, for each
-// client, the clock its first struct starts at (from) and the clock past its
-// last struct (to), as Yjs parseUpdateMeta does. Skips count, so the update may
-// not carry every clock in between. The delete set is not read.
-//
-// For a client sent in several groups, which no Yjs encoder writes, the range
-// spans all of them, where Yjs reports only some.
+// ParseUpdateMeta returns, without applying a V1 update or reading its delete
+// set, the clock each client's structs start at (from) and end before (to), as
+// Yjs parseUpdateMeta does, though Skips may leave clocks between them out and
+// several groups of one client, which no Yjs encoder writes, count as one range.
 func ParseUpdateMeta(update []byte) (from, to StateVector, err error) {
 	return parseUpdateMeta(update, false)
 }
@@ -531,9 +527,14 @@ func walkStructRanges(update []byte, v2 bool, visit func(client ClientID, clock,
 			return ErrInvalidUpdate
 		}
 		for j := uint64(0); j < structs; j++ {
-			length, skip, _, _ := s.item()
+			length, skip, deps, numDeps := s.item()
 			if s.err != nil {
 				break
+			}
+			for _, dep := range deps[:numDeps] {
+				if dep.Client > maxClient || dep.Clock > maxSafeInteger {
+					return ErrInvalidUpdate // as readID does
+				}
 			}
 			end, err := structEnd(clock, length)
 			if err != nil {

@@ -65,10 +65,8 @@ type craftedDeleteSet struct {
 	cut     bool
 }
 
-// deleteSetScale is what craftedDeleteSets divides its sizes by, and what the
-// test divides the default pending cap by: 8 under the race detector, which
-// makes each apply several times slower, and 1 without it. A shape the cap
-// refuses at full size is refused at the smaller one too.
+// deleteSetScale divides the crafted sizes and the default pending cap alike,
+// so the slower race runs use smaller sets that the cap treats the same.
 func deleteSetScale() int {
 	if raceEnabled {
 		return 8
@@ -145,13 +143,8 @@ func allocatedBy(f func()) uint64 {
 	return fewest
 }
 
-// An apply allocates for a delete set at most a fixed multiple of its bytes,
-// which bounds the heap it adds, because a counting first pass lets the decoder
-// size each list once: 16 bytes for a range that takes at least two, and one
-// map entry per client, however many entries name it. Refused or parked at the
-// default cap it holds the decoded set; parked whole with the cap lifted it
-// also holds the store's own copy. Under the race detector the shapes and the
-// cap are each divided by deleteSetScale.
+// An apply allocates at most a fixed multiple of its delete set's bytes, a
+// larger one with the cap lifted, when the store also holds its own copy.
 func TestUnit_ApplyUpdate_ADeleteSetAllocatesInProportionToItsBytes(t *testing.T) {
 	const atTheCap, capLifted = 20, 36
 	for _, format := range applyFormats {

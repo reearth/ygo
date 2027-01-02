@@ -42,11 +42,8 @@ type truncatedDSFixture struct {
 	} `json:"expected"`
 }
 
-// An update cut inside its delete set keeps, as in yjs, its structs and the
-// delete ranges read in full before the cut. The document then holds what yjs
-// holds after its next retry of its parked structs and deletions, since ygo
-// drains its queue in the same apply, so a peer that applies the update
-// ApplyUpdateV1Landed returns ends where the document does.
+// An update cut inside its delete set keeps its structs and the ranges before
+// the cut, which is what yjs holds after its next retry of what it parked.
 func TestConformance_TruncatedDeleteSet_MatchYjs(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("testdata", "truncated_ds_yjs_fixtures.json"))
 	require.NoError(t, err)
@@ -138,9 +135,8 @@ func TestConformance_TruncatedDeleteSet_MatchYjs(t *testing.T) {
 	}
 }
 
-// The pending cap does not decide what an update cut in its delete set keeps.
-// Under a tight cap, and with the parked-range room used up, the structs and
-// deletions read before the cut apply as they do with room to spare.
+// What an update cut in its delete set keeps does not depend on the pending cap
+// or on the room left for parked ranges.
 func TestUnit_TruncatedDeleteSet_KeepsWhatItReadUnderAnyCap(t *testing.T) {
 	// Without GC the deleted characters keep their content, so only the
 	// delete set deletes them.

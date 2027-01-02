@@ -184,3 +184,43 @@ func TestUnit_ParseUpdateMeta_AMalformedUpdateIsAnError(t *testing.T) {
 		}
 	}
 }
+
+// The struct walk refuses an origin, right origin or parent ID past the bounds
+// the decoders set.
+func TestUnit_ParseUpdateMeta_RefusesADependencyPastTheBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		info          byte
+		client, clock uint64
+		ok            bool
+	}{
+		{"origin in bounds", flagHasOrigin, maxClient, maxSafeInteger, true},
+		{"origin clock", flagHasOrigin, 1, maxSafeInteger + 1, false},
+		{"origin client", flagHasOrigin, maxClient + 1, 0, false},
+		{"right origin clock", flagHasRightOrigin, 1, maxSafeInteger + 1, false},
+		{"parent clock", 0, 1, maxSafeInteger + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enc := encoding.NewEncoder()
+			for _, v := range []uint64{1, 1, 9, 0} { // one group of one struct
+				enc.WriteVarUint(v)
+			}
+			enc.WriteUint8(wireString | tc.info)
+			if tc.info == 0 {
+				enc.WriteVarUint(0) // the parent is given by ID
+			}
+			enc.WriteVarUint(tc.client)
+			enc.WriteVarUint(tc.clock)
+			enc.WriteVarString("a")
+			enc.WriteVarUint(0)
+
+			_, _, metaErr := ParseUpdateMeta(enc.Bytes())
+			_, svErr := EncodeStateVectorFromUpdate(enc.Bytes())
+			for _, err := range []error{metaErr, svErr} {
+				if (err == nil) != tc.ok || (err != nil && !errors.Is(err, ErrInvalidUpdate)) {
+					t.Errorf("err %v, want accepted %v", err, tc.ok)
+				}
+			}
+		})
+	}
+}

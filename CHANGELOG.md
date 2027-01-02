@@ -47,7 +47,8 @@ Carried from #340, #387 and #388, by @sjawhar.
   delete set of 1 MiB could allocate up to 100 times that. (#340)
 - **`crdt`: attribution data with clocks or client IDs that add up past 2^64 is
   refused.** `DecodeIDSet`, `DecodeIDMap`, `DecodeContentIDs` and
-  `DecodeContentMap` wrapped around and named edits the data did not. (#340)
+  `DecodeContentMap` wrapped around and named edits the data did not. An `IDMap`
+  client ID past 2^55-1, the largest a document accepts, is refused too. (#340)
 
 ## [1.72.1] — 2027-01-02
 

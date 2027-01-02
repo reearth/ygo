@@ -203,6 +203,7 @@ func TestUnit_DecodeAttribution_RefusesARunningClockPast2To64(t *testing.T) {
 			decodeCase{kind.name + " range ending past 2^53", kind.decode, ranges(maxSafeInteger, 1), true},
 			decodeCase{kind.name + " running clock ending at 2^64-1", kind.decode, ranges(runningPairs(false)...), true},
 			decodeCase{kind.name + " running clock past 2^64-1", kind.decode, ranges(runningPairs(true)...), false},
+			decodeCase{kind.name + " range starting past 2^64-1", kind.decode, ranges(append(runningPairs(false), 1, 0)...), false},
 		)
 	}
 	wrapped := func(idMap bool) []byte {

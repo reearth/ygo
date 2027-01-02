@@ -48,8 +48,8 @@ func (w *idSetRLEWriter) writeLen(l uint64) { // caller guarantees l > 0
 // errAttrClockWrap is the reason a range's clock or end would pass 2^64-1.
 var errAttrClockWrap = errors.New("clock past 2^64-1")
 
-// idSetRLEReader mirrors idSetRLEWriter. It refuses a running clock that
-// would pass 2^64-1, so the sum cannot wrap onto a low clock.
+// idSetRLEReader mirrors idSetRLEWriter, refusing a running clock that would
+// wrap past 2^64-1 onto a low one.
 type idSetRLEReader struct {
 	dec *encoding.Decoder
 	cur uint64
@@ -327,7 +327,8 @@ func EncodeIDMap(m *IDMap) []byte {
 	return enc.Bytes()
 }
 
-// DecodeIDMap decodes data produced by EncodeIDMap / yjs encodeIdMap.
+// DecodeIDMap decodes data produced by EncodeIDMap / yjs encodeIdMap, refusing a
+// client ID past 2^55-1, which no document has.
 func DecodeIDMap(data []byte) (*IDMap, error) {
 	dec := encoding.NewDecoder(data)
 	return readIDMap(dec)

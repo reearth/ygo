@@ -130,7 +130,9 @@ const defaultMaxPendingItems = 100_000
 // (default 100,000 when n <= 0), refusing with ErrPendingCap, before any
 // change, an update that would park past either, so a peer cannot grow them
 // without bound. A struct sent again parks without the clocks the queue already
-// holds at its start and end, and one the queue holds whole does not count.
+// holds at its start and end, and one the queue holds whole does not count. A
+// forged update can pass the check with structs of no length; it then stops at
+// the cap partway, with ErrInvalidUpdate.
 func WithMaxPendingItems(n int) DocOption {
 	return func(d *Doc) { d.maxPendingItems = n }
 }
