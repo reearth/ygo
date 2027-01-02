@@ -2750,8 +2750,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}()
 		}
-		if !p.holdsConnSlot {
+		if !p.holdsConnSlot || answered {
 			p.closeConn() // first, as the teardown waits for a write that may be stuck
+		}
+		if !p.holdsConnSlot {
 			p.handleDisconnect(ctx)
 			return
 		}
