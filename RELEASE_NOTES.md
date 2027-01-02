@@ -51,6 +51,12 @@ size: as many structs as it has bytes, and never fewer than 1,048,576.
 - **V2 keeps a gap.** A V2 update that packs more than 1,048,576 structs into
   fewer bytes than that is still refused. Store such a document as V1.
 
+### Large arrays and objects inside a value
+
+A map or array value holding a plain array or object of more than 100,000 elements
+could be stored, but the document's state was then refused with `nested Any exceeds
+maximum depth`. It now loads, as in Yjs. Peers on an older ygo still refuse it.
+
 ### New in the docs
 
 From needs @sjawhar raised in #394, #395 and #405:

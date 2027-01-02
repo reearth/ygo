@@ -21,8 +21,8 @@ func attrDecodeErr(format string, args ...any) error {
 // in readIDMap. attrCount is bounded only by the remaining input, so a crafted
 // payload could otherwise force an ~8*Remaining()-byte pointer-slice allocation
 // (make([]*ContentAttribute, 0, attrCount)) before decode fails on the first
-// missing attr byte — the pointer-slice analogue of encoding's maxAnyElements
-// guard (N-C2). append still grows the slice for a genuinely large, valid range,
+// missing attr byte — the pointer-slice analogue of anycodec's
+// maxAnyPrealloc. append still grows the slice for a genuinely large, valid range,
 // and each real attribute consumes input, so total work stays bounded.
 const maxPreallocAttrs = 1024
 

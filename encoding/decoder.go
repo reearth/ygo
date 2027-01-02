@@ -11,12 +11,11 @@ var (
 	ErrUnknownTag = anycodec.ErrUnknownTag
 	// ErrInvalidUTF8 is returned when a varstring is not valid UTF-8.
 	ErrInvalidUTF8 = anycodec.ErrInvalidUTF8
-	// ErrDepthExceeded is returned when an Any value exceeds the depth or element limit.
+	// ErrDepthExceeded is returned when an Any value is nested too deep.
 	ErrDepthExceeded = anycodec.ErrDepthExceeded
 )
 
 const maxAnyDepth = anycodec.MaxDepth
-const maxAnyElements = anycodec.MaxElements
 
 // Decoder reads values from a byte slice using the lib0 encoding format.
 // Decoder is not safe for concurrent use; each goroutine should use its own instance.

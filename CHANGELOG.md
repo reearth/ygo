@@ -33,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the values of one array insert, which V2 refused past 1,048,576 (#471).
 - **`crdt`: a state vector or snapshot of more than 1,048,576 clients decodes.**
 - **`crdt`: `CloneDoc` has no struct limit**, since it reads only what it wrote.
+- **`crdt`, `encoding`: a value holding an array or object of more than 100,000
+  elements loads again.** `YMap.Set` and the array inserts took such a value, but
+  every decoder refused it, so the document's own state could not be applied,
+  merged or cloned, and a state Yjs wrote with one could not be read. The error
+  named nesting depth, not the count. The count is now bounded by the bytes left
+  in the update, and no more than 100,000 elements are allocated before any is
+  read.
 
 ### Documentation
 
