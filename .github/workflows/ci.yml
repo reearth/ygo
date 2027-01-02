@@ -62,7 +62,8 @@ jobs:
       # installs yjs; it self-skips only when node/yjs are absent).
       # Coverage runs in its own job: -race with -covermode=atomic together
       # cost about 3x either one alone.
-      - run: go test -race -timeout 120s ./...
+      # The timeout is per package; crdt alone takes 57-104s, by runner.
+      - run: go test -race -timeout 180s ./...
       - name: CGo-free build (pure Go)
         run: CGO_ENABLED=0 go build ./persistence/sqlite/... ./cmd/ygo-server/...
 
