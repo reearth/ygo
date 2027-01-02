@@ -1,3 +1,20 @@
+## v1.72.2
+
+A peer asserting awareness presence for client ID `0` can no longer cause a room to
+diverge permanently from its peers.
+
+**Who is affected:** `provider/websocket` servers where a peer can assert awareness
+state for client ID `0` (for example with `Server.MaxAwarenessClientsPerConn < 0` or
+over cluster awareness relay).
+
+Each room previously created its internal `awareness.Awareness` with local client ID
+`0`, a predictable value any peer could claim. Because `Awareness` protects its own
+local client ID from expiry and wire removals, a peer claiming ID `0` left that entry
+stuck live in the room while disconnect removal frames still told other peers to drop
+it. Rooms now assign a random, non-zero 53-bit local client ID at construction (#329).
+
+**What to do:** upgrade. No configuration changes are needed.
+
 ## v1.72.1
 
 On 32-bit builds, a small forged update can no longer corrupt a document.
