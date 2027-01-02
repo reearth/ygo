@@ -30,7 +30,7 @@ func checkContent(doc *crdt.Doc, update []byte, allowed func(crdt.Content) bool)
 	held := doc.StateVector()
 	items, _, err := doc.ItemsFromUpdateV1(update)
 	if err != nil {
-		// The room keeps what precedes the malformed part, so it must not see it.
+		// The room can keep what precedes the malformed part, so it must not see it.
 		return fmt.Errorf("malformed update")
 	}
 	for _, it := range items {

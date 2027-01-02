@@ -1289,20 +1289,20 @@ type Server struct {
 
 	// PeerWriteTimeout is how long one message to a peer may take to send.
 	// Past it the connection is closed without a close frame, so the peer sees
-	// code 1006, and the peer leaves its room. Zero (the default) or a negative
-	// value uses 10 s.
+	// code 1006, and the peer leaves its room. The close frame that ends a
+	// refused peer has the same limit. Zero (the default) or a negative value
+	// uses 10 s.
 	//
 	// It covers the whole message, so a peer that reads steadily is also dropped
 	// when its link needs longer than this for the room's state, and again on
 	// every reconnect. For slow links, set it to the time the slowest one needs
-	// for the largest room state. The close frame that ends a
-	// refused peer has the same limit.
+	// for the largest room state.
 	//
 	// A higher value has costs: a peer that stops reading stays in its room, and
 	// its queue in memory, for up to this long. Broadcasts queue while the
-	// message is sent, so they must fit PeerWriteQueueSize, past which SlowPeerPolicy
-	// applies, and PeerWriteQueueBytes, past which the peer is closed. Set
-	// before serving.
+	// message is sent, so they must fit PeerWriteQueueSize, past which
+	// SlowPeerPolicy applies, and PeerWriteQueueBytes, past which the peer is
+	// closed. Set before serving.
 	PeerWriteTimeout time.Duration
 
 	// SlowPeerPolicy selects the reaction when a peer's broadcast write queue
