@@ -2751,8 +2751,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}()
 		}
 		if !p.holdsConnSlot {
+			p.closeConn() // first, as the teardown waits for a write that may be stuck
 			p.handleDisconnect(ctx)
-			_ = ws.Close() // close errors during teardown are expected; not logged
 			return
 		}
 		// Beside the teardown, whose hooks and final store can block.

@@ -13,7 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   peer may take to send.** It was fixed at 10 seconds. That covers the whole
   message, so a peer on a slow link was dropped while it was still reading the
   room's state, and again on every reconnect. Zero, the default, or a negative
-  value keeps 10 seconds. By @sjawhar (#389).
+  value keeps 10 seconds. Clients have a limit of their own, which the README lists.
+  By @sjawhar (#389).
+
+### Fixed
+
+- **`provider/websocket`: a peer that closes its connection while a write to it is
+  stuck leaves its room within about a second.** It stayed, with its presence and its connection
+  slot, until the write timed out.
 
 ### Documentation
 

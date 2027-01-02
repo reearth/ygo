@@ -187,3 +187,70 @@ func TestInteg_PeerWriteTimeout_LetsASteadySlowReaderTakeTheRoomState(t *testing
 		})
 	}
 }
+
+// servePipe serves srv over unbuffered pipes, so a server write blocks until
+// the client reads, and returns a connection and a channel told of OnLastPeer.
+func servePipe(t *testing.T, srv *ygws.Server) (*gws.Conn, <-chan struct{}) {
+	t.Helper()
+	lastPeer := make(chan struct{}, 1)
+	srv.OnLastPeer = func(context.Context, string) { lastPeer <- struct{}{} }
+	ln := newPipeListener()
+	ts := httptest.NewUnstartedServer(srv)
+	ts.Listener = ln
+	ts.Start()
+	t.Cleanup(ts.Close)
+	conn, _, err := pipeDialer(ln).Dial("ws://pipe/room", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn, lastPeer
+}
+
+// TestInteg_PeerWriteTimeout_DepartedPeerLeavesAtOnce checks that a peer that
+// closes while a write to it is stuck does not stay until the write times out.
+func TestInteg_PeerWriteTimeout_DepartedPeerLeavesAtOnce(t *testing.T) {
+	t.Parallel()
+	srv := ygws.NewServer()
+	srv.PeerWriteTimeout = time.Minute
+	conn, lastPeer := servePipe(t, srv)
+
+	// One byte of the server's first write, which is stuck from here on.
+	_, err := conn.NetConn().Read(make([]byte, 1))
+	require.NoError(t, err)
+	require.NoError(t, conn.WriteControl(gws.CloseMessage,
+		gws.FormatCloseMessage(gws.CloseNormalClosure, ""), time.Now().Add(time.Second)))
+	select {
+	case <-lastPeer:
+	case <-time.After(5 * time.Second): // the reply to the close frame waits 1 s
+		t.Fatal("a peer that closed its connection is still in the room")
+	}
+}
+
+// TestInteg_PeerWriteTimeout_LimitsTheCloseFrame checks that a refused peer that
+// does not read its close frame is dropped at the deadline set.
+func TestInteg_PeerWriteTimeout_LimitsTheCloseFrame(t *testing.T) {
+	t.Parallel()
+	const timeout, margin = 500 * time.Millisecond, 3 * time.Second
+	srv := ygws.NewServer()
+	srv.PeerWriteTimeout = timeout
+	srv.OnPeerUpdate = func(ygws.PeerUpdateInfo, func() error) error {
+		return &ygws.PeerClose{Code: 4401, Reason: "refused"}
+	}
+	conn, lastPeer := servePipe(t, srv)
+
+	_, _, err := conn.ReadMessage() // the handshake, so that only the close frame is left to write
+	require.NoError(t, err)
+	doc := crdt.New()
+	text := doc.GetText("t")
+	doc.Transact(func(txn *crdt.Transaction) { text.Insert(txn, 0, "x", nil) })
+	start := time.Now()
+	require.NoError(t, conn.WriteMessage(gws.BinaryMessage, encoding.EncodeBytes(func(enc *encoding.Encoder) {
+		enc.WriteVarUint(0) // outer msgSync
+		enc.WriteRaw(ygsync.EncodeUpdate(crdt.EncodeStateAsUpdateV1(doc, nil)))
+	})))
+	select {
+	case <-lastPeer:
+		require.GreaterOrEqual(t, time.Since(start), timeout)
+	case <-time.After(timeout + margin):
+		t.Fatalf("a peer that did not read its close frame is still in the room %s after the refusal", timeout+margin)
+	}
+}

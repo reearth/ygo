@@ -1,8 +1,10 @@
 ## v1.72.0
 
-Peers on slow links can now load large rooms.
+You can now give peers on slow links more time to load large rooms, up to the limit
+their client has.
 
-Nothing changes unless you set the new field, so the upgrade is safe as it is.
+The time limit stays at 10 seconds unless you set the new field, so the upgrade is
+safe as it is.
 
 **Who should use it:** servers whose users open large documents over slow
 connections. The server gave each message 10 seconds to send, and the whole
@@ -17,12 +19,24 @@ connection needs for your largest document:
 server.PeerWriteTimeout = time.Minute
 ```
 
+- Clients have a limit too, and a higher value does not help past it. y-websocket
+  reconnects after 30 seconds without a complete message, and has no option to change
+  that. `@hocuspocus/provider` does the same unless you raise its
+  `messageReconnectTimeout`. ygo's `provider/client` reconnects after twice its
+  `PingInterval`, 60 seconds by default.
 - A client that stops reading is dropped only once a message to it has been stuck for
   that long, so do not set it much higher than you need.
 - Edits by others queue while the document is being sent. A busy room may also need
   a larger `Server.PeerWriteQueueSize` (default 512 messages).
 
 By @sjawhar (#389).
+
+### A peer that disconnects no longer lingers in the room
+
+If a client closed its connection while the server was still sending it a message, its
+cursor stayed visible to others, and its connection counted towards your limits, until
+that message timed out, up to 10 seconds later. It now leaves within about a second.
+You do not need to change anything.
 
 ### Refusing content by kind
 
