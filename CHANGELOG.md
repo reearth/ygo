@@ -7,13 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.72.0] — 2027-01-02
 
+### Added
+
+- **`provider/websocket`: `Server.PeerWriteTimeout` sets how long one message to a
+  peer may take to send.** It was fixed at 10 seconds. That covers the whole
+  message, so a peer on a slow link was dropped while it was still reading the
+  room's state, and again on every reconnect. Zero, the default, or a negative
+  value keeps 10 seconds. Clients have a limit of their own, which the README lists.
+  By @sjawhar (#389).
+
 ### Fixed
 
+- **`provider/websocket`: a peer that closes its connection while a write to it is
+  stuck leaves its room within about a second.** It stayed, with its presence and
+  its connection slot, until the write timed out.
 - **`crdt`: a document holding a deleted run longer than 2^31-1 can be cloned and
   written as V2.** V1 accepts such a run up to 2^53, as Yjs does, but the V2
   decoder refused it. So `CloneDoc` failed, and `EncodeStateAsUpdateV2` and
   `UpdateV1ToV2` wrote bytes that ygo could not read back. One forged update of a
   few bytes is enough to put a document in that state.
+
+### Documentation
+
+- **`provider/websocket`: how to refuse content by kind**, such as embeds, before the
+  room applies, stores or relays it: `ExampleServer_refuseByContent` and a README
+  section. The need was raised by @sjawhar (#393).
 
 ## [1.71.0] — 2027-01-02
 

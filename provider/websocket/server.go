@@ -48,10 +48,8 @@ func (s *Server) safeHook(name string, fn func()) {
 	fn()
 }
 
-// writeTimeout is applied to every individual WebSocket write. A peer that
-// stops reading will be detected and disconnected within this window, preventing
-// a slow-reader from blocking the broadcast loop for all other peers.
-const writeTimeout = 10 * time.Second
+// defaultPeerWriteTimeout is used when Server.PeerWriteTimeout is not set.
+const defaultPeerWriteTimeout = 10 * time.Second
 
 // closeFrameTimeout bounds the close frame sent for a cancel cause. A peer that
 // cannot take a control frame this quickly is not reading anyway.
@@ -177,6 +175,14 @@ func (s *Server) peerWriteQueueSize() int {
 		return s.PeerWriteQueueSize
 	}
 	return defaultPeerWriteQueueSize
+}
+
+// peerWriteTimeout returns the configured per-write deadline or the default.
+func (s *Server) peerWriteTimeout() time.Duration {
+	if s.PeerWriteTimeout > 0 {
+		return s.PeerWriteTimeout
+	}
+	return defaultPeerWriteTimeout
 }
 
 // SlowPeerPolicy selects how the server reacts when a peer's broadcast write
@@ -1277,6 +1283,11 @@ type Server struct {
 	// alone lets one peer pin many full-state frames; zero or negative
 	// disables it. Messages OnPeerSend holds for the peer count against it.
 	PeerWriteQueueBytes int64
+
+	// PeerWriteTimeout is how long one message to a peer, such as the room's
+	// whole state, may take to send before the peer is dropped; zero or negative
+	// uses 10 s. Set before serving. The README covers the cost of raising it.
+	PeerWriteTimeout time.Duration
 
 	// SlowPeerPolicy selects the reaction when a peer's broadcast write queue
 	// overflows: SlowPeerDisconnect (default) closes the connection; SlowPeerResync
@@ -2739,9 +2750,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}()
 		}
+		if !p.holdsConnSlot || answered {
+			p.closeConn() // first, as the teardown waits for a write that may be stuck
+		}
 		if !p.holdsConnSlot {
 			p.handleDisconnect(ctx)
-			_ = ws.Close() // close errors during teardown are expected; not logged
 			return
 		}
 		// Beside the teardown, whose hooks and final store can block.

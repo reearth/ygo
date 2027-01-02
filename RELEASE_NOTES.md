@@ -1,5 +1,43 @@
 ## v1.72.0
 
+You can now give peers on slow links more time to load large rooms, up to the limit
+their client has.
+
+The time limit stays at 10 seconds unless you set the new field, so the upgrade is
+safe as it is.
+
+**Who should use it:** servers whose users open large documents over slow
+connections. The server gave each message 10 seconds to send, and the whole
+document is one message when a client joins. A client that needed longer was
+disconnected partway, reconnected, and was disconnected again at the same point. In
+our test, a client reading 1 MiB a second got 11 of 14 MiB each time.
+
+**What to do:** set `Server.PeerWriteTimeout` to the time your slowest supported
+connection needs for your largest document:
+
+```go
+server.PeerWriteTimeout = time.Minute
+```
+
+- Clients have a limit too, and a higher value does not help past it. y-websocket
+  reconnects after 30 seconds without a complete message, and has no option to change
+  that. `@hocuspocus/provider` does the same unless you raise its
+  `messageReconnectTimeout`. ygo's `provider/client` reconnects after twice its
+  `PingInterval`, 60 seconds by default.
+- A client that stops reading is dropped only once a message to it has been stuck for
+  that long, so do not set it much higher than you need.
+- Edits by others queue while the document is being sent. A busy room may also need
+  a larger `Server.PeerWriteQueueSize` (default 512 messages).
+
+By @sjawhar (#389).
+
+### A peer that disconnects no longer lingers in the room
+
+If a client closed its connection while the server was still sending it a message, its
+cursor stayed visible to others, and its connection counted towards your limits, until
+that message timed out, up to 10 seconds later. It now leaves within about a second.
+You do not need to change anything.
+
 ### A small forged update could stop a document from being cloned
 
 **Who is affected:** servers that untrusted peers can reach, if they call
@@ -12,6 +50,12 @@ accepted it, as Yjs does, but could not read it back in V2. `CloneDoc` then fail
 for that document, so the hook could refuse every later edit, honest ones included,
 and a V2 state saved from it did not load. Both now work. Documents and V2 states
 that were affected need no repair: they load after the upgrade.
+
+### Refusing content by kind
+
+The README now shows [how to refuse content by kind](README.md#refusing-content-by-kind),
+such as embeds your editor cannot show, with a complete `OnPeerUpdate` hook that you
+can copy. From a need @sjawhar raised in #393.
 
 ## v1.71.0
 
