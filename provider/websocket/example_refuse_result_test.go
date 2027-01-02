@@ -3,6 +3,7 @@ package websocket_test
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http/httptest"
 	"strconv"
 	"strings"
@@ -124,8 +125,9 @@ func (l *resultLimit) try(r *shadowRoom, update []byte) (err error) {
 		}
 	}
 	if r.shadow == nil {
-		// Give the clone the server's MaxPendingItems when it sets one.
-		if r.shadow, err = crdt.CloneDoc(r.doc); err != nil {
+		// No cap of its own on parked items: an update it refused and the room
+		// took would go unchecked. The room still enforces its cap.
+		if r.shadow, err = crdt.CloneDoc(r.doc, crdt.WithMaxPendingItems(math.MaxInt)); err != nil {
 			return err
 		}
 	}
