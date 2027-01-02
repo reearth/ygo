@@ -125,8 +125,7 @@ func (l *resultLimit) try(r *shadowRoom, update []byte) (err error) {
 		}
 	}
 	if r.shadow == nil {
-		// No cap of its own on parked items: an update it refused and the room
-		// took would go unchecked. The room still enforces its cap.
+		// Uncapped, so it judges all the room might park under the room's own cap.
 		if r.shadow, err = crdt.CloneDoc(r.doc, crdt.WithMaxPendingItems(math.MaxInt)); err != nil {
 			return err
 		}

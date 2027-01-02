@@ -167,8 +167,8 @@ func TestInteg_RefuseByResult_UnappliableKeepsPeer(t *testing.T) {
 	}, 5*time.Second, time.Millisecond)
 }
 
-// An update that parks more than the default cap is still judged in a room that
-// lets it park, and one past the room's own cap changes nothing.
+// An update that parks more than the default cap is judged like any other,
+// whether or not the room would let it park.
 func TestInteg_RefuseByResult_JudgesPastTheDefaultPendingCap(t *testing.T) {
 	const parked = 100_001 // one past the default cap
 	src := crdt.New(crdt.WithClientID(2))
@@ -183,32 +183,29 @@ func TestInteg_RefuseByResult_JudgesPastTheDefaultPendingCap(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, tt := range []struct {
-		name    string
-		setCap  func(*ygws.Server)
-		refused bool
+		name   string
+		setCap func(*ygws.Server)
 	}{
-		{"server cap", func(s *ygws.Server) { s.MaxPendingItems = 2 * parked }, true},
+		{"server cap", func(s *ygws.Server) { s.MaxPendingItems = 2 * parked }},
 		{"document cap", func(s *ygws.Server) {
 			s.OnLoadDocument = func(_ context.Context, _ string, doc *crdt.Doc) error {
 				doc.SetMaxPendingItems(2 * parked)
 				return nil
 			}
-		}, true},
-		{"default cap", func(*ygws.Server) {}, false},
+		}},
+		{"default cap", func(*ygws.Server) {}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, srv, ts := limitedServer(t, 10)
 			tt.setCap(srv)
 			conn := dial(t, ts, "r")
 			sendUpdate(t, conn, over)
-			if tt.refused {
-				_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-				var err error
-				for err == nil {
-					_, _, err = conn.ReadMessage()
-				}
-				require.True(t, gws.IsCloseError(err, 4401), "%v", err)
+			_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+			var err error
+			for err == nil {
+				_, _, err = conn.ReadMessage()
 			}
+			require.True(t, gws.IsCloseError(err, 4401), "%v", err)
 			sendUpdate(t, dial(t, ts, "r"), typed(3, "ok")[0])
 			require.Eventually(t, func() bool { return textSize(srv.GetDoc("r")) >= 2 }, 10*time.Second, 5*time.Millisecond)
 			assert.Equal(t, "ok", srv.GetDoc("r").GetText("t").ToString())
